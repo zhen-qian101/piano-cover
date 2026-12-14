@@ -1,0 +1,63 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Environments & packaging
+.venv/
+venv/
+env/
+.conda/
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local secrets & OAuth caches
+.env
+.env.local
+.spotify_cache
+*.token.json
+
+# Runtime artifacts, downloaded weights & soundfonts
+outputs/
+models/
+soundfonts/
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.ogg
+*.mp4
+*.mkv
+*.webm
+*.sf2
+*.sf3
+*.ckpt
+*.onnx
+*.pt
+*.pth
+*.safetensors
+
+# Generated sheet music outside fixtures
+outputs/**/*.mid
+outputs/**/*.midi
+outputs/**/*.musicxml
+outputs/**/*.svg
+outputs/**/*.pdf
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

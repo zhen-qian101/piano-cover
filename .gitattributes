@@ -1,0 +1,15 @@
+* text=auto eol=lf
+
+*.mid binary
+*.midi binary
+*.mxl binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.webp binary
+*.wav binary
+*.mp3 binary
+*.flac binary
+*.mp4 binary
+*.sf2 binary
+*.sf3 binary

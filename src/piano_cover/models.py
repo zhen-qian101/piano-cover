@@ -1,0 +1,188 @@
+"""Core domain models and enums shared across piano-cover modules."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+PIANO_MIN_MIDI = 21  # A0
+PIANO_MAX_MIDI = 108  # C8
+Hand = Literal["RH", "LH"]
+
+
+class InputType(StrEnum):
+    """Supported song source categories."""
+
+    SHEET_SYMBOLIC = "sheet_symbolic"
+    SHEET_IMAGE = "sheet_image"
+    AUDIO = "audio"
+    VIDEO = "video"
+    URL = "url"
+    SPOTIFY = "spotify"
+
+
+class AudioEngine(StrEnum):
+    """Audio-to-piano conversion engine."""
+
+    HYBRID = "hybrid"
+    POP2PIANO = "pop2piano"
+    TRANSKUN = "transkun"
+
+
+class ArrangementStyle(StrEnum):
+    """Idiomatic piano arrangement style."""
+
+    BALLAD = "ballad"
+    POP = "pop"
+    CLASSICAL = "classical"
+    MINIMAL = "minimal"
+    VIRTUOSO = "virtuoso"
+
+
+class Difficulty(StrEnum):
+    """Target pianist difficulty level."""
+
+    BEGINNER = "beginner"
+    INTERMEDIATE = "intermediate"
+    ADVANCED = "advanced"
+
+
+def clamp_piano_pitch(pitch: int) -> int:
+    """Clamp/octave-fold a MIDI pitch into the standard 88-key piano range [21, 108]."""
+    p = int(pitch)
+    while p < PIANO_MIN_MIDI:
+        p += 12
+    while p > PIANO_MAX_MIDI:
+        p -= 12
+    return max(PIANO_MIN_MIDI, min(PIANO_MAX_MIDI, p))
+
+
+class SongMetadata(BaseModel):
+    """Human-readable metadata for a song or score."""
+
+    title: str = "Untitled Piano Cover"
+    artist: str = "Unknown"
+    source: str | None = None
+    spotify_uri: str | None = None
+    duration_sec: float | None = None
+
+
+class NoteEvent(BaseModel):
+    """Single piano note event in seconds."""
+
+    pitch: int = Field(..., ge=PIANO_MIN_MIDI, le=PIANO_MAX_MIDI)
+    start: float = Field(..., ge=0.0)
+    end: float = Field(..., gt=0.0)
+    velocity: int = Field(default=80, ge=1, le=127)
+    hand: Hand = "RH"
+
+    @field_validator("pitch", mode="before")
+    @classmethod
+    def _clamp_pitch(cls, value: int) -> int:
+        return clamp_piano_pitch(int(value))
+
+    @field_validator("velocity", mode="before")
+    @classmethod
+    def _clamp_velocity(cls, value: int) -> int:
+        return max(1, min(127, int(value)))
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+
+class ChordEvent(BaseModel):
+    """Harmonic chord segment aligned in seconds."""
+
+    start: float = Field(..., ge=0.0)
+    end: float = Field(..., gt=0.0)
+    root_pc: int = Field(..., ge=0, le=11)
+    quality: str = "maj"
+    symbol: str = "C"
+    bass_pc: int | None = Field(default=None, ge=0, le=11)
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+
+class PedalEvent(BaseModel):
+    """Sustain pedal (MIDI CC64) press/release segment."""
+
+    start: float = Field(..., ge=0.0)
+    end: float = Field(..., gt=0.0)
+    value: int = Field(default=127, ge=0, le=127)
+
+
+class PianoArrangement(BaseModel):
+    """Canonical two-hand piano arrangement ready for MIDI/audio/sheet/video export."""
+
+    metadata: SongMetadata = Field(default_factory=SongMetadata)
+    tempo_bpm: float = Field(default=120.0, gt=20.0, le=300.0)
+    time_signature: str = "4/4"
+    key_signature: str = "C"
+    rh_notes: list[NoteEvent] = Field(default_factory=list)
+    lh_notes: list[NoteEvent] = Field(default_factory=list)
+    chords: list[ChordEvent] = Field(default_factory=list)
+    pedal_events: list[PedalEvent] = Field(default_factory=list)
+
+    @property
+    def all_notes(self) -> list[NoteEvent]:
+        return sorted([*self.rh_notes, *self.lh_notes], key=lambda n: (n.start, n.pitch))
+
+    @property
+    def total_duration(self) -> float:
+        end_times = [n.end for n in (*self.rh_notes, *self.lh_notes)]
+        if self.pedal_events:
+            end_times.extend(p.end for p in self.pedal_events)
+        return max(end_times, default=0.0)
+
+
+class ConversionOptions(BaseModel):
+    """User-configurable options controlling conversion, arranging, and export."""
+
+    engine: AudioEngine = AudioEngine.HYBRID
+    style: ArrangementStyle = ArrangementStyle.BALLAD
+    difficulty: Difficulty = Difficulty.INTERMEDIATE
+    transpose: int = Field(default=0, ge=-24, le=24)
+    max_hand_span: int = Field(default=12, ge=7, le=16)
+    split_pitch: int = Field(default=60, ge=48, le=72)
+    composer: str = "composer1"
+    soundfont_path: Path | None = None
+    audio_backend: str = "auto"
+    stem_backend: str = "auto"
+    omr_backend: str = "auto"
+    device: str = "auto"
+    render_audio: bool = True
+    render_mp3: bool = False
+    render_sheet: bool = True
+    render_svg: bool = True
+    render_pdf: bool = True
+    render_video: bool = False
+    sample_rate: int = 44100
+
+
+class ConversionResult(BaseModel):
+    """Paths and summary info for a completed piano cover conversion."""
+
+    input_source: str
+    input_type: InputType
+    output_dir: Path
+    title: str
+    engine_used: str
+    tempo_bpm: float
+    key_signature: str
+    time_signature: str
+    rh_note_count: int
+    lh_note_count: int
+    midi_path: Path
+    wav_path: Path | None = None
+    mp3_path: Path | None = None
+    musicxml_path: Path | None = None
+    svg_paths: list[Path] = Field(default_factory=list)
+    pdf_path: Path | None = None
+    video_path: Path | None = None
+    warnings: list[str] = Field(default_factory=list)
