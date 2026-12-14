@@ -39,6 +39,7 @@ export interface CoverRequest {
   artist?: string | null;
   source_url?: string | null;
   notes?: string | null;
+  sheet_only?: number | boolean | null;
   status: RequestStatus;
   stage_message?: string | null;
   source_kind?: string | null;
@@ -54,6 +55,7 @@ export interface CreateCoverRequestPayload {
   query: string;
   notes?: string;
   source_url?: string;
+  sheet_only?: boolean;
 }
 
 export interface AuthUser {

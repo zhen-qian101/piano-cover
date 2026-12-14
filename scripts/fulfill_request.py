@@ -116,7 +116,79 @@ MAX_DECODED_TP_DB = -1.0
 MAX_MP4_BYTES = 11.5 * 1024 * 1024  # keep strictly < 12 MiB
 MAX_SHEET_BYTES = 20 * 1024 * 1024
 
-ALLOWED_SHEET_EXTS = frozenset({".musicxml", ".mxl", ".xml", ".mid", ".midi", ".abc", ".krn"})
+SYMBOLIC_SHEET_EXTS = frozenset({".musicxml", ".mxl", ".xml", ".mid", ".midi", ".abc", ".krn"})
+OMR_SHEET_EXTS = frozenset({".pdf", ".png", ".jpg", ".jpeg", ".webp"})
+ALLOWED_SHEET_EXTS = SYMBOLIC_SHEET_EXTS | OMR_SHEET_EXTS
+
+_CJK_TRAD_SRC = (
+    "鋼譜華鴉煙夢風愛聽說開門獨彈樂純現場鬥蒼塵裡題視頻學編聲響時間長無與為這"
+    "個們來點對過還讓從進發後氣書畫語話頭淚藍紅綠黃雲葉樹鳥魚龍鳳劍戰國邊遠難輕"
+    "強萬雙隻節調鍵盤錄號組總結終絕斷續飛躍墜歸離見親問認識記憶歲舊轉輪迴變滅燒"
+    "燈燭鏡傷嘆願歡驚懼靜翻奏"
+)
+_CJK_SIMP_DST = (
+    "钢谱华鸦烟梦风爱听说开门独弹乐纯现场斗苍尘里题视频学编声响时间长无与为这"
+    "个们来点对过还让从进发后气书画语话头泪蓝红绿黄云叶树鸟鱼龙凤剑战国边远难轻"
+    "强万双只节调键盘录号组总结终绝断续飞跃坠归离见亲问认识记忆岁旧转轮回变灭烧"
+    "灯烛镜伤叹愿欢惊惧静翻奏"
+)
+assert len(_CJK_TRAD_SRC) == len(_CJK_SIMP_DST)
+_CJK_TRAD_TO_SIMP = str.maketrans(_CJK_TRAD_SRC, _CJK_SIMP_DST)
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+
+_SOLO_PIANO_TITLE_MARKERS = (
+    "piano cover",
+    "solo piano",
+    "piano solo",
+    "piano version",
+    "piano arrangement",
+    "piano tutorial",
+    "synthesia",
+    "钢琴版",
+    "钢琴独奏",
+    "钢琴翻奏",
+    "钢琴演奏",
+    "钢琴cover",
+    "钢琴纯音乐",
+    "琴谱版",
+    "钢琴教学",
+    "钢琴弹奏",
+)
+_SOLO_PIANO_HUMAN_MARKERS = (
+    "piano cover",
+    "solo piano",
+    "钢琴翻奏",
+    "钢琴独奏",
+    "钢琴演奏",
+    "钢琴版",
+)
+_SOLO_PIANO_SHEET_MARKERS = ("synthesia", "琴谱", "sheet music")
+_SOLO_PIANO_MASHUP_MARKERS = ("medley", "mashup", "串烧", "合集")
+_SOLO_PIANO_AVOID_MARKERS = (
+    "official mv",
+    "歌手",
+    "纯享",
+    "live",
+    "concert",
+    "reaction",
+    "karaoke",
+    "backing track",
+    "有什么特别",
+    "乐评",
+    "翻唱",
+    "合唱",
+    "duet",
+    "violin",
+    "guitar",
+    "cello",
+    "orchestra",
+    "flute",
+    "drums",
+    "ost full",
+    "bgm",
+)
+_SOLO_PIANO_EASY_MARKERS = ("easy", "beginner", "slow", "simple")
+_FULL_BAND_PREF_KEYWORDS = ("full band", "original song", "vocal cover", "with vocals")
 DEFAULT_COMPOSERS = (
     "composer1",
     "composer3",
@@ -277,6 +349,7 @@ class RequestSpec:
     source_url: str = ""
     notes: str = ""
     song_title: str = ""
+    sheet_only: bool = False
 
 
 @dataclass
@@ -363,9 +436,31 @@ def _detect_solo_piano_request(notes: str) -> bool:
     return any(kw in low for kw in _SOLO_PIANO_KEYWORDS)
 
 
+def _detect_full_band_request(notes: str) -> bool:
+    low = (notes or "").lower()
+    return any(kw in low for kw in _FULL_BAND_PREF_KEYWORDS)
+
+
+def _normalize_search_text(text: str) -> str:
+    return (text or "").translate(_CJK_TRAD_TO_SIMP).lower()
+
+
+def _title_looks_like_solo_piano(title: str) -> bool:
+    norm = _normalize_search_text(title)
+    if any(m in norm for m in _SOLO_PIANO_MASHUP_MARKERS):
+        return False
+    return any(m in norm for m in _SOLO_PIANO_TITLE_MARKERS)
+
+
 def _tokenize(text: str) -> set[str]:
-    toks = re.findall(r"[a-z0-9]+", text.lower())
-    return {t for t in toks if len(t) >= 2 and t not in _STOPWORDS}
+    norm = _normalize_search_text(text)
+    toks = {t for t in re.findall(r"[a-z0-9]+", norm) if len(t) >= 2 and t not in _STOPWORDS}
+    for run in _CJK_RUN_RE.findall(norm):
+        for ch in run:
+            toks.add(ch)
+        for i in range(len(run) - 1):
+            toks.add(run[i : i + 2])
+    return toks
 
 
 def _truncate_display(text: str, max_chars: int) -> str:
@@ -380,8 +475,35 @@ def _truncate_display(text: str, max_chars: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _validate_sheet_payload(payload: bytes, ctype: str, suffix: str, url: str) -> None:
+    """Validate non-empty, non-HTML sheet downloads and check format magic bytes."""
+    if not payload:
+        raise ValueError(f"Downloaded sheet file is empty: {url}")
+
+    head_low = payload[:1024].decode("utf-8", errors="ignore").lower()
+    is_html_resp = (
+        "text/html" in (ctype or "").lower()
+        or head_low.lstrip().startswith("<!doctype html")
+        or "<html" in head_low
+    )
+    if is_html_resp:
+        raise ValueError(f"URL returned HTML instead of sheet music ({suffix}): {url}")
+    if suffix in (".mid", ".midi") and not payload.startswith(b"MThd"):
+        raise ValueError(f"URL did not return a valid MIDI header ({suffix}): {url}")
+    if suffix == ".mxl" and not payload.startswith(b"PK"):
+        raise ValueError(f"URL did not return a valid compressed MXL archive: {url}")
+    if suffix == ".pdf" and not payload.startswith(b"%PDF-"):
+        raise ValueError(f"URL did not return a valid PDF document: {url}")
+    if suffix == ".png" and not payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError(f"URL did not return a valid PNG image: {url}")
+    if suffix in (".jpg", ".jpeg") and not payload.startswith(b"\xff\xd8\xff"):
+        raise ValueError(f"URL did not return a valid JPEG image: {url}")
+    if suffix == ".webp" and not (payload.startswith(b"RIFF") and payload[8:12] == b"WEBP"):
+        raise ValueError(f"URL did not return a valid WebP image: {url}")
+
+
 def _download_sheet_url(url: str, dest_dir: Path) -> Path:
-    """Safely download a public symbolic score URL (no login/CAPTCHA bypass)."""
+    """Safely download a public symbolic or PDF/image score URL (no login/CAPTCHA bypass)."""
     if not _is_http_url(url):
         raise ValueError(f"Unsupported sheet URL scheme: {url!r}")
     parsed = urllib.parse.urlparse(url)
@@ -420,21 +542,7 @@ def _download_sheet_url(url: str, dest_dir: Path) -> Path:
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Sheet download failed ({exc.reason}) for {url}") from None
 
-    if not payload:
-        raise ValueError(f"Downloaded sheet file is empty: {url}")
-
-    # Reject HTML login/404/CAPTCHA pages masquerading as XML or MIDI.
-    head_low = payload[:1024].decode("utf-8", errors="ignore").lower()
-    is_html_resp = (
-        "text/html" in ctype
-        or head_low.lstrip().startswith("<!doctype html")
-        or "<html" in head_low
-    )
-    if is_html_resp or (suffix in (".mid", ".midi") and not payload.startswith(b"MThd")):
-        raise ValueError(f"URL did not return valid symbolic sheet music ({suffix}): {url}")
-    if suffix == ".mxl" and not payload.startswith(b"PK"):
-        raise ValueError(f"URL did not return a valid compressed MXL archive: {url}")
-
+    _validate_sheet_payload(payload, ctype, suffix, url)
     dest.write_bytes(payload)
     return dest
 
@@ -509,12 +617,73 @@ def _search_mutopia_sheet(query: str, artist: str, dest_dir: Path) -> tuple[Path
         return None
 
 
+def _search_imslp_sheet(query: str, artist: str, dest_dir: Path) -> tuple[Path, str] | None:
+    """Search public-domain IMSLP MediaWiki API for direct unauthenticated PDF scores."""
+    title_hint, artist_hint = _split_query_title_artist(query, artist)
+    title_tokens = _tokenize(title_hint)
+    if not title_tokens:
+        return None
+
+    srsearch = urllib.parse.quote_plus(f"{title_hint} {artist_hint}".strip()[:100])
+    api_url = (
+        f"https://imslp.org/api.php?action=query&list=search&srsearch={srsearch}"
+        "&srlimit=5&format=json"
+    )
+    try:
+        req = urllib.request.Request(
+            api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        hits = data.get("query", {}).get("search", [])
+    except Exception as exc:
+        print(f"[INFO] IMSLP catalog lookup skipped ({exc}).")
+        return None
+
+    artist_tokens = _tokenize(artist_hint)
+    for hit in hits:
+        page_title = str(hit.get("title") or "")
+        if not page_title or page_title.lower().startswith("category:"):
+            continue
+        p_tokens = _tokenize(page_title)
+        if len(title_tokens & p_tokens) / float(len(title_tokens)) < 0.7:
+            continue
+        if artist_tokens and len(artist_tokens & p_tokens) / float(len(artist_tokens)) < 0.5:
+            continue
+        page_url = f"https://imslp.org/wiki/{urllib.parse.quote(page_title.replace(' ', '_'))}"
+        try:
+            p_req = urllib.request.Request(
+                page_url, headers={"User-Agent": USER_AGENT, "Accept": "text/html"}
+            )
+            with urllib.request.urlopen(p_req, timeout=12) as resp:
+                html_text = resp.read(200_000).decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        if any(m in html_text.lower() for m in ("captcha", "verify you are human", "cloudflare")):
+            print("[INFO] IMSLP page gated by challenge; skipping without bypass.")
+            return None
+        pdf_urls = re.findall(
+            r'href=["\'](https?://(?:imslp\.org|petruccimusiclibrary\.ca)/[^"\']+\.pdf)["\']',
+            html_text,
+            re.I,
+        )
+        for cand_pdf in pdf_urls[:3]:
+            try:
+                path = _download_sheet_url(html.unescape(cand_pdf), dest_dir)
+                print(f"[INFO] Found public-domain IMSLP PDF score: {cand_pdf}")
+                return path, cand_pdf
+            except Exception:
+                continue
+    return None
+
+
 def _resolve_sheet_input(
     sheet_arg: str | None,
     req: RequestSpec,
     dest_dir: Path,
 ) -> tuple[Path, str] | None:
-    """Resolve an explicit `--sheet`, direct symbolic `source_url`, or open-catalog match."""
+    """Resolve an explicit `--sheet`, direct score `source_url`, or open-catalog match."""
     if sheet_arg:
         raw = sheet_arg.strip()
         if _is_http_url(raw):
@@ -535,7 +704,10 @@ def _resolve_sheet_input(
         except Exception as exc:
             print(f"[INFO] Direct sheet source_url failed ({exc}); falling back.")
 
-    return _search_mutopia_sheet(req.query, req.artist, dest_dir)
+    hit = _search_mutopia_sheet(req.query, req.artist, dest_dir)
+    if hit is not None:
+        return hit
+    return _search_imslp_sheet(req.query, req.artist, dest_dir)
 
 
 def _apply_vocal_masking_window(
@@ -914,6 +1086,207 @@ def _resolve_env_bin(name: str) -> str | None:
     return None
 
 
+def _resolve_node_bin() -> str | None:
+    node_bin = shutil.which("node")
+    if node_bin:
+        return node_bin
+    fallback_node = Path.home() / ".local" / "share" / "pi-node" / "current" / "bin" / "node"
+    if fallback_node.is_file():
+        return str(fallback_node)
+    return None
+
+
+def _score_solo_piano_candidate(
+    meta: dict[str, Any],
+    title_hint: str,
+    artist_hint: str,
+) -> float | None:
+    """Score a YouTube search result for solo piano cover suitability (`None` = reject)."""
+    raw_title = str(meta.get("title") or "")
+    raw_channel = str(meta.get("channel") or meta.get("uploader") or "")
+    norm_title = _normalize_search_text(raw_title)
+    norm_channel = _normalize_search_text(raw_channel)
+    combined = f"{norm_title} {norm_channel}"
+
+    title_tokens = _tokenize(title_hint)
+    if not title_tokens:
+        return None
+    cand_tokens = _tokenize(f"{raw_title} {raw_channel}")
+    title_overlap = len(title_tokens & cand_tokens) / float(len(title_tokens))
+    if title_overlap < 0.6:
+        return None
+
+    try:
+        dur = float(meta.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur > 0.0 and (dur < 60.0 or dur > 480.0):
+        return None
+
+    if not any(m in combined for m in _SOLO_PIANO_TITLE_MARKERS):
+        return None
+
+    score = 2.0 * title_overlap
+    if dur == 0.0:
+        score -= 2.0
+    elif 90.0 <= dur <= 420.0:
+        score += 2.0
+    else:
+        score += 0.5
+
+    if any(m in combined for m in _SOLO_PIANO_HUMAN_MARKERS):
+        score += 2.5
+    if any(m in combined for m in _SOLO_PIANO_SHEET_MARKERS):
+        score += 1.5
+
+    artist_tokens = _tokenize(artist_hint)
+    if artist_tokens and (artist_tokens & cand_tokens):
+        score += 1.5
+
+    is_mashup = any(m in norm_title for m in _SOLO_PIANO_MASHUP_MARKERS) or bool(
+        re.search(r"[a-z0-9\u4e00-\u9fff]\s*\+\s*[a-z0-9\u4e00-\u9fff]", norm_title)
+    )
+    if is_mashup:
+        score -= 5.0
+    if any(m in norm_title for m in _SOLO_PIANO_AVOID_MARKERS):
+        score -= 4.5
+    if any(m in norm_title for m in _SOLO_PIANO_EASY_MARKERS):
+        score -= 1.5
+
+    return score if score >= 3.0 else None
+
+
+def _fetch_solo_piano_cover_ytdlp(
+    req: RequestSpec,
+    work_dir: Path,
+) -> tuple[Path, str, str, str] | None:
+    """Search & download a matching solo piano cover via unauthenticated `yt-dlp`."""
+    yt_dlp = _resolve_env_bin("yt-dlp")
+    ffmpeg_bin = resolve_ffmpeg()
+    if not yt_dlp or not ffmpeg_bin:
+        return None
+
+    title_hint, artist_hint = _split_query_title_artist(req.query, req.artist)
+    has_cjk = bool(_CJK_RUN_RE.search(f"{title_hint} {artist_hint}"))
+    suffix = "piano cover 钢琴版" if has_cjk else "solo piano cover"
+    search_q = f"{title_hint} {artist_hint} {suffix}".strip()
+    node_bin = _resolve_node_bin()
+
+    search_cmd = [
+        yt_dlp,
+        "--no-playlist",
+        "--dump-json",
+        "--flat-playlist",
+        "--no-warnings",
+    ]
+    if node_bin:
+        search_cmd.extend(["--js-runtimes", f"node:{node_bin}"])
+    search_cmd.append(f"ytsearch8:{search_q}")
+    try:
+        proc = subprocess.run(search_cmd, capture_output=True, text=True, timeout=45)
+    except Exception as exc:
+        print(f"[WARN] Solo piano search skipped ({exc}).")
+        return None
+    if proc.returncode != 0:
+        _check_ytdlp_error_for_blocks(proc.stderr)
+        print(f"[WARN] Solo piano search returned {proc.returncode}: {proc.stderr.strip()[-200:]}")
+        return None
+
+    candidates: list[tuple[float, str, str, str]] = []
+    seen_urls: set[str] = set()
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            meta = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        entry_url = meta.get("url") or meta.get("webpage_url") or ""
+        vid = meta.get("id") or ""
+        if not entry_url.startswith("http") and vid:
+            entry_url = f"https://www.youtube.com/watch?v={vid}"
+        if not entry_url or entry_url in seen_urls:
+            continue
+        seen_urls.add(entry_url)
+        score = _score_solo_piano_candidate(meta, title_hint, artist_hint)
+        if score is None:
+            continue
+        ch = str(meta.get("channel") or meta.get("uploader") or "").strip()
+        cand_title = str(meta.get("title") or title_hint).strip()
+        cand_artist = artist_hint or ch or "Artist"
+        candidates.append((score, entry_url, cand_title, cand_artist))
+
+    if not candidates:
+        print(f"[INFO] No qualifying solo piano cover found for {req.query!r}.")
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    downloaded: Path | None = None
+    selected_url = ""
+    selected_channel = ""
+    for attempt_idx, (score, cand_url, cand_title, cand_artist) in enumerate(
+        candidates[:3], start=1
+    ):
+        for stale in work_dir.glob("solo_piano_raw.*"):
+            if stale.is_file():
+                stale.unlink()
+        raw_out = work_dir / "solo_piano_raw.%(ext)s"
+        dl_cmd = [yt_dlp, "--no-playlist", "--no-warnings"]
+        if node_bin:
+            dl_cmd.extend(["--js-runtimes", f"node:{node_bin}"])
+        dl_cmd.extend(["-f", "bestaudio/best", "-o", str(raw_out), cand_url])
+        try:
+            dl = subprocess.run(dl_cmd, capture_output=True, text=True, timeout=180)
+        except Exception as exc:
+            print(f"[WARN] Solo piano attempt {attempt_idx} error for {cand_url}: {exc}")
+            continue
+        if dl.returncode != 0:
+            _check_ytdlp_error_for_blocks(dl.stderr)
+            print(
+                f"[WARN] Solo piano attempt {attempt_idx} failed for {cand_url}: "
+                f"{dl.stderr.strip()[-200:]}"
+            )
+            continue
+        found = [
+            p for p in work_dir.glob("solo_piano_raw.*") if p.is_file() and p.suffix != ".part"
+        ]
+        if found:
+            downloaded = found[0]
+            selected_url = cand_url
+            selected_channel = cand_artist
+            print(
+                f"[INFO] Selected solo piano cover (score={score:.2f}): {cand_title} ({cand_url})"
+            )
+            break
+
+    if downloaded is None:
+        return None
+
+    wav_out = work_dir / "solo_piano_source.wav"
+    dec = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(downloaded),
+            "-ar",
+            str(SAMPLE_RATE),
+            "-ac",
+            "2",
+            str(wav_out),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if dec.returncode != 0 or not wav_out.exists():
+        print(f"[WARN] ffmpeg decode failed for solo piano cover: {dec.stderr.strip()[-200:]}")
+        return None
+
+    return wav_out, title_hint, selected_channel, selected_url
+
+
 def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str, str]:
     """Fetch audio via standard unauthenticated `yt-dlp`. Returns `(wav_path, title, artist, src_url)`."""
     yt_dlp = _resolve_env_bin("yt-dlp")
@@ -934,11 +1307,7 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
     found_title = req.song_title.strip() or title_hint
     found_artist = artist_hint
 
-    node_bin = shutil.which("node")
-    if not node_bin:
-        fallback_node = Path.home() / ".local" / "share" / "pi-node" / "current" / "bin" / "node"
-        if fallback_node.is_file():
-            node_bin = str(fallback_node)
+    node_bin = _resolve_node_bin()
     candidates_list: list[tuple[float, str, str, str]] = []
 
     if req.source_url and _is_http_url(req.source_url):
@@ -2154,8 +2523,16 @@ def _build_transkun_arrangement(
 ]:
     """Transcribe a solo piano recording via `transkun` v2 preserving 99%+ of dynamics."""
     data, sr = sf.read(str(full_wav), dtype="float32", always_2d=True)
+    # Trim leading near-silence (e.g. YouTube title cards) beyond 0.3s.
+    silence_thr = 10.0 ** (-45.0 / 20.0)
+    peak_env = np.max(np.abs(data), axis=1)
+    active = np.flatnonzero(peak_env >= silence_thr)
+    if len(active) > 0 and active[0] > int(0.3 * sr):
+        start_idx = max(0, int(active[0]) - int(0.15 * sr))
+        data = data[start_idx:]
     cap_samples = min(len(data), int(max(20.0, max_duration_sec - 2.0) * sr))
     clip = data[:cap_samples].copy()
+    clip_dur = max(1.0, len(clip) / float(sr))
     fade = min(len(clip), int(1.2 * sr))
     if fade > 1:
         clip[-fade:] *= (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade, dtype=np.float32))))[
@@ -2208,6 +2585,14 @@ def _build_transkun_arrangement(
     rh, lh = split_hands(shifted, split_pitch=60, hysteresis=4)
     rh = enforce_hand_span(rh, max_span=12, keep_top=True)
     lh = enforce_hand_span(lh, max_span=12, keep_top=False)
+
+    total_notes = len(rh) + len(lh)
+    density = total_notes / clip_dur
+    if total_notes < 60 or density < 1.2:
+        raise RuntimeError(
+            f"transkun transcription too sparse ({total_notes} notes, {density:.2f}/s); "
+            "skipping solo piano result."
+        )
 
     lead_only: list[NoteEvent] = []
     melody_keys: set[tuple[int, int]] = set()
@@ -3164,6 +3549,7 @@ def _load_request_spec(args: argparse.Namespace) -> RequestSpec:
             source_url=str(raw.get("source_url") or args.source_url or "").strip(),
             notes=str(raw.get("notes") or args.notes or "").strip(),
             song_title=str(raw.get("song_title") or "").strip(),
+            sheet_only=bool(raw.get("sheet_only")) or bool(args.sheet_only),
         )
     if args.request_id:
         cached = Path(f"/tmp/pc_req_{args.request_id}.json")
@@ -3176,6 +3562,7 @@ def _load_request_spec(args: argparse.Namespace) -> RequestSpec:
                 source_url=str(raw.get("source_url") or args.source_url or "").strip(),
                 notes=str(raw.get("notes") or args.notes or "").strip(),
                 song_title=str(raw.get("song_title") or "").strip(),
+                sheet_only=bool(raw.get("sheet_only")) or bool(args.sheet_only),
             )
         row = cf_api.get_request(args.request_id)
         if not row:
@@ -3187,6 +3574,7 @@ def _load_request_spec(args: argparse.Namespace) -> RequestSpec:
             source_url=str(row.get("source_url") or "").strip(),
             notes=str(row.get("notes") or "").strip(),
             song_title=str(row.get("song_title") or "").strip(),
+            sheet_only=bool(row.get("sheet_only")) or bool(args.sheet_only),
         )
     if not args.query:
         raise ValueError("Provide either --request-id, --request-json, or --query.")
@@ -3196,6 +3584,7 @@ def _load_request_spec(args: argparse.Namespace) -> RequestSpec:
         artist=(args.artist or "").strip(),
         source_url=(args.source_url or "").strip(),
         notes=(args.notes or "").strip(),
+        sheet_only=bool(args.sheet_only),
     )
 
 
@@ -3208,7 +3597,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-url", default="", help="Optional reference HTTP/HTTPS URL.")
     parser.add_argument("--notes", default="", help="Optional arrangement notes.")
     parser.add_argument("--track-id", default="", help="Optional explicit track slug override.")
-    parser.add_argument("--sheet", default="", help="Local path or URL to symbolic sheet music.")
+    parser.add_argument(
+        "--sheet", default="", help="Local path or URL to symbolic or PDF/image sheet music."
+    )
+    parser.add_argument(
+        "--sheet-only",
+        action="store_true",
+        help="Fail cleanly if no legally accessible public sheet music is found.",
+    )
     parser.add_argument("--from-audio", action="store_true", help="Skip Phase 1 sheet search.")
     parser.add_argument("--dry-run", action="store_true", help="Skip D1 updates and R2 uploads.")
     parser.add_argument("--output-dir", default="", help="Output directory for rendered bundle.")
@@ -3270,7 +3666,21 @@ def main(argv: list[str] | None = None) -> int:
 
             if sheet_hit is not None:
                 score_path, source_label = sheet_hit
-                source_kind = "sheet_music"
+                is_omr = score_path.suffix.lower() in OMR_SHEET_EXTS
+                if is_omr:
+                    from piano_cover.omr.recognizer import run_omr
+
+                    source_kind = "sheet_music_omr"
+                    _safe_update_request(
+                        req.request_id,
+                        args.dry_run,
+                        status="converting",
+                        source_kind=source_kind,
+                        stage_message="Recognizing PDF/image sheet music via OMR (homr)…",
+                    )
+                    score_path = run_omr(score_path, work_dir / "omr", backend="auto", max_pages=8)
+                else:
+                    source_kind = "sheet_music"
                 _safe_update_request(
                     req.request_id,
                     args.dry_run,
@@ -3293,9 +3703,18 @@ def main(argv: list[str] | None = None) -> int:
                     max_duration_sec=args.max_duration,
                 )
                 title = arr.metadata.title
-                subtitle = f"{arr.metadata.artist} · Sheet-Music Piano Arrangement"
+                subtitle = (
+                    f"{arr.metadata.artist} · Sheet-Music Arrangement (OMR)"
+                    if is_omr
+                    else f"{arr.metadata.artist} · Sheet-Music Piano Arrangement"
+                )
+                origin_label = (
+                    "PDF/image sheet music recognized via homr OMR"
+                    if is_omr
+                    else "symbolic sheet music"
+                )
                 description = (
-                    f"Vocal-forward grand piano arrangement built from symbolic sheet music "
+                    f"Vocal-forward grand piano arrangement built from {origin_label} "
                     f"({arr_stats['score_kind']} score, soprano melody vel 102–124 above "
                     f"hushed accompaniment vel 40–68, max_span=12, CC64 sustain pedaling), "
                     f"rendered as separate EQ/reverb stems with highlighted champagne-gold vocal ribbons."
@@ -3303,102 +3722,172 @@ def main(argv: list[str] | None = None) -> int:
                 target_lead_db = TARGET_VOCAL_LEAD_DB_SHEET
                 style = ArrangementStyle.BALLAD
                 difficulty = Difficulty.INTERMEDIATE
-            else:
-                source_kind = "audio_vocal_cover"
-                _safe_update_request(
-                    req.request_id,
-                    args.dry_run,
-                    status="converting",
-                    source_kind=source_kind,
-                    stage_message="Fetching source audio…",
+            elif args.sheet_only or req.sheet_only:
+                raise RuntimeError(
+                    "No legally accessible public sheet music found (sheet-music-only mode enabled). "
+                    "Paste a direct public sheet URL (.musicxml/.mxl/.mid/.pdf) or uncheck "
+                    "'Sheet music only' to allow solo-piano transcription."
                 )
-                full_wav, found_title, found_artist, src_url = _fetch_audio_ytdlp(req, work_dir)
-                title = req.song_title.strip() or found_title
-                artist = artist_hint or found_artist
+            else:
+                transkun_done = False
+                skip_solo_search = bool(
+                    req.source_url and _is_http_url(req.source_url)
+                ) or _detect_full_band_request(req.notes)
 
-                if _detect_solo_piano_request(req.notes):
+                if not skip_solo_search:
+                    _safe_update_request(
+                        req.request_id,
+                        args.dry_run,
+                        status="converting",
+                        source_kind="solo_piano_transcription",
+                        stage_message="Searching for solo piano cover…",
+                    )
+                    solo_hit = _fetch_solo_piano_cover_ytdlp(req, work_dir)
+                    if solo_hit is not None:
+                        solo_wav, solo_title_hint, solo_artist, solo_url = solo_hit
+                        try:
+                            source_kind = "solo_piano_transcription"
+                            _safe_update_request(
+                                req.request_id,
+                                args.dry_run,
+                                status="converting",
+                                source_kind=source_kind,
+                                stage_message="Transcribing solo piano cover with transkun v2…",
+                            )
+                            (
+                                arr,
+                                mel_stem,
+                                acc_stem,
+                                lead_only,
+                                mel_keys,
+                                dbl_keys,
+                                arr_stats,
+                            ) = _build_transkun_arrangement(
+                                full_wav=solo_wav,
+                                title=req.song_title.strip() or solo_title_hint,
+                                artist=solo_artist,
+                                source_url=solo_url,
+                                max_duration_sec=args.max_duration,
+                                work_dir=work_dir,
+                                device=device,
+                            )
+                            title = req.song_title.strip() or solo_title_hint
+                            artist = artist_hint or solo_artist
+                            subtitle = f"{artist} · Solo Piano Transcription (transkun v2)"
+                            description = (
+                                f"Solo piano transcription via transkun v2 hand-split with piano-cover "
+                                f"({arr_stats['final_notes']} notes, {arr_stats['pedal_events']} CC64 "
+                                f"pedal events, max_span=12), re-synthesized on MuseScoreGeneral grand piano."
+                            )
+                            style = ArrangementStyle.VIRTUOSO
+                            difficulty = Difficulty.ADVANCED
+                            target_lead_db = 2.5
+                            transkun_done = True
+                        except Exception as exc:
+                            print(
+                                f"[WARN] Solo piano transkun pass failed ({exc}); "
+                                "falling back to full audio."
+                            )
+
+                if not transkun_done:
+                    source_kind = "audio_vocal_cover"
                     _safe_update_request(
                         req.request_id,
                         args.dry_run,
                         status="converting",
                         source_kind=source_kind,
-                        stage_message="Transcribing solo piano recording with transkun v2…",
+                        stage_message="Fetching source audio…",
                     )
-                    (
-                        arr,
-                        mel_stem,
-                        acc_stem,
-                        lead_only,
-                        mel_keys,
-                        dbl_keys,
-                        arr_stats,
-                    ) = _build_transkun_arrangement(
-                        full_wav=full_wav,
-                        title=title,
-                        artist=artist,
-                        source_url=src_url,
-                        max_duration_sec=args.max_duration,
-                        work_dir=work_dir,
-                        device=device,
-                    )
-                    subtitle = f"{artist} · Solo Piano Transcription (transkun v2)"
-                    description = (
-                        f"Solo piano transcription via transkun v2 hand-split with piano-cover "
-                        f"({arr_stats['final_notes']} notes, CC64 pedaling, max_span=12), "
-                        f"re-synthesized on MuseScoreGeneral grand piano."
-                    )
-                    style = ArrangementStyle.VIRTUOSO
-                    difficulty = Difficulty.ADVANCED
-                    target_lead_db = 4.0
-                else:
+                    full_wav, found_title, found_artist, src_url = _fetch_audio_ytdlp(req, work_dir)
+                    title = req.song_title.strip() or found_title
+                    artist = artist_hint or found_artist
 
-                    def _report_convert_stage(msg: str) -> None:
+                    if _detect_solo_piano_request(req.notes) or _title_looks_like_solo_piano(
+                        found_title
+                    ):
+                        source_kind = "solo_piano_transcription"
                         _safe_update_request(
                             req.request_id,
                             args.dry_run,
                             status="converting",
                             source_kind=source_kind,
-                            stage_message=msg,
+                            stage_message="Transcribing solo piano cover with transkun v2…",
                         )
+                        (
+                            arr,
+                            mel_stem,
+                            acc_stem,
+                            lead_only,
+                            mel_keys,
+                            dbl_keys,
+                            arr_stats,
+                        ) = _build_transkun_arrangement(
+                            full_wav=full_wav,
+                            title=title,
+                            artist=artist,
+                            source_url=src_url,
+                            max_duration_sec=args.max_duration,
+                            work_dir=work_dir,
+                            device=device,
+                        )
+                        subtitle = f"{artist} · Solo Piano Transcription (transkun v2)"
+                        description = (
+                            f"Solo piano transcription via transkun v2 hand-split with piano-cover "
+                            f"({arr_stats['final_notes']} notes, {arr_stats['pedal_events']} CC64 "
+                            f"pedal events, max_span=12), re-synthesized on MuseScoreGeneral grand piano."
+                        )
+                        style = ArrangementStyle.VIRTUOSO
+                        difficulty = Difficulty.ADVANCED
+                        target_lead_db = 2.5
+                    else:
 
-                    _report_convert_stage("Separating vocal & instrumental stems (Demucs)…")
-                    vocals_wav, bass_wav, backing_wav = _separate_stems_demucs(
-                        full_wav, work_dir, device
-                    )
-                    (
-                        arr,
-                        mel_stem,
-                        acc_stem,
-                        lead_only,
-                        mel_keys,
-                        dbl_keys,
-                        arr_stats,
-                    ) = _build_vocal_cover_arrangement(
-                        full_wav=full_wav,
-                        vocals_wav=vocals_wav,
-                        bass_wav=bass_wav,
-                        backing_wav=backing_wav,
-                        req=req,
-                        title=title,
-                        artist=artist,
-                        source_url=src_url,
-                        composers=composers,
-                        max_duration_sec=args.max_duration,
-                        work_dir=work_dir,
-                        device=device,
-                        on_stage=_report_convert_stage,
-                    )
-                    subtitle = f"{artist} · Vocal-Forward Piano Cover"
-                    description = (
-                        f"Vocal-forward piano cover of {title} ({arr.key_signature}, "
-                        f"{arr.tempo_bpm:.0f} BPM). Extracts the sung lead melody via demucs + "
-                        f"torchfcpe (vel 102–124) above a lush Pop2Piano {arr_stats.get('composer', 'composer1')} "
-                        f"accompaniment (vel 38–68, {arr_stats.get('vocal_clearance_eq_pct', 99)}% "
-                        f"unmasked clearance), rendered as separate EQ/reverb solo-piano stems."
-                    )
-                    style = ArrangementStyle.BALLAD
-                    difficulty = Difficulty.ADVANCED
-                    target_lead_db = TARGET_VOCAL_LEAD_DB_AUDIO
+                        def _report_convert_stage(msg: str) -> None:
+                            _safe_update_request(
+                                req.request_id,
+                                args.dry_run,
+                                status="converting",
+                                source_kind=source_kind,
+                                stage_message=msg,
+                            )
+
+                        _report_convert_stage("Separating vocal & instrumental stems (Demucs)…")
+                        vocals_wav, bass_wav, backing_wav = _separate_stems_demucs(
+                            full_wav, work_dir, device
+                        )
+                        (
+                            arr,
+                            mel_stem,
+                            acc_stem,
+                            lead_only,
+                            mel_keys,
+                            dbl_keys,
+                            arr_stats,
+                        ) = _build_vocal_cover_arrangement(
+                            full_wav=full_wav,
+                            vocals_wav=vocals_wav,
+                            bass_wav=bass_wav,
+                            backing_wav=backing_wav,
+                            req=req,
+                            title=title,
+                            artist=artist,
+                            source_url=src_url,
+                            composers=composers,
+                            max_duration_sec=args.max_duration,
+                            work_dir=work_dir,
+                            device=device,
+                            on_stage=_report_convert_stage,
+                        )
+                        subtitle = f"{artist} · Vocal-Forward Piano Cover"
+                        description = (
+                            f"Vocal-forward piano cover of {title} ({arr.key_signature}, "
+                            f"{arr.tempo_bpm:.0f} BPM). Extracts the sung lead melody via demucs + "
+                            f"torchfcpe (vel 102–124) above a lush Pop2Piano {arr_stats.get('composer', 'composer1')} "
+                            f"accompaniment (vel 38–68, {arr_stats.get('vocal_clearance_eq_pct', 99)}% "
+                            f"unmasked clearance), rendered as separate EQ/reverb solo-piano stems."
+                        )
+                        style = ArrangementStyle.BALLAD
+                        difficulty = Difficulty.ADVANCED
+                        target_lead_db = TARGET_VOCAL_LEAD_DB_AUDIO
 
             def _report_render_stage(msg: str) -> None:
                 _safe_update_request(

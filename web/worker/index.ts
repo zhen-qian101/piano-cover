@@ -71,7 +71,7 @@ const TRACK_URL_FIELDS = [
 ] as const;
 
 const REQUEST_PUBLIC_COLUMNS =
-  "id, query, song_title, artist, source_url, notes, status, stage_message, source_kind, track_id, error_message, requested_by, created_at, updated_at, started_at, completed_at";
+  "id, query, song_title, artist, source_url, notes, sheet_only, status, stage_message, source_kind, track_id, error_message, requested_by, created_at, updated_at, started_at, completed_at";
 
 const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
@@ -112,6 +112,7 @@ interface RequestRow {
   artist: string | null;
   source_url: string | null;
   notes: string | null;
+  sheet_only: number;
   status: string;
   stage_message: string | null;
   source_kind: string | null;
@@ -1050,6 +1051,14 @@ async function handleCreateRequest(request: Request, env: Env): Promise<Response
     notes = cleaned.length > 0 ? cleaned : null;
   }
 
+  let sheetOnly = 0;
+  if (body.data.sheet_only !== undefined && body.data.sheet_only !== null) {
+    if (typeof body.data.sheet_only !== "boolean") {
+      return jsonResponse({ error: "sheet_only must be a boolean" }, 400);
+    }
+    sheetOnly = body.data.sheet_only ? 1 : 0;
+  }
+
   const salt = env.PIANO_COVER_SESSION_SECRET ?? env.PIANO_COVER_ADMIN_TOKEN ?? "piano-cover";
   const clientIpHash = await hashClientIp(request, salt, "request");
   const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
@@ -1080,14 +1089,15 @@ async function handleCreateRequest(request: Request, env: Env): Promise<Response
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
+  const initialStage = sheetOnly ? "Queued (sheet music only)" : "Queued for processing";
   const row = await env.DB.prepare(
     `INSERT INTO requests (
-       id, query, artist, source_url, notes, status, stage_message,
+       id, query, artist, source_url, notes, sheet_only, status, stage_message,
        requested_by, client_ip_hash, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, 'queued', 'Queued for processing', ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
      RETURNING ${REQUEST_PUBLIC_COLUMNS}`,
   )
-    .bind(id, query, artist, sourceUrl, notes, actor.actor, clientIpHash, now, now)
+    .bind(id, query, artist, sourceUrl, notes, sheetOnly, initialStage, actor.actor, clientIpHash, now, now)
     .first<RequestRow>();
 
   return jsonResponse({ request: row }, 201);

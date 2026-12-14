@@ -79,6 +79,14 @@ export function getRequestProgress(req: CoverRequest): RequestProgress {
     percent = 91;
   } else if (msg.includes("video") || msg.includes("mp4")) {
     percent = 86;
+  } else if (msg.includes("omr") || msg.includes("homr")) {
+    percent = 44;
+  } else if (msg.includes("solo piano")) {
+    if (msg.includes("search") || msg.includes("fetch") || msg.includes("download")) {
+      percent = 42;
+    } else {
+      percent = 68;
+    }
   } else if (msg.includes("audio") || msg.includes("synth") || msg.includes("piano")) {
     if (msg.includes("fetch") || msg.includes("download")) {
       percent = 36;
@@ -190,6 +198,8 @@ export function formatTrackTag(track: Track): string {
 export function formatSourceKind(sourceKind: string | null | undefined): string {
   if (!sourceKind) return "";
   if (sourceKind === "sheet_music") return "Sheet Music";
+  if (sourceKind === "sheet_music_omr") return "Sheet Music (OMR)";
+  if (sourceKind === "solo_piano_transcription") return "Solo Piano (Transkun)";
   if (sourceKind === "audio_vocal_cover") return "Vocal-Forward Cover";
   return sourceKind.replace(/[_-]+/g, " ");
 }

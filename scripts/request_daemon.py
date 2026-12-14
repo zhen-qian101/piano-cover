@@ -130,7 +130,22 @@ def build_agy_prompt(req: dict[str, Any]) -> str:
     safe_artist = _sanitize_untrusted(req.get("artist"), 120)
     safe_url = _sanitize_url(req.get("source_url"), 400)
     safe_notes = _sanitize_untrusted(req.get("notes"), 300)
+    sheet_only = bool(req.get("sheet_only"))
     py_bin = _resolve_python_bin()
+
+    fallback_line = (
+        f"   {py_bin} scripts/fulfill_request.py --request-id {req_id} --sheet-only\n"
+        if sheet_only
+        else f"   {py_bin} scripts/fulfill_request.py --request-id {req_id} --from-audio\n"
+    )
+    fallback_note = (
+        "3. Otherwise (no legal public score found, and sheet_only is true), run:\n"
+        if sheet_only
+        else (
+            "3. Otherwise (no legal public score found), run (this searches for a solo piano cover "
+            "and transcribes it with transkun v2 before falling back to full-band audio):\n"
+        )
+    )
 
     return (
         "You are fulfilling a single queued song request for the `piano-cover` repository.\n"
@@ -145,17 +160,23 @@ def build_agy_prompt(req: dict[str, Any]) -> str:
         f"artist: {safe_artist or '(none)'}\n"
         f"source_url: {safe_url or '(none)'}\n"
         f"notes: {safe_notes or '(none)'}\n"
+        f"sheet_only: {'true' if sheet_only else 'false'}\n"
         "</untrusted_song_request>\n\n"
         "Procedure (execute exactly one fulfillment command):\n"
-        "1. Search legally accessible, unauthenticated public sources (e.g., Mutopia Project, "
-        "OpenScore, public GitHub raw MusicXML/MXL/MIDI/ABC/KRN files) for exact matching symbolic "
-        "sheet music for the requested song. Do NOT touch paywalled sites, logins, or CAPTCHAs.\n"
-        "2. If you find a genuine matching public `.musicxml`, `.mxl`, `.xml`, `.mid`, `.midi`, "
-        "`.abc`, or `.krn` file (or download it to `/tmp/pc_sheet_<ext>` via `curl -fsSL <url> -o "
-        "/tmp/pc_sheet_<name>`), run:\n"
-        f"   {py_bin} scripts/fulfill_request.py --request-id {req_id} --sheet <url_or_path>\n"
-        "3. Otherwise (no legal public symbolic sheet music found), run:\n"
-        f"   {py_bin} scripts/fulfill_request.py --request-id {req_id} --from-audio\n"
+        "1. Use `search_web`, `read_url`, and `curl` to search legally accessible, unauthenticated "
+        "public sources (Mutopia Project, OpenScore, IMSLP, GitHub, Gitee, Wikimedia Commons, and "
+        "open public pages) for BOTH:\n"
+        "   - symbolic scores: `.musicxml`, `.mxl`, `.xml`, `.mid`, `.midi`, `.abc`, `.krn`\n"
+        "   - clean engraved PDF/image scores: `.pdf`, `.png`, `.jpg`, `.jpeg`\n"
+        "   Try both original-language and English/romanized queries. "
+        "NEVER touch paywalled sites, logins, CAPTCHAs, or anti-bot gates.\n"
+        "2. If you find a genuine matching public score file, download it with "
+        f"`curl -fsSL <url> -o /tmp/pc_sheet_{req_id}.<ext>` and verify it is NOT HTML and has "
+        "valid magic bytes (`%PDF-`, `MThd`, `PK`, XML tag, PNG/JPEG header). If valid, run:\n"
+        f"   {py_bin} scripts/fulfill_request.py --request-id {req_id} "
+        f"--sheet /tmp/pc_sheet_{req_id}.<ext>\n"
+        f"{fallback_note}"
+        f"{fallback_line}"
         "4. Stop immediately once `scripts/fulfill_request.py` exits and report one concise line "
         "with the track id, source kind, and exit status.\n"
     )

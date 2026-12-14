@@ -88,6 +88,7 @@ export function RequestDialog({
   const [query, setQuery] = useState("");
   const [notes, setNotes] = useState("");
   const [sourceUrl, setSourceUrl] = useState("");
+  const [sheetOnly, setSheetOnly] = useState(false);
   const [queryErr, setQueryErr] = useState("");
   const [notesErr, setNotesErr] = useState("");
   const [urlErr, setUrlErr] = useState("");
@@ -262,6 +263,7 @@ export function RequestDialog({
       setQuery("");
       setNotes("");
       setSourceUrl("");
+      setSheetOnly(false);
       setQueryErr("");
       setNotesErr("");
       setUrlErr("");
@@ -310,12 +312,16 @@ export function RequestDialog({
         query: q,
         ...(n ? { notes: n } : {}),
         ...(s ? { source_url: s } : {}),
+        ...(sheetOnly ? { sheet_only: true } : {}),
       });
       setQuery("");
       setNotes("");
       setSourceUrl("");
+      setSheetOnly(false);
       setFormStatus({
-        text: "Queued. Searching open sheet music first.",
+        text: sheetOnly
+          ? "Queued. Searching open sheet music only."
+          : "Queued. Searching open sheet music first.",
         tone: "success",
       });
       onRequestCreated(created);
@@ -399,8 +405,8 @@ export function RequestDialog({
               Request a cover
             </h2>
             <p id="request-dialog-subtitle" className="dialog-subtitle">
-              Searches open sheet music first; otherwise generates a vocal-forward piano cover
-              and publishes it here.
+              Searches open sheet music (symbolic &amp; PDF) first; otherwise transcribes a solo
+              piano cover (or full audio) and publishes it here.
             </p>
           </div>
           <button
@@ -578,7 +584,7 @@ export function RequestDialog({
                   <label className="field-label" htmlFor="request-url-input">
                     Reference URL
                   </label>
-                  <span className="field-hint">Optional · http/https</span>
+                  <span className="field-hint">Optional · sheet URL (.pdf/.musicxml/.mid) or YouTube link</span>
                 </div>
                 <input
                   id="request-url-input"
@@ -601,6 +607,20 @@ export function RequestDialog({
                     {urlErr}
                   </p>
                 ) : null}
+              </div>
+
+              <div className="field field-checkbox">
+                <label className="checkbox-label" htmlFor="request-sheet-only-input">
+                  <input
+                    id="request-sheet-only-input"
+                    name="sheet_only"
+                    type="checkbox"
+                    className="checkbox-input"
+                    checked={sheetOnly}
+                    onChange={(e) => setSheetOnly(e.target.checked)}
+                  />
+                  <span>Sheet music only — skip audio/video fallback if no public score is found</span>
+                </label>
               </div>
 
               <div className="form-footer">
@@ -644,6 +664,7 @@ export function RequestDialog({
                     if (req.stage_message?.trim() && req.status !== "failed") {
                       details.push(req.stage_message.trim());
                     }
+                    if (req.sheet_only) details.push("Sheet only");
                     if (sourceLabel) details.push(sourceLabel);
                     if (relTime) details.push(relTime);
 

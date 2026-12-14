@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import librosa
@@ -135,13 +136,23 @@ def _soft_quantize(notes: list[NoteEvent], beat_times: np.ndarray | None) -> lis
     return out
 
 
+def _resolve_transkun_bin() -> str | None:
+    found = shutil.which("transkun")
+    if found:
+        return found
+    candidate = Path(sys.executable).parent / "transkun"
+    if candidate.is_file():
+        return str(candidate)
+    return None
+
+
 def transcribe_solo_piano_transkun(
     audio_path: Path,
     output_midi: Path,
     device: str = "auto",
 ) -> Path:
     """Transcribe a solo piano recording to MIDI using `transkun` v2."""
-    transkun_cli = shutil.which("transkun")
+    transkun_cli = _resolve_transkun_bin()
     if not transkun_cli:
         raise RuntimeError(
             'Engine `transkun` requires the [ml] extra. Install with: pip install -e ".[ml]"'

@@ -349,11 +349,17 @@ export function App() {
     if (retryingId) return;
     setRetryingId(req.id);
     try {
-      const payload: { query: string; notes?: string; source_url?: string } = {
+      const payload: {
+        query: string;
+        notes?: string;
+        source_url?: string;
+        sheet_only?: boolean;
+      } = {
         query: req.query,
       };
       if (req.notes?.trim()) payload.notes = req.notes.trim();
       if (req.source_url?.trim()) payload.source_url = req.source_url.trim();
+      if (req.sheet_only) payload.sheet_only = true;
       const created = await createCoverRequest(payload);
       handleRequestCreated(created);
     } catch (err) {

@@ -1068,6 +1068,29 @@ html[data-theme="dark"] .request-dialog {
   color: var(--ink);
 }
 
+.field-checkbox {
+  padding-top: 2px;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.checkbox-input {
+  margin: 2px 0 0;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+
 .form-footer {
   display: flex;
   align-items: center;

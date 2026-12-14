@@ -4,10 +4,26 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
-def rasterize_pdf(pdf_path: Path, output_dir: Path, dpi: int = 300) -> list[Path]:
+def _resolve_omr_bin(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path(sys.executable).parent / name
+    if candidate.is_file():
+        return str(candidate)
+    return None
+
+
+def rasterize_pdf(
+    pdf_path: Path,
+    output_dir: Path,
+    dpi: int = 300,
+    max_pages: int | None = None,
+) -> list[Path]:
     """Render each page of a PDF score into a high-resolution PNG using `pypdfium2`."""
     try:
         import pypdfium2 as pdfium
@@ -24,7 +40,10 @@ def rasterize_pdf(pdf_path: Path, output_dir: Path, dpi: int = 300) -> list[Path
     doc = pdfium.PdfDocument(str(pdf_path))
     image_paths: list[Path] = []
     try:
-        for idx in range(len(doc)):
+        page_count = len(doc)
+        if max_pages is not None and max_pages > 0:
+            page_count = min(page_count, max_pages)
+        for idx in range(page_count):
             page = doc[idx]
             bitmap = page.render(scale=scale)
             pil_image = bitmap.to_pil()
@@ -37,7 +56,7 @@ def rasterize_pdf(pdf_path: Path, output_dir: Path, dpi: int = 300) -> list[Path
 
 
 def _run_homr(image_paths: list[Path], output_dir: Path) -> Path:
-    homr_cli = shutil.which("homr")
+    homr_cli = _resolve_omr_bin("homr")
     if not homr_cli:
         raise RuntimeError(
             'OMR backend `homr` is not installed. Install with: pip install -e ".[omr]" '
@@ -49,16 +68,21 @@ def _run_homr(image_paths: list[Path], output_dir: Path) -> Path:
     if proc.returncode != 0:
         raise RuntimeError(f"homr failed ({proc.returncode}): {proc.stderr.strip()[-600:]}")
 
+    # homr 1.0+ writes merged MusicXML alongside images[0] as <stem>.musicxml.
+    expected = image_paths[0].with_suffix(".musicxml")
+    if expected.is_file():
+        return expected
+
     xml_candidates = sorted(
         list(output_dir.glob("*.musicxml")) + list(output_dir.glob("*.xml")),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
     if not xml_candidates:
-        # Check alongside first input image.
         first_dir = image_paths[0].parent
         xml_candidates = sorted(
-            list(first_dir.glob(f"{image_paths[0].stem}*.musicxml")),
+            list(first_dir.glob(f"{image_paths[0].stem}*.musicxml"))
+            + list(first_dir.glob("*.musicxml")),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -68,7 +92,7 @@ def _run_homr(image_paths: list[Path], output_dir: Path) -> Path:
 
 
 def _run_audiveris(input_path: Path, output_dir: Path) -> Path:
-    audiveris_cli = shutil.which("audiveris") or shutil.which("Audiveris")
+    audiveris_cli = _resolve_omr_bin("audiveris") or _resolve_omr_bin("Audiveris")
     if not audiveris_cli:
         raise RuntimeError(
             "OMR backend `audiveris` was not found on PATH. Install Audiveris or use `homr`."
@@ -89,7 +113,12 @@ def _run_audiveris(input_path: Path, output_dir: Path) -> Path:
     return candidates[0]
 
 
-def run_omr(input_path: Path, output_dir: Path, backend: str = "auto") -> Path:
+def run_omr(
+    input_path: Path,
+    output_dir: Path,
+    backend: str = "auto",
+    max_pages: int | None = None,
+) -> Path:
     """Convert a PDF or image of sheet music to MusicXML using `homr` or `audiveris`."""
     input_path = Path(input_path)
     output_dir = Path(output_dir)
@@ -100,9 +129,9 @@ def run_omr(input_path: Path, output_dir: Path, backend: str = "auto") -> Path:
 
     chosen = backend.lower()
     if chosen == "auto":
-        if shutil.which("homr"):
+        if _resolve_omr_bin("homr"):
             chosen = "homr"
-        elif shutil.which("audiveris") or shutil.which("Audiveris"):
+        elif _resolve_omr_bin("audiveris") or _resolve_omr_bin("Audiveris"):
             chosen = "audiveris"
         else:
             raise RuntimeError(
@@ -112,7 +141,7 @@ def run_omr(input_path: Path, output_dir: Path, backend: str = "auto") -> Path:
 
     if chosen == "homr":
         images = (
-            rasterize_pdf(input_path, output_dir / "pages")
+            rasterize_pdf(input_path, output_dir / "pages", max_pages=max_pages)
             if input_path.suffix.lower() == ".pdf"
             else [input_path]
         )
