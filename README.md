@@ -6,7 +6,9 @@ Convert songs into playable **piano covers** — producing **2-track MIDI (with 
 - **Audio & video** (`.mp3`, `.wav`, `.flac`, `.m4a`, `.ogg`, `.mp4`, `.mkv`, `.webm`, and user-supplied URLs)
 - **Live Spotify playback** (ToS- & DRM-compliant PKCE metadata + PipeWire loopback recording)
 
-> Full technical investigation of models, APIs, compatibility notes, and roadmap: **[docs/RESEARCH.md](./docs/RESEARCH.md)**.
+> **Live Showcase:** **[piano-cover.qianzhen0203.workers.dev](https://piano-cover.qianzhen0203.workers.dev)** — Vite + React + TypeScript black-and-white minimalist personal blog featuring curated piano covers, downloadable MIDI/MusicXML/SVG/PDF bundles, and a login-gated song-request queue (Cloudflare D1 + R2 + local `agy` per-request poller).
+>
+> **Docs:** [RESEARCH.md](./docs/RESEARCH.md) · [VIDEO_AND_AUDIO_RENDERING.md](./docs/VIDEO_AND_AUDIO_RENDERING.md) · [GOOGLE_FLOW_FEASIBILITY.md](./docs/GOOGLE_FLOW_FEASIBILITY.md) · [REQUEST_QUEUE.md](./docs/REQUEST_QUEUE.md) · [HUMAN_EXPRESSIVE_PIANO_RESEARCH.md](./docs/HUMAN_EXPRESSIVE_PIANO_RESEARCH.md) · [SPOTIFY_SETUP.md](./docs/SPOTIFY_SETUP.md)
 
 ## Pipeline Architecture
 
@@ -101,6 +103,24 @@ Every conversion writes a clean bundle to `--output-dir` (default `outputs/`):
 | `<name>_page_*.svg` | Scalable vector sheet music pages rendered by Verovio |
 | `<name>.pdf` | Merged multi-page printable sheet music PDF (`--no-pdf` to skip) |
 | `<name>.mp4` | Optional falling-notes piano roll visualization (`--video`) |
+
+## Live Showcase & Request Queue
+
+The public showcase at **[https://piano-cover.qianzhen0203.workers.dev](https://piano-cover.qianzhen0203.workers.dev)** (`web/`) is a Vite + React + TypeScript black-and-white minimalist personal blog deployed on Cloudflare Workers with Static Assets, D1, and R2:
+
+- **Public gallery:** Stream MP3/MP4 covers and download MIDI, Grand Staff MusicXML, Verovio SVG pages, and PDFs (copyrighted/derived assets stay locally under `web/public/media/` — git-ignored — and are served from Cloudflare Assets/R2).
+- **Login-gated song requests:** Authenticated users submit requests stored in Cloudflare D1 (`POST /api/requests`), polled once per minute by a local `agy` per-request poller (`scripts/request_daemon.py` via `scripts/run_request_poller.sh`) that runs headless `agy -p` (with direct script fallback), uploads rendered artifacts to R2, and publishes the track dynamically. See **[docs/REQUEST_QUEUE.md](./docs/REQUEST_QUEUE.md)**.
+
+## Documentation
+
+| Document | Topic |
+| :--- | :--- |
+| [docs/RESEARCH.md](./docs/RESEARCH.md) | Model/library investigation, Essentia-free Pop2Piano, compatibility notes |
+| [docs/VIDEO_AND_AUDIO_RENDERING.md](./docs/VIDEO_AND_AUDIO_RENDERING.md) | Piano audio synthesis (`symusic`, `sfizz`/SFZ, Pianoteq) & minimalist video rendering |
+| [docs/GOOGLE_FLOW_FEASIBILITY.md](./docs/GOOGLE_FLOW_FEASIBILITY.md) | Evaluation of Google Flow / Veo / Lyria vs. deterministic MIDI pipelines |
+| [docs/REQUEST_QUEUE.md](./docs/REQUEST_QUEUE.md) | Cloudflare D1 + R2 login-gated song-request queue & local `agy` poller |
+| [docs/HUMAN_EXPRESSIVE_PIANO_RESEARCH.md](./docs/HUMAN_EXPRESSIVE_PIANO_RESEARCH.md) | 《晚风》 listening/MIDI audit, SOTA expressive piano research, Gemini closed-loop design |
+| [docs/SPOTIFY_SETUP.md](./docs/SPOTIFY_SETUP.md) | Spotify PKCE + PipeWire loopback setup |
 
 ## Development
 

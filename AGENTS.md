@@ -4,6 +4,10 @@ Shared engineering contract, architecture overview, and invariants for all contr
 
 See also:
 - [docs/RESEARCH.md](./docs/RESEARCH.md) — model/library investigation & compatibility notes.
+- [docs/VIDEO_AND_AUDIO_RENDERING.md](./docs/VIDEO_AND_AUDIO_RENDERING.md) — piano audio synthesis & minimalist video rendering evaluation.
+- [docs/GOOGLE_FLOW_FEASIBILITY.md](./docs/GOOGLE_FLOW_FEASIBILITY.md) — Google Flow / Veo / Lyria feasibility report.
+- [docs/REQUEST_QUEUE.md](./docs/REQUEST_QUEUE.md) — Cloudflare D1 + R2 login-gated request queue & local `agy` poller.
+- [docs/HUMAN_EXPRESSIVE_PIANO_RESEARCH.md](./docs/HUMAN_EXPRESSIVE_PIANO_RESEARCH.md) — expressive piano listening audit, SOTA research & hybrid Gemini loop.
 - [docs/SPOTIFY_SETUP.md](./docs/SPOTIFY_SETUP.md) — Spotify PKCE + PipeWire setup.
 - [GEMINI.md](./GEMINI.md) — Antigravity / Gemini workstation & workflow notes.
 
@@ -40,6 +44,13 @@ src/piano_cover/
     └── video.py         # Optional Pillow + ffmpeg falling-notes MP4 visualization
 ```
 
+```text
+web/                     # Vite + React + TS minimalist B&W personal blog + Cloudflare Worker (D1 + R2)
+scripts/                 # Showcase renderers, Cloudflare API client & local `agy` request poller
+```
+
+Live showcase: `https://piano-cover.qianzhen0203.workers.dev` (public streaming/downloads + login-gated song-request workflow backed by Cloudflare D1, R2, and `scripts/request_daemon.py`).
+
 ## Hard Invariants
 
 1. **Python >= 3.12** — Required for `librosa>=1.0` and modern wheels across all extras.
@@ -48,7 +59,8 @@ src/piano_cover/
 4. **Optional heavy deps are strictly lazy-imported** — Importing `piano_cover` or running `hybrid` / sheet-music conversion / tests must NEVER fail when `torch`, `transformers`, `transkun`, `beat_this`, `audio_separator`, `demucs`, `homr`, `spotipy`, or `yt_dlp` are absent.
 5. **No DRM bypass** — Spotify integration uses official PKCE metadata APIs (respecting 2026 Personal-tier limits: no `audio-features`/`preview_url`, search `limit <= 10`) and local PipeWire loopback recording only.
 6. **Offline-safe default test suite** — `pytest` must pass completely offline with zero network calls, zero GPU requirement, and zero external CLI binaries (`ffmpeg`/`fluidsynth`/`musescore`).
-7. **Never commit secrets or large runtime artifacts** — Keep `.env`, `.spotify_cache`, `outputs/`, `models/`, `soundfonts/`, audio/video renders, and model checkpoints git-ignored.
+7. **Never commit secrets or large runtime artifacts** — Keep `.env`, `.spotify_cache`, `outputs/`, `models/`, `soundfonts/`, `web/public/media/`, `web/dist/`, `web/node_modules/`, `web/.wrangler/`, audio/video renders, and model checkpoints git-ignored.
+8. **Pin `symusic>=0.5,<0.6`** — Avoids the `symusic 0.6.0` Eigen return-type crash in `synth.render`.
 
 ## Standard Commands
 

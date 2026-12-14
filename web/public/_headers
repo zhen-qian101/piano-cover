@@ -1,0 +1,30 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/media/tracks.json
+  Cache-Control: public, max-age=60, stale-while-revalidate=300
+
+/media/*/*.mp3
+  Cache-Control: public, max-age=86400
+
+/media/*/*.mp4
+  Cache-Control: public, max-age=86400
+
+/media/*/*.png
+  Cache-Control: public, max-age=86400
+
+/media/*/*.mid
+  Cache-Control: public, max-age=86400
+
+/media/*/*.musicxml
+  Cache-Control: public, max-age=86400
+
+/media/*/*.svg
+  Cache-Control: public, max-age=86400
+
+/media/*/*.pdf
+  Cache-Control: public, max-age=86400

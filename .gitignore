@@ -54,6 +54,12 @@ outputs/**/*.musicxml
 outputs/**/*.svg
 outputs/**/*.pdf
 
+# Web showcase media & build outputs (deployed to Cloudflare Assets / R2, never committed)
+web/public/media/
+web/dist/
+web/node_modules/
+web/.wrangler/
+
 # OS / editor noise
 .DS_Store
 Thumbs.db
