@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import {
   ACTIVE_REQUEST_STATUSES,
   ApiError,
+  PROGRESS_STEPS,
   REQUEST_STATUS_LABELS,
   createCoverRequest,
   formatRelativeTime,
   formatSourceKind,
+  getRequestProgress,
   isHttpUrl,
   login,
   logout,
@@ -24,6 +26,8 @@ interface RequestDialogProps {
   onLogoutComplete: () => void;
   onSessionExpired: (message: string) => void;
   onRequestCreated: (created: CoverRequest | null) => void;
+  onRetryRequest: (req: CoverRequest) => Promise<void>;
+  retryingId: string | null;
   onListenTrack: (trackId: string) => Promise<boolean>;
   onAfterOpenCheck: () => void;
 }
@@ -53,6 +57,8 @@ export function RequestDialog({
   onLogoutComplete,
   onSessionExpired,
   onRequestCreated,
+  onRetryRequest,
+  retryingId,
   onListenTrack,
   onAfterOpenCheck,
 }: RequestDialogProps) {
@@ -642,6 +648,8 @@ export function RequestDialog({
                     if (relTime) details.push(relTime);
 
                     const canListen = req.status === "completed" && Boolean(req.track_id);
+                    const progress = getRequestProgress(req);
+                    const isRetryingThis = retryingId === req.id;
 
                     return (
                       <li key={req.id} className="queue-item">
@@ -649,8 +657,50 @@ export function RequestDialog({
                           <span className="queue-query">{req.query}</span>
                           <span className="status-pill" data-status={statusGroup}>
                             <span className="status-dot" aria-hidden="true" />
-                            <span>{REQUEST_STATUS_LABELS[req.status]}</span>
+                            <span>
+                              {progress.isActive
+                                ? `${REQUEST_STATUS_LABELS[req.status]} · ${progress.percent}%`
+                                : REQUEST_STATUS_LABELS[req.status]}
+                            </span>
                           </span>
+                        </div>
+
+                        <div className="queue-progress">
+                          <div
+                            className="progress-track"
+                            role="progressbar"
+                            aria-label={`${req.query} progress`}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={progress.percent}
+                          >
+                            <div
+                              className={`progress-fill${
+                                progress.isActive
+                                  ? " progress-fill--active"
+                                  : progress.isFailed
+                                    ? " progress-fill--failed"
+                                    : ""
+                              }`}
+                              style={{ width: `${progress.percent}%` }}
+                            />
+                          </div>
+                          <ol className="progress-steps" aria-label="Pipeline stages">
+                            {PROGRESS_STEPS.map((label, idx) => {
+                              const stateClass = progress.isFailed
+                                ? " is-failed"
+                                : progress.isDone || idx < progress.stepIndex
+                                  ? " is-done"
+                                  : idx === progress.stepIndex
+                                    ? " is-current"
+                                    : "";
+                              return (
+                                <li key={label} className={`progress-step${stateClass}`}>
+                                  {label}
+                                </li>
+                              );
+                            })}
+                          </ol>
                         </div>
 
                         {details.length > 0 || canListen ? (
@@ -669,8 +719,20 @@ export function RequestDialog({
                           </div>
                         ) : null}
 
-                        {req.status === "failed" && req.error_message?.trim() ? (
-                          <p className="queue-error">{req.error_message.trim()}</p>
+                        {req.status === "failed" ? (
+                          <div className="queue-error-row">
+                            <p className="queue-error">
+                              {req.error_message?.trim() || "Conversion failed."}
+                            </p>
+                            <button
+                              type="button"
+                              className="queue-retry-btn"
+                              disabled={isRetryingThis}
+                              onClick={() => void onRetryRequest(req)}
+                            >
+                              {isRetryingThis ? "Retrying…" : "Retry"}
+                            </button>
+                          </div>
                         ) : null}
                       </li>
                     );

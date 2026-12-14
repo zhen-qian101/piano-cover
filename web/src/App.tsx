@@ -4,6 +4,7 @@ import {
   ApiError,
   REQUEST_POLL_INTERVAL_MS,
   THEME_STORAGE_KEY,
+  createCoverRequest,
   fetchAuthMe,
   fetchCoverRequests,
   fetchTracksCatalog,
@@ -13,6 +14,7 @@ import { BlogFooter } from "./components/BlogFooter";
 import { BlogHeader } from "./components/BlogHeader";
 import { EntryStage } from "./components/EntryStage";
 import { RequestDialog } from "./components/RequestDialog";
+import { RequestProgressBanner } from "./components/RequestProgressBanner";
 import type { AuthUser, CoverRequest, RequestStatus, ThemeMode, Track, ViewMode } from "./types";
 
 function readInitialTheme(): ThemeMode {
@@ -42,6 +44,8 @@ export function App() {
   const [requests, setRequests] = useState<CoverRequest[]>([]);
   const [requestsLoaded, setRequestsLoaded] = useState(false);
   const [requestsError, setRequestsError] = useState(false);
+  const [dismissedBannerKey, setDismissedBannerKey] = useState("");
+  const [retryingId, setRetryingId] = useState<string | null>(null);
 
   const stageRef = useRef<HTMLElement | null>(null);
   const authGenRef = useRef(0);
@@ -191,6 +195,21 @@ export function App() {
     [authUser, requests],
   );
 
+  const bannerRequest = useMemo(() => {
+    if (!authUser || requests.length === 0) return null;
+    const active = requests.find((r) => ACTIVE_REQUEST_STATUSES.has(r.status));
+    if (active) return active;
+
+    const latest = requests[0];
+    const key = `${latest.id}:${latest.updated_at || latest.created_at}`;
+    if (dismissedBannerKey === key) return null;
+    const ts = Date.parse(latest.updated_at || latest.created_at);
+    if (Number.isFinite(ts) && Date.now() - ts <= 30 * 60 * 1000) {
+      return latest;
+    }
+    return null;
+  }, [authUser, requests, dismissedBannerKey]);
+
   // Poll /api/requests every 5s ONLY when authenticated AND (dialog open OR active requests) AND visible.
   useEffect(() => {
     if (!authUser) return;
@@ -275,8 +294,35 @@ export function App() {
       hasSeenInitialRequestsRef.current = true;
       setRequestsLoaded(true);
       setRequestsError(false);
+      setDismissedBannerKey("");
     }
     void pollRequests();
+  };
+
+  const handleRetryRequest = async (req: CoverRequest) => {
+    if (retryingId) return;
+    setRetryingId(req.id);
+    try {
+      const payload: { query: string; notes?: string; source_url?: string } = {
+        query: req.query,
+      };
+      if (req.notes?.trim()) payload.notes = req.notes.trim();
+      if (req.source_url?.trim()) payload.source_url = req.source_url.trim();
+      const created = await createCoverRequest(payload);
+      handleRequestCreated(created);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        authGenRef.current += 1;
+        authUserRef.current = null;
+        clearAuthAndQueue("Your session expired. Sign in to retry.");
+      }
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
+  const handleDismissBanner = (req: CoverRequest) => {
+    setDismissedBannerKey(`${req.id}:${req.updated_at || req.created_at}`);
   };
 
   const handleListenTrack = async (trackId: string): Promise<boolean> => {
@@ -299,6 +345,18 @@ export function App() {
         onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
         onOpenRequest={() => setDialogOpen(true)}
       />
+
+      {authUser && bannerRequest ? (
+        <RequestProgressBanner
+          request={bannerRequest}
+          activeCount={activeRequestCount}
+          isRetrying={retryingId === bannerRequest.id}
+          onOpenDialog={() => setDialogOpen(true)}
+          onListen={(trackId) => void handleListenTrack(trackId)}
+          onRetry={handleRetryRequest}
+          onDismiss={handleDismissBanner}
+        />
+      ) : null}
 
       <main className="blog-main shell">
         {tracksState === "loading" ? (
@@ -354,6 +412,8 @@ export function App() {
         onLogoutComplete={handleLogoutComplete}
         onSessionExpired={handleSessionExpired}
         onRequestCreated={handleRequestCreated}
+        onRetryRequest={handleRetryRequest}
+        retryingId={retryingId}
         onListenTrack={handleListenTrack}
         onAfterOpenCheck={handleAfterOpenCheck}
       />

@@ -48,6 +48,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -919,19 +920,25 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
     found_title = req.song_title.strip() or title_hint
     found_artist = artist_hint
 
+    node_bin = shutil.which("node")
+    candidates_list: list[tuple[float, str, str, str]] = []
+
     if req.source_url and _is_http_url(req.source_url):
-        selected_url = req.source_url.strip()
+        candidates_list.append((10.0, req.source_url.strip(), found_title, found_artist))
     else:
         search_q = f"{title_hint} {artist_hint}".strip()
+        search_cmd = [
+            yt_dlp,
+            "--no-playlist",
+            "--dump-json",
+            "--flat-playlist",
+            "--no-warnings",
+        ]
+        if node_bin:
+            search_cmd.extend(["--js-runtimes", f"node:{node_bin}"])
+        search_cmd.append(f"ytsearch8:{search_q}")
         proc = subprocess.run(
-            [
-                yt_dlp,
-                "--no-playlist",
-                "--dump-json",
-                "--flat-playlist",
-                "--no-warnings",
-                f"ytsearch8:{search_q}",
-            ],
+            search_cmd,
             capture_output=True,
             text=True,
             timeout=45,
@@ -941,7 +948,7 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
             raise RuntimeError(f"yt-dlp search failed: {proc.stderr.strip()[-400:]}")
 
         q_toks = _tokenize(search_q)
-        best_score = -1e9
+        seen_urls: set[str] = set()
         for line in proc.stdout.splitlines():
             line = line.strip()
             if not line:
@@ -954,8 +961,9 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
             vid = meta.get("id") or ""
             if not entry_url.startswith("http") and vid:
                 entry_url = f"https://www.youtube.com/watch?v={vid}"
-            if not entry_url:
+            if not entry_url or entry_url in seen_urls:
                 continue
+            seen_urls.add(entry_url)
             t_str = str(meta.get("title") or "")
             t_low = t_str.lower()
             dur = float(meta.get("duration") or 0.0)
@@ -978,41 +986,50 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
             cand_toks = _tokenize(f"{t_str} {ch}")
             if q_toks:
                 score += 4.0 * (len(q_toks & cand_toks) / float(len(q_toks)))
-            if score > best_score:
-                best_score = score
-                selected_url = entry_url
-                if t_str:
-                    found_title = t_str
-                if ch and not found_artist:
-                    found_artist = re.sub(r"\s*-\s*Topic$", "", ch, flags=re.I).strip()
+            cand_title = t_str or found_title
+            cand_artist = artist_hint or (
+                re.sub(r"\s*-\s*Topic$", "", ch, flags=re.I).strip() if ch else ""
+            )
+            candidates_list.append((score, entry_url, cand_title, cand_artist))
 
-        if not selected_url:
+        if not candidates_list:
             raise RuntimeError(f"No suitable public audio result found for {search_q!r}.")
+        candidates_list.sort(key=lambda item: item[0], reverse=True)
 
-    raw_audio = work_dir / "source_audio.%(ext)s"
-    dl = subprocess.run(
-        [
+    downloaded: Path | None = None
+    last_err = ""
+    for attempt_idx, (_score, cand_url, cand_title, cand_artist) in enumerate(
+        candidates_list[:3], start=1
+    ):
+        for stale in work_dir.glob("source_audio.*"):
+            if stale.is_file():
+                stale.unlink()
+        raw_audio = work_dir / "source_audio.%(ext)s"
+        dl_cmd = [
             yt_dlp,
             "--no-playlist",
             "--no-warnings",
-            "-f",
-            "bestaudio/best",
-            "-o",
-            str(raw_audio),
-            selected_url,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    if dl.returncode != 0:
-        _check_ytdlp_error_for_blocks(dl.stderr)
-        raise RuntimeError(f"yt-dlp download failed ({dl.returncode}): {dl.stderr.strip()[-400:]}")
+        ]
+        if node_bin:
+            dl_cmd.extend(["--js-runtimes", f"node:{node_bin}"])
+        dl_cmd.extend(["-f", "bestaudio/best", "-o", str(raw_audio), cand_url])
+        dl = subprocess.run(dl_cmd, capture_output=True, text=True, timeout=180)
+        if dl.returncode != 0:
+            _check_ytdlp_error_for_blocks(dl.stderr)
+            last_err = f"yt-dlp download failed ({dl.returncode}): {dl.stderr.strip()[-400:]}"
+            print(f"[WARN] Audio attempt {attempt_idx} failed for {cand_url}: {last_err}")
+            continue
+        found = [p for p in work_dir.glob("source_audio.*") if p.is_file() and p.suffix != ".part"]
+        if found:
+            downloaded = found[0]
+            selected_url = cand_url
+            found_title = cand_title
+            found_artist = cand_artist
+            break
+        last_err = "yt-dlp completed without producing an audio file."
 
-    candidates = [p for p in work_dir.glob("source_audio.*") if p.is_file() and p.suffix != ".part"]
-    if not candidates:
-        raise RuntimeError("yt-dlp completed without producing an audio file.")
-    downloaded = candidates[0]
+    if downloaded is None:
+        raise RuntimeError(last_err or "yt-dlp failed to download any candidate audio.")
 
     full_wav = work_dir / "full_song.wav"
     dec = subprocess.run(
@@ -1776,6 +1793,7 @@ def _build_vocal_cover_arrangement(
     max_duration_sec: float,
     work_dir: Path,
     device: str,
+    on_stage: Callable[[str], None] | None = None,
 ) -> tuple[
     PianoArrangement,
     list[NoteEvent],
@@ -1786,6 +1804,8 @@ def _build_vocal_cover_arrangement(
     dict[str, object],
 ]:
     """Generalized RTX 5090 vocal-forward Pop2Piano + torchfcpe arrangement for ANY song."""
+    if on_stage:
+        on_stage("Tracking beats & extracting vocal melody…")
     tempo_bpm, beats, downbeats, bpb = _track_beats_and_meter(full_wav, device)
     s_bar, e_bar, t_slice_start, t_slice_end = _select_highlight_bars(
         downbeats, vocals_wav, full_wav, max_duration_sec
@@ -1849,6 +1869,8 @@ def _build_vocal_cover_arrangement(
     )
 
     # Pop2Piano multi-composer benchmark
+    if on_stage:
+        on_stage("Generating piano arrangement (Pop2Piano)…")
     p2p_mid, best_comp, bench_report = _benchmark_pop2piano_composers(
         full_wav=full_wav,
         backing_wav=backing_wav,
@@ -3000,6 +3022,7 @@ def _render_bundle(
     double_key_set: set[tuple[int, int]],
     target_lead_db: float,
     media_dir: Path,
+    on_stage: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     media_dir.mkdir(parents=True, exist_ok=True)
     for old_svg in media_dir.glob(f"{track_id}_page_*.svg"):
@@ -3010,6 +3033,8 @@ def _render_bundle(
     mp4_path = media_dir / f"{track_id}.mp4"
     poster_path = media_dir / "poster.png"
 
+    if on_stage:
+        on_stage("Engraving Grand Staff sheet music…")
     write_midi(arr, midi_path)
     musicxml_path, svg_paths, pdf_path = render_sheet_music(
         arr,
@@ -3024,6 +3049,8 @@ def _render_bundle(
     with tempfile.TemporaryDirectory(prefix=f"pc_render_{track_id[:16]}_") as td:
         tmp = Path(td)
         master_wav = tmp / f"{track_id}_master.wav"
+        if on_stage:
+            on_stage("Rendering stereo grand piano audio…")
         dur_sec, rms_wav, tp_wav_db, backend_label, mix_stats = _render_stems_and_master(
             melody_notes=melody_stem_notes,
             accomp_notes=accomp_stem_notes,
@@ -3049,6 +3076,8 @@ def _render_bundle(
             encode_audio(master_wav, mp3_path, bitrate="192k")
             mp3_rms_db, mp3_pk_db, mp3_tp_db = _measure_encoded_audio_stats(mp3_path)
 
+        if on_stage:
+            on_stage("Rendering minimalist piano video…")
         _render_video_and_poster(
             arr=arr,
             title=title,
@@ -3259,7 +3288,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.dry_run,
                     status="converting",
                     source_kind=source_kind,
-                    stage_message="Fetching audio and separating stems…",
+                    stage_message="Fetching source audio…",
                 )
                 full_wav, found_title, found_artist, src_url = _fetch_audio_ytdlp(req, work_dir)
                 title = req.song_title.strip() or found_title
@@ -3300,13 +3329,17 @@ def main(argv: list[str] | None = None) -> int:
                     difficulty = Difficulty.ADVANCED
                     target_lead_db = 4.0
                 else:
-                    _safe_update_request(
-                        req.request_id,
-                        args.dry_run,
-                        status="converting",
-                        source_kind=source_kind,
-                        stage_message="Separating vocals, tracking beats & running Pop2Piano…",
-                    )
+
+                    def _report_convert_stage(msg: str) -> None:
+                        _safe_update_request(
+                            req.request_id,
+                            args.dry_run,
+                            status="converting",
+                            source_kind=source_kind,
+                            stage_message=msg,
+                        )
+
+                    _report_convert_stage("Separating vocal & instrumental stems (Demucs)…")
                     vocals_wav, bass_wav, backing_wav = _separate_stems_demucs(
                         full_wav, work_dir, device
                     )
@@ -3331,6 +3364,7 @@ def main(argv: list[str] | None = None) -> int:
                         max_duration_sec=args.max_duration,
                         work_dir=work_dir,
                         device=device,
+                        on_stage=_report_convert_stage,
                     )
                     subtitle = f"{artist} · Vocal-Forward Piano Cover"
                     description = (
@@ -3344,15 +3378,17 @@ def main(argv: list[str] | None = None) -> int:
                     difficulty = Difficulty.ADVANCED
                     target_lead_db = TARGET_VOCAL_LEAD_DB_AUDIO
 
-            _safe_update_request(
-                req.request_id,
-                args.dry_run,
-                status="converting",
-                source_kind=source_kind,
-                song_title=title,
-                artist=artist_hint or arr.metadata.artist,
-                stage_message="Rendering grand-piano audio, minimalist video & engraved score…",
-            )
+            def _report_render_stage(msg: str) -> None:
+                _safe_update_request(
+                    req.request_id,
+                    args.dry_run,
+                    status="converting",
+                    source_kind=source_kind,
+                    song_title=title,
+                    artist=artist_hint or arr.metadata.artist,
+                    stage_message=msg,
+                )
+
             manifest, render_stats = _render_bundle(
                 track_id=track_id,
                 title=title,
@@ -3368,6 +3404,7 @@ def main(argv: list[str] | None = None) -> int:
                 double_key_set=dbl_keys,
                 target_lead_db=target_lead_db,
                 media_dir=media_dir,
+                on_stage=_report_render_stage,
             )
 
         result_payload = {
@@ -3387,7 +3424,7 @@ def main(argv: list[str] | None = None) -> int:
                 status="uploading",
                 source_kind=source_kind,
                 track_id=track_id,
-                stage_message="Publishing audio, video & engraved sheets to Cloudflare R2…",
+                stage_message="Uploading track bundle to Cloudflare R2…",
             )
             upload_res = cf_api.upload_track_bundle(track_id, media_dir, manifest)
             result_payload["uploaded"] = True

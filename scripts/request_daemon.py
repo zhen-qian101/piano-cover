@@ -100,7 +100,8 @@ def build_agy_settings() -> dict[str, Any]:
             "allow": [
                 "read_url(*)",
                 f"command({py_bin} scripts/fulfill_request.py *)",
-                "command(curl -fsSL * -o /tmp/pc_sheet_*)",
+                "command(python scripts/fulfill_request.py *)",
+                "command(curl *)",
             ],
             "deny": [
                 "write_file(src/**)",

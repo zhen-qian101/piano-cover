@@ -42,6 +42,68 @@ export const REQUEST_STATUS_LABELS: Record<RequestStatus, string> = {
   failed: "failed",
 };
 
+export const PROGRESS_STEPS = ["Queued", "Sheet", "Convert", "Upload", "Ready"] as const;
+
+export interface RequestProgress {
+  percent: number;
+  stepIndex: number;
+  isActive: boolean;
+  isFailed: boolean;
+  isDone: boolean;
+}
+
+export function getRequestProgress(req: CoverRequest): RequestProgress {
+  if (req.status === "completed") {
+    return { percent: 100, stepIndex: 4, isActive: false, isFailed: false, isDone: true };
+  }
+  if (req.status === "failed") {
+    return { percent: 100, stepIndex: -1, isActive: false, isFailed: true, isDone: false };
+  }
+  if (req.status === "queued") {
+    return { percent: 10, stepIndex: 0, isActive: true, isFailed: false, isDone: false };
+  }
+  if (req.status === "claimed") {
+    return { percent: 18, stepIndex: 1, isActive: true, isFailed: false, isDone: false };
+  }
+  if (req.status === "searching_sheet") {
+    return { percent: 28, stepIndex: 1, isActive: true, isFailed: false, isDone: false };
+  }
+  if (req.status === "uploading") {
+    return { percent: 95, stepIndex: 3, isActive: true, isFailed: false, isDone: false };
+  }
+
+  // Refine `converting` percent from the live stage_message milestone.
+  const msg = (req.stage_message ?? "").toLowerCase();
+  let percent = 58;
+  if (msg.includes("sheet") || msg.includes("engrav") || msg.includes("svg") || msg.includes("pdf")) {
+    percent = 91;
+  } else if (msg.includes("video") || msg.includes("mp4")) {
+    percent = 86;
+  } else if (msg.includes("audio") || msg.includes("synth") || msg.includes("piano")) {
+    if (msg.includes("fetch") || msg.includes("download")) {
+      percent = 36;
+    } else if (msg.includes("pop2piano") || msg.includes("transkun") || msg.includes("arrang")) {
+      percent = 72;
+    } else {
+      percent = 80;
+    }
+  } else if (msg.includes("pop2piano") || msg.includes("transkun") || msg.includes("arrang")) {
+    percent = 72;
+  } else if (
+    msg.includes("beat") ||
+    msg.includes("vocal") ||
+    msg.includes("melody") ||
+    msg.includes("f0")
+  ) {
+    percent = 60;
+  } else if (msg.includes("demucs") || msg.includes("separat") || msg.includes("stem")) {
+    percent = 48;
+  } else if (msg.includes("fetch") || msg.includes("download")) {
+    percent = 36;
+  }
+  return { percent, stepIndex: 2, isActive: true, isFailed: false, isDone: false };
+}
+
 const KNOWN_STATUSES: ReadonlySet<string> = new Set<RequestStatus>([
   "queued",
   "claimed",
