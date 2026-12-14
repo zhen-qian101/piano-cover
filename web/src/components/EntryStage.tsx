@@ -14,7 +14,11 @@ interface EntryStageProps {
   index: number;
   mode: ViewMode;
   dialogOpen: boolean;
+  canDelete: boolean;
+  isDeleting: boolean;
+  deleteError: string;
   onModeChange: (mode: ViewMode) => void;
+  onDelete: (track: Track) => Promise<boolean>;
   stageRef: React.RefObject<HTMLElement | null>;
 }
 
@@ -68,7 +72,11 @@ export function EntryStage({
   index,
   mode,
   dialogOpen,
+  canDelete,
+  isDeleting,
+  deleteError,
   onModeChange,
+  onDelete,
   stageRef,
 }: EntryStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -82,6 +90,7 @@ export function EntryStage({
   const [isMuted, setIsMuted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(track.duration_sec || 0);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   const videoUrl = sanitizeUrl(track.video_url);
   const posterUrl = sanitizeUrl(track.poster_url);
@@ -123,6 +132,11 @@ export function EntryStage({
       a.load();
     }
   }, [track.id, track.duration_sec]);
+
+  // Reset inline delete confirmation when track or admin status changes.
+  useEffect(() => {
+    setConfirmingDelete(false);
+  }, [track.id, canDelete]);
 
   // Reset score loading indicator when SVG URL changes.
   useEffect(() => {
@@ -411,27 +425,75 @@ export function EntryStage({
         </div>
       </div>
 
-      {downloads.length > 0 ? (
-        <div className="downloads-strip" aria-label="Downloads">
-          <span className="eyebrow">Files</span>
-          <div className="download-links">
-            {downloads.map((item) => (
-              <a
-                key={item.label}
-                className="dl-link"
-                href={item.url}
-                download={item.download ? "" : undefined}
-                target={item.download ? undefined : "_blank"}
-                rel={item.download ? undefined : "noopener noreferrer"}
-              >
-                <span>{item.label}</span>
-                <span className="dl-arrow" aria-hidden="true">
-                  {item.download ? "↓" : "↗"}
-                </span>
-              </a>
-            ))}
-          </div>
+      {downloads.length > 0 || canDelete ? (
+        <div className="downloads-strip" aria-label={downloads.length > 0 ? "Downloads" : "Entry actions"}>
+          {downloads.length > 0 ? (
+            <>
+              <span className="eyebrow">Files</span>
+              <div className="download-links">
+                {downloads.map((item) => (
+                  <a
+                    key={item.label}
+                    className="dl-link"
+                    href={item.url}
+                    download={item.download ? "" : undefined}
+                    target={item.download ? undefined : "_blank"}
+                    rel={item.download ? undefined : "noopener noreferrer"}
+                  >
+                    <span>{item.label}</span>
+                    <span className="dl-arrow" aria-hidden="true">
+                      {item.download ? "↓" : "↗"}
+                    </span>
+                  </a>
+                ))}
+              </div>
+            </>
+          ) : null}
+
+          {canDelete ? (
+            <div className="entry-delete-controls">
+              {isDeleting ? (
+                <span className="delete-prompt">Deleting…</span>
+              ) : confirmingDelete ? (
+                <>
+                  <span className="delete-prompt">Delete entry?</span>
+                  <button
+                    type="button"
+                    className="delete-confirm-btn"
+                    onClick={() => {
+                      setConfirmingDelete(false);
+                      void onDelete(track);
+                    }}
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    className="delete-cancel-btn"
+                    onClick={() => setConfirmingDelete(false)}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="entry-delete-btn"
+                  aria-label={`Delete ${track.title}`}
+                  onClick={() => setConfirmingDelete(true)}
+                >
+                  Delete
+                </button>
+              )}
+            </div>
+          ) : null}
         </div>
+      ) : null}
+
+      {deleteError ? (
+        <p className="entry-delete-error" role="alert">
+          {deleteError}
+        </p>
       ) : null}
     </article>
   );

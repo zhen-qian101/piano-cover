@@ -822,18 +822,54 @@ function validateTrackManifest(raw: unknown): TrackManifest | null {
   };
 }
 
+async function loadStaticTracks(request: Request, env: Env): Promise<TrackManifest[]> {
+  const staticUrl = new URL("/media/tracks.json", request.url);
+  const staticResponse = await env.ASSETS.fetch(new Request(staticUrl.toString(), { method: "GET" }));
+  if (!staticResponse.ok) {
+    await cancelUnusedBody(staticResponse);
+    return [];
+  }
+  const result: TrackManifest[] = [];
+  try {
+    const staticPayload: unknown = await staticResponse.json();
+    if (Array.isArray(staticPayload)) {
+      for (const item of staticPayload) {
+        const parsed = validateTrackManifest(item);
+        if (parsed) {
+          result.push(parsed);
+        }
+      }
+    }
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        message: "failed to parse static tracks.json",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
+  return result;
+}
+
 async function handleGetTracks(request: Request, env: Env): Promise<Response> {
   const merged: TrackManifest[] = [];
   const seenIds = new Set<string>();
 
-  const dbResult = await env.DB.prepare(
-    "SELECT id, manifest_json FROM tracks ORDER BY created_at DESC",
-  ).all<{ id: string; manifest_json: string }>();
+  const [dbResult, deletedResult] = await Promise.all([
+    env.DB.prepare("SELECT id, manifest_json FROM tracks ORDER BY created_at DESC").all<{
+      id: string;
+      manifest_json: string;
+    }>(),
+    env.DB.prepare("SELECT id FROM deleted_tracks").all<{ id: string }>(),
+  ]);
+
+  const deletedIds = new Set(deletedResult.results.map((r) => r.id));
 
   for (const row of dbResult.results) {
+    if (deletedIds.has(row.id)) continue;
     try {
       const parsed = validateTrackManifest(JSON.parse(row.manifest_json));
-      if (parsed && !seenIds.has(parsed.id)) {
+      if (parsed && !deletedIds.has(parsed.id) && !seenIds.has(parsed.id)) {
         seenIds.add(parsed.id);
         merged.push(parsed);
       }
@@ -848,30 +884,12 @@ async function handleGetTracks(request: Request, env: Env): Promise<Response> {
     }
   }
 
-  const staticUrl = new URL("/media/tracks.json", request.url);
-  const staticResponse = await env.ASSETS.fetch(new Request(staticUrl.toString(), { method: "GET" }));
-  if (staticResponse.ok) {
-    try {
-      const staticPayload: unknown = await staticResponse.json();
-      if (Array.isArray(staticPayload)) {
-        for (const item of staticPayload) {
-          const parsed = validateTrackManifest(item);
-          if (parsed && !seenIds.has(parsed.id)) {
-            seenIds.add(parsed.id);
-            merged.push(parsed);
-          }
-        }
-      }
-    } catch (error) {
-      console.error(
-        JSON.stringify({
-          message: "failed to parse static tracks.json",
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+  const staticTracks = await loadStaticTracks(request, env);
+  for (const parsed of staticTracks) {
+    if (!deletedIds.has(parsed.id) && !seenIds.has(parsed.id)) {
+      seenIds.add(parsed.id);
+      merged.push(parsed);
     }
-  } else {
-    await cancelUnusedBody(staticResponse);
   }
 
   return jsonResponse(merged, 200);
@@ -1259,18 +1277,24 @@ async function handleAdminUpsertTrack(request: Request, env: Env): Promise<Respo
   }
 
   const now = new Date().toISOString();
-  await env.DB.prepare(
-    `INSERT INTO tracks (id, manifest_json, created_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET manifest_json = excluded.manifest_json`,
-  )
-    .bind(manifest.id, JSON.stringify(manifest), now)
-    .run();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO tracks (id, manifest_json, created_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET manifest_json = excluded.manifest_json`,
+    ).bind(manifest.id, JSON.stringify(manifest), now),
+    env.DB.prepare("DELETE FROM deleted_tracks WHERE id = ?").bind(manifest.id),
+  ]);
 
   return jsonResponse({ ok: true, id: manifest.id }, 200);
 }
 
-async function handleAdminDeleteTrack(env: Env, trackId: string): Promise<Response> {
+async function deleteTrackById(
+  request: Request,
+  env: Env,
+  trackId: string,
+  deletedBy: string,
+): Promise<Response> {
   if (!TRACK_ID_RE.test(trackId)) {
     return jsonResponse({ error: "Invalid track_id" }, 400);
   }
@@ -1293,11 +1317,63 @@ async function handleAdminDeleteTrack(env: Env, trackId: string): Promise<Respon
     .bind(trackId)
     .first<{ id: string }>();
 
-  if (!deletedRow && deletedR2Objects === 0) {
+  const staticTracks = await loadStaticTracks(request, env);
+  const isStatic = staticTracks.some((t) => t.id === trackId);
+
+  if (isStatic) {
+    const alreadyTombstoned = await env.DB.prepare(
+      "SELECT id FROM deleted_tracks WHERE id = ? LIMIT 1",
+    )
+      .bind(trackId)
+      .first<{ id: string }>();
+    if (!deletedRow && deletedR2Objects === 0 && alreadyTombstoned) {
+      return jsonResponse({ error: "Track not found" }, 404);
+    }
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO deleted_tracks (id, deleted_at, deleted_by)
+       VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         deleted_at = excluded.deleted_at,
+         deleted_by = excluded.deleted_by`,
+    )
+      .bind(trackId, now, deletedBy)
+      .run();
+  } else if (!deletedRow && deletedR2Objects === 0) {
     return jsonResponse({ error: "Track not found" }, 404);
   }
 
-  return jsonResponse({ ok: true, id: trackId, deleted_r2_objects: deletedR2Objects }, 200);
+  await env.DB.prepare("UPDATE requests SET track_id = NULL WHERE track_id = ?")
+    .bind(trackId)
+    .run();
+
+  return jsonResponse(
+    { ok: true, id: trackId, deleted_r2_objects: deletedR2Objects, tombstoned: isStatic },
+    200,
+  );
+}
+
+async function handleDeleteTrack(
+  request: Request,
+  env: Env,
+  trackId: string,
+): Promise<Response> {
+  const actor = await resolveRequestActor(request, env);
+  if (!actor) {
+    return jsonResponse({ error: "Authentication required" }, 401);
+  }
+  if (actor.kind === "session" && actor.user?.role !== "admin") {
+    return jsonResponse({ error: "Admin privileges required" }, 403);
+  }
+  return deleteTrackById(request, env, trackId, actor.actor);
+}
+
+async function handleAdminDeleteTrack(
+  request: Request,
+  env: Env,
+  trackId: string,
+): Promise<Response> {
+  return deleteTrackById(request, env, trackId, "admin-token");
 }
 
 async function handleAdminUpsertUser(request: Request, env: Env): Promise<Response> {
@@ -1378,6 +1454,15 @@ async function routeApi(request: Request, env: Env, ctx: ExecutionContext, url: 
     return handleGetTracks(request, env);
   }
 
+  // Delete track (admin session cookie OR Bearer admin token)
+  const trackMatch = /^\/api\/tracks\/([^/]+)$/.exec(pathname);
+  if (trackMatch) {
+    if (method !== "DELETE") return methodNotAllowed("DELETE");
+    const trackId = safeDecodeSegment(trackMatch[1]);
+    if (!trackId) return jsonResponse({ error: "Invalid track_id" }, 400);
+    return handleDeleteTrack(request, env, trackId);
+  }
+
   // Auth endpoints
   if (pathname === "/api/auth/me") {
     if (method !== "GET") return methodNotAllowed("GET");
@@ -1441,7 +1526,7 @@ async function routeApi(request: Request, env: Env, ctx: ExecutionContext, url: 
       if (method !== "DELETE") return methodNotAllowed("DELETE");
       const trackId = safeDecodeSegment(adminTrackMatch[1]);
       if (!trackId) return jsonResponse({ error: "Invalid track_id" }, 400);
-      return handleAdminDeleteTrack(env, trackId);
+      return handleAdminDeleteTrack(request, env, trackId);
     }
 
     if (pathname === "/api/admin/users") {
@@ -1480,6 +1565,18 @@ export default {
           return new Response("Method Not Allowed", {
             status: 405,
             headers: { Allow: "GET, HEAD" },
+          });
+        }
+
+        const tombstoned = await env.DB.prepare(
+          "SELECT id FROM deleted_tracks WHERE id = ? LIMIT 1",
+        )
+          .bind(mediaKey.trackId)
+          .first<{ id: string }>();
+        if (tombstoned) {
+          return new Response("Not Found", {
+            status: 404,
+            headers: NO_STORE_HEADERS,
           });
         }
 

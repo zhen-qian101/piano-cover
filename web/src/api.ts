@@ -384,3 +384,16 @@ export async function createCoverRequest(
   }
   return null;
 }
+
+export async function deleteTrack(trackId: string): Promise<void> {
+  const response = await fetch(`/api/tracks/${encodeURIComponent(trackId)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+    credentials: "same-origin",
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    const msg = await readErrorMessage(response);
+    throw new ApiError(response.status, msg || `HTTP ${response.status}`);
+  }
+}

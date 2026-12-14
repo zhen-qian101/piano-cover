@@ -904,9 +904,19 @@ def _check_ytdlp_error_for_blocks(stderr: str) -> None:
         )
 
 
+def _resolve_env_bin(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path(sys.executable).parent / name
+    if candidate.is_file():
+        return str(candidate)
+    return None
+
+
 def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str, str]:
     """Fetch audio via standard unauthenticated `yt-dlp`. Returns `(wav_path, title, artist, src_url)`."""
-    yt_dlp = shutil.which("yt-dlp")
+    yt_dlp = _resolve_env_bin("yt-dlp")
     if not yt_dlp:
         raise RuntimeError("yt-dlp is not installed in the active environment.")
     ffmpeg_bin = resolve_ffmpeg()
@@ -915,12 +925,20 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
 
     title_hint, artist_hint = _split_query_title_artist(req.query, req.artist)
     allow_instrumental = "instrumental" in req.notes.lower() or "karaoke" in req.notes.lower()
+    want_live = any(
+        tok in f"{req.query} {req.notes}".lower() for tok in ("live", "现场", "concert")
+    )
+    live_tokens = ("现场", "纯享", "歌手", "live", "concert", "改编", "翻唱", "reaction")
 
     selected_url = ""
     found_title = req.song_title.strip() or title_hint
     found_artist = artist_hint
 
     node_bin = shutil.which("node")
+    if not node_bin:
+        fallback_node = Path.home() / ".local" / "share" / "pi-node" / "current" / "bin" / "node"
+        if fallback_node.is_file():
+            node_bin = str(fallback_node)
     candidates_list: list[tuple[float, str, str, str]] = []
 
     if req.source_url and _is_http_url(req.source_url):
@@ -976,12 +994,16 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
                 not allow_instrumental or "karaoke" not in t_low
             ):
                 score -= 4.0
+            if not want_live and any(tok in t_low for tok in live_tokens):
+                score -= 2.5
             if any(
                 k in t_low for k in ("official audio", "official video", "official mv", "lyric")
             ):
                 score += 1.2
             ch = str(meta.get("channel") or meta.get("uploader") or "")
             if "topic" in ch.lower():
+                score += 1.5
+            if not want_live and t_str.strip().lower() == title_hint.strip().lower():
                 score += 1.5
             cand_toks = _tokenize(f"{t_str} {ch}")
             if q_toks:
@@ -1091,7 +1113,7 @@ def _detect_key_ks(audio_mono: np.ndarray, sr: int) -> KeyEstimate:
 
 def _separate_stems_demucs(full_wav: Path, work_dir: Path, device: str) -> tuple[Path, Path, Path]:
     """Separate `(vocals.wav, bass.wav, backing_wav)` using `demucs`."""
-    demucs_bin = shutil.which("demucs")
+    demucs_bin = _resolve_env_bin("demucs")
     if not demucs_bin:
         raise RuntimeError("demucs is required for audio stem separation.")
 

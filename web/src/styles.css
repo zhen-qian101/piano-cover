@@ -585,6 +585,72 @@ code {
   color: var(--ink-tertiary);
 }
 
+.entry-delete-controls {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.entry-delete-btn,
+.archive-delete-btn,
+.delete-cancel-btn {
+  font-family: var(--font-mono);
+  font-size: 0.71875rem;
+  color: var(--ink-tertiary);
+  border-bottom: 1px solid transparent;
+  padding-bottom: 1px;
+  white-space: nowrap;
+  transition: color var(--transition), border-color var(--transition), opacity var(--transition);
+}
+
+.entry-delete-btn:hover:not(:disabled),
+.archive-delete-btn:hover:not(:disabled),
+.delete-cancel-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+
+.entry-delete-btn:disabled,
+.archive-delete-btn:disabled,
+.delete-cancel-btn:disabled,
+.delete-confirm-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.delete-prompt,
+.archive-deleting {
+  font-family: var(--font-mono);
+  font-size: 0.71875rem;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.delete-confirm-btn {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  line-height: 1.3;
+  color: var(--bg);
+  background-color: var(--ink);
+  border: 1px solid var(--ink);
+  padding: 2px 8px;
+  white-space: nowrap;
+  transition: opacity var(--transition);
+}
+
+.delete-confirm-btn:hover:not(:disabled) {
+  opacity: 0.85;
+}
+
+.entry-delete-error {
+  margin: 10px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--ink);
+}
+
 /* Archive blog index */
 .archive {
   margin-top: clamp(52px, 8vw, 76px);
@@ -613,10 +679,15 @@ code {
 }
 
 .archive-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   border-bottom: 1px solid var(--border);
 }
 
 .archive-btn {
+  flex: 1;
+  min-width: 0;
   display: grid;
   grid-template-columns: 38px minmax(0, 1fr) auto;
   align-items: baseline;
@@ -625,6 +696,14 @@ code {
   padding: 20px 6px;
   text-align: left;
   transition: background-color var(--transition);
+}
+
+.archive-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding-right: 6px;
+  flex-shrink: 0;
 }
 
 .archive-btn:hover,
@@ -1459,6 +1538,18 @@ html[data-theme="dark"] .request-dialog {
     grid-template-columns: 32px minmax(0, 1fr);
     gap: 10px;
     padding: 18px 2px;
+  }
+
+  .archive-item {
+    gap: 8px;
+  }
+
+  .archive-actions {
+    padding-right: 2px;
+  }
+
+  .entry-delete-controls {
+    margin-left: 0;
   }
 
   .archive-meta {

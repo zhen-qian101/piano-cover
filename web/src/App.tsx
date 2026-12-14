@@ -5,6 +5,7 @@ import {
   REQUEST_POLL_INTERVAL_MS,
   THEME_STORAGE_KEY,
   createCoverRequest,
+  deleteTrack,
   fetchAuthMe,
   fetchCoverRequests,
   fetchTracksCatalog,
@@ -46,6 +47,8 @@ export function App() {
   const [requestsError, setRequestsError] = useState(false);
   const [dismissedBannerKey, setDismissedBannerKey] = useState("");
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [deletingTrackId, setDeletingTrackId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState("");
 
   const stageRef = useRef<HTMLElement | null>(null);
   const authGenRef = useRef(0);
@@ -74,6 +77,7 @@ export function App() {
       const fetched = await fetchTracksCatalog();
       setTracks(fetched);
       if (fetched.length === 0) {
+        setActiveTrackId("");
         if (!silent) setTracksState("ready");
         return fetched;
       }
@@ -108,6 +112,7 @@ export function App() {
     setRequests([]);
     setRequestsLoaded(false);
     setRequestsError(false);
+    setDeleteError("");
     hasSeenInitialRequestsRef.current = false;
     previousStatusesRef.current.clear();
   }, []);
@@ -252,10 +257,51 @@ export function App() {
   }, [tracks, activeTrackId]);
   const activeTrack = activeIndex >= 0 ? tracks[activeIndex] : null;
 
+  const canDeleteTracks = authUser?.role === "admin";
+
   const handleSelectTrack = (track: Track) => {
+    setDeleteError("");
     setActiveTrackId(track.id);
     history.replaceState(null, "", `#${encodeURIComponent(track.id)}`);
     stageRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  const handleDeleteTrack = async (track: Track): Promise<boolean> => {
+    if (!canDeleteTracks || deletingTrackId) return false;
+    setDeletingTrackId(track.id);
+    setDeleteError("");
+    try {
+      await deleteTrack(track.id);
+      const deletedIdx = tracks.findIndex((t) => t.id === track.id);
+      const remaining = tracks.filter((t) => t.id !== track.id);
+      const nextId =
+        activeTrackId === track.id
+          ? (remaining[Math.min(Math.max(0, deletedIdx), remaining.length - 1)]?.id ?? "")
+          : activeTrackId;
+      setTracks(remaining);
+      setActiveTrackId(nextId);
+      if (nextId) {
+        history.replaceState(null, "", `#${encodeURIComponent(nextId)}`);
+      } else {
+        history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+      }
+      void loadTracks({ silent: true, selectId: nextId || undefined });
+      void pollRequests();
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        authGenRef.current += 1;
+        authUserRef.current = null;
+        clearAuthAndQueue("Your session expired. Sign in to manage entries.");
+      } else {
+        setDeleteError(
+          err instanceof Error && err.message ? err.message : "Unable to delete entry.",
+        );
+      }
+      return false;
+    } finally {
+      setDeletingTrackId(null);
+    }
   };
 
   const handleAfterOpenCheck = useCallback(() => {
@@ -386,13 +432,20 @@ export function App() {
               index={activeIndex}
               mode={mode}
               dialogOpen={dialogOpen}
+              canDelete={canDeleteTracks}
+              isDeleting={deletingTrackId === activeTrack.id}
+              deleteError={deleteError}
               onModeChange={setMode}
+              onDelete={handleDeleteTrack}
               stageRef={stageRef}
             />
             <ArchiveList
               tracks={tracks}
               activeId={activeTrack.id}
+              canDelete={canDeleteTracks}
+              deletingTrackId={deletingTrackId}
               onSelect={handleSelectTrack}
+              onDelete={handleDeleteTrack}
             />
           </>
         )}

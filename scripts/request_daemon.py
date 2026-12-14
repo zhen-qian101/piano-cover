@@ -99,9 +99,9 @@ def build_agy_settings() -> dict[str, Any]:
         "permissions": {
             "allow": [
                 "read_url(*)",
-                f"command({py_bin} scripts/fulfill_request.py *)",
-                "command(python scripts/fulfill_request.py *)",
-                "command(curl *)",
+                f"command({py_bin} scripts/fulfill_request.py)",
+                "command(python scripts/fulfill_request.py)",
+                "command(curl)",
             ],
             "deny": [
                 "write_file(src/**)",

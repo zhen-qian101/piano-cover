@@ -58,7 +58,7 @@ spotify = [
     "spotipy>=2.24",
 ]
 url = [
-    "yt-dlp>=2024.10.0",
+    "yt-dlp[default]>=2024.10.0",
 ]
 ml = [
     "torch>=2.4",
