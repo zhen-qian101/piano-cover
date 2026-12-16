@@ -7,12 +7,20 @@ import {
   createCoverRequest,
   formatRelativeTime,
   formatSourceKind,
+  formatTime,
   getRequestProgress,
   isHttpUrl,
   login,
   logout,
+  previewCoverRequest,
+  sanitizeUrl,
 } from "../api";
-import type { AuthUser, CoverRequest } from "../types";
+import type {
+  AuthUser,
+  CoverRequest,
+  SearchPreviewCandidate,
+  SearchPreviewResponse,
+} from "../types";
 
 interface RequestDialogProps {
   isOpen: boolean;
@@ -98,6 +106,10 @@ export function RequestDialog({
   }>({ text: "", tone: "neutral" });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [loadingTrackId, setLoadingTrackId] = useState<string | null>(null);
+  const [isPreviewing, setIsPreviewing] = useState(false);
+  const [previewResult, setPreviewResult] = useState<SearchPreviewResponse | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const [selectedPreviewId, setSelectedPreviewId] = useState<string | null>(null);
 
   // Open/close native <dialog> and restore focus cleanly.
   useEffect(() => {
@@ -269,6 +281,9 @@ export function RequestDialog({
       setUrlErr("");
       setFormStatus({ text: "", tone: "neutral" });
       setAuthStatus({ text: "", tone: "neutral" });
+      setPreviewResult(null);
+      setPreviewError("");
+      setSelectedPreviewId(null);
       onLogoutComplete();
     }
   };
@@ -318,6 +333,9 @@ export function RequestDialog({
       setNotes("");
       setSourceUrl("");
       setSheetOnly(false);
+      setPreviewResult(null);
+      setPreviewError("");
+      setSelectedPreviewId(null);
       setFormStatus({
         text: sheetOnly
           ? "Queued. Searching open sheet music only."
@@ -368,6 +386,70 @@ export function RequestDialog({
       }
     } finally {
       setLoadingTrackId(null);
+    }
+  };
+
+  const canPreview =
+    !isPreviewing && (query.trim().length >= 2 || (sourceUrl.trim().length > 0 && isHttpUrl(sourceUrl.trim())));
+
+  const handlePreviewClick = async () => {
+    const q = query.trim();
+    const s = sourceUrl.trim();
+    if (s && !isHttpUrl(s)) {
+      setUrlErr("Use a valid http:// or https:// URL.");
+      return;
+    }
+    if (q.length < 2 && !s) {
+      setQueryErr("Enter at least 2 characters or paste a URL to preview.");
+      return;
+    }
+    setQueryErr("");
+    setUrlErr("");
+    setPreviewError("");
+    setSelectedPreviewId(null);
+    setIsPreviewing(true);
+    try {
+      const res = await previewCoverRequest({
+        ...(q ? { query: q } : {}),
+        ...(s ? { source_url: s } : {}),
+      });
+      setPreviewResult(res);
+    } catch (err) {
+      setPreviewResult(null);
+      if (err instanceof ApiError && err.status === 401) {
+        onSessionExpired("Your session expired. Sign in to preview matches.");
+      } else if (err instanceof ApiError) {
+        setPreviewError(err.message || `Preview failed (HTTP ${err.status}).`);
+      } else {
+        setPreviewError("Network error while previewing matches.");
+      }
+    } finally {
+      setIsPreviewing(false);
+    }
+  };
+
+  const handleSelectPreview = (cand: SearchPreviewCandidate) => {
+    setSelectedPreviewId(cand.id);
+    if (cand.kind === "youtube_url" || cand.kind === "sheet_url") {
+      if (cand.source_url) {
+        setSourceUrl(cand.source_url);
+        setUrlErr("");
+      }
+      if (!query.trim() && cand.suggested_query) {
+        setQuery(cand.suggested_query);
+        setQueryErr("");
+      }
+      setFormStatus({
+        text: `Locked ${cand.source}: ${cand.title}. Ready to submit.`,
+        tone: "neutral",
+      });
+    } else if (cand.suggested_query) {
+      setQuery(cand.suggested_query);
+      setQueryErr("");
+      setFormStatus({
+        text: `Confirmed song: ${cand.suggested_query}. Ready to submit.`,
+        tone: "neutral",
+      });
     }
   };
 
@@ -522,33 +604,145 @@ export function RequestDialog({
                   <label className="field-label" htmlFor="request-query-input">
                     Song &amp; artist
                   </label>
-                  <span className="field-hint">Required</span>
+                  <span className="field-hint">Required · click Preview to confirm</span>
                 </div>
-                <input
-                  ref={queryRef}
-                  id="request-query-input"
-                  name="query"
-                  type="text"
-                  className="field-input"
-                  required
-                  minLength={2}
-                  maxLength={200}
-                  autoComplete="off"
-                  placeholder="River Flows in You — Yiruma"
-                  aria-invalid={queryErr ? "true" : undefined}
-                  aria-describedby="request-query-error"
-                  value={query}
-                  onChange={(e) => {
-                    setQuery(e.target.value);
-                    if (queryErr) setQueryErr("");
-                  }}
-                />
+                <div className="field-input-row">
+                  <input
+                    ref={queryRef}
+                    id="request-query-input"
+                    name="query"
+                    type="text"
+                    className="field-input"
+                    required
+                    minLength={2}
+                    maxLength={200}
+                    autoComplete="off"
+                    placeholder="River Flows in You — Yiruma"
+                    aria-invalid={queryErr ? "true" : undefined}
+                    aria-describedby="request-query-error"
+                    value={query}
+                    onChange={(e) => {
+                      setQuery(e.target.value);
+                      if (queryErr) setQueryErr("");
+                      if (selectedPreviewId) setSelectedPreviewId(null);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="preview-btn"
+                    disabled={!canPreview}
+                    onClick={() => void handlePreviewClick()}
+                  >
+                    {isPreviewing ? "Searching…" : "Preview"}
+                  </button>
+                </div>
                 {queryErr ? (
                   <p id="request-query-error" className="field-error">
                     {queryErr}
                   </p>
                 ) : null}
               </div>
+
+              {previewError || previewResult ? (
+                <div className="preview-panel" role="region" aria-label="Search preview">
+                  {previewError ? (
+                    <p className="preview-empty">{previewError}</p>
+                  ) : previewResult ? (
+                    <>
+                      <div className="preview-head">
+                        <span className="preview-label">
+                          {previewResult.candidates.length > 0
+                            ? "Confirm match"
+                            : "No direct catalog match"}
+                        </span>
+                        <button
+                          type="button"
+                          className="preview-dismiss-btn"
+                          onClick={() => {
+                            setPreviewResult(null);
+                            setSelectedPreviewId(null);
+                          }}
+                        >
+                          Clear
+                        </button>
+                      </div>
+                      {previewResult.candidates.length > 0 ? (
+                        <ul className="preview-list">
+                          {previewResult.candidates.map((cand) => {
+                            const isSelected = selectedPreviewId === cand.id;
+                            const selectable = Boolean(cand.suggested_query || cand.source_url);
+                            const safeExt = sanitizeUrl(cand.external_url);
+                            const metaParts: string[] = [cand.source];
+                            if (cand.subtitle) metaParts.push(cand.subtitle);
+                            if (cand.duration_sec && cand.duration_sec > 0) {
+                              metaParts.push(formatTime(cand.duration_sec));
+                            }
+                            return (
+                              <li key={cand.id} className="preview-row">
+                                {selectable ? (
+                                  <button
+                                    type="button"
+                                    className={`preview-item${isSelected ? " is-selected" : ""}`}
+                                    aria-pressed={isSelected}
+                                    onClick={() => handleSelectPreview(cand)}
+                                  >
+                                    <span className="preview-item-main">
+                                      <span className="preview-item-title">{cand.title}</span>
+                                      <span className="preview-item-sub">
+                                        {cand.artist} · {metaParts.join(" · ")}
+                                      </span>
+                                    </span>
+                                    <span className="preview-item-action">
+                                      {isSelected ? "Selected" : "Use"}
+                                    </span>
+                                  </button>
+                                ) : (
+                                  <div className="preview-item is-static">
+                                    <span className="preview-item-main">
+                                      <span className="preview-item-title">{cand.title}</span>
+                                      <span className="preview-item-sub">
+                                        {cand.artist} · {metaParts.join(" · ")}
+                                      </span>
+                                    </span>
+                                    <span className="preview-item-action">Catalog</span>
+                                  </div>
+                                )}
+                                {safeExt ? (
+                                  <a
+                                    href={safeExt}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="preview-ext-link"
+                                    aria-label={`Open ${cand.title} on ${cand.source}`}
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    ↗
+                                  </a>
+                                ) : null}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      ) : (
+                        <p className="preview-empty">
+                          Try typing &ldquo;Title — Artist&rdquo; or paste a verified YouTube / sheet
+                          URL below.
+                        </p>
+                      )}
+                      {previewResult.youtube_search_url ? (
+                        <a
+                          href={previewResult.youtube_search_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="preview-yt-link"
+                        >
+                          Pick a specific piano cover on YouTube ↗ and paste its URL below
+                        </a>
+                      ) : null}
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div className="field">
                 <div className="field-label-row">
@@ -600,6 +794,7 @@ export function RequestDialog({
                   onChange={(e) => {
                     setSourceUrl(e.target.value);
                     if (urlErr) setUrlErr("");
+                    if (selectedPreviewId) setSelectedPreviewId(null);
                   }}
                 />
                 {urlErr ? (

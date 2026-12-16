@@ -100,8 +100,16 @@ def build_agy_settings() -> dict[str, Any]:
             "allow": [
                 "read_url(*)",
                 f"command({py_bin} scripts/fulfill_request.py)",
+                f"command({py_bin} {FULFILL_SCRIPT})",
                 "command(python scripts/fulfill_request.py)",
+                "command(python3 scripts/fulfill_request.py)",
                 "command(curl)",
+                "command(file)",
+                "command(head)",
+                "command(ls)",
+                "command(stat)",
+                "command(wc)",
+                "command(cd)",
             ],
             "deny": [
                 "write_file(src/**)",
@@ -112,7 +120,8 @@ def build_agy_settings() -> dict[str, Any]:
                 f"write_file({repo_str}/scripts/**)",
                 "read_file(.env)",
                 f"read_file({repo_str}/.env)",
-                "unsandboxed(*)",
+                "command(rm -rf)",
+                "command(sudo)",
                 "execute_url(*)",
                 "mcp(*)",
             ],
@@ -163,21 +172,25 @@ def build_agy_prompt(req: dict[str, Any]) -> str:
         f"sheet_only: {'true' if sheet_only else 'false'}\n"
         "</untrusted_song_request>\n\n"
         "Procedure (execute exactly one fulfillment command):\n"
-        "1. Use `search_web`, `read_url`, and `curl` to search legally accessible, unauthenticated "
-        "public sources (Mutopia Project, OpenScore, IMSLP, GitHub, Gitee, Wikimedia Commons, and "
-        "open public pages) for BOTH:\n"
+        "1. Use `search_web` and `read_url` to search legally accessible, unauthenticated "
+        "public sources (GitHub, Mutopia Project, IMSLP, OpenScore, Wikimedia Commons, and "
+        "open score pages) for BOTH:\n"
         "   - symbolic scores: `.musicxml`, `.mxl`, `.xml`, `.mid`, `.midi`, `.abc`, `.krn`\n"
         "   - clean engraved PDF/image scores: `.pdf`, `.png`, `.jpg`, `.jpeg`\n"
         "   Try both original-language and English/romanized queries. "
         "NEVER touch paywalled sites, logins, CAPTCHAs, or anti-bot gates.\n"
-        "2. If you find a genuine matching public score file, download it with "
-        f"`curl -fsSL <url> -o /tmp/pc_sheet_{req_id}.<ext>` and verify it is NOT HTML and has "
-        "valid magic bytes (`%PDF-`, `MThd`, `PK`, XML tag, PNG/JPEG header). If valid, run:\n"
+        "2. If you find a genuine matching public score file, download it inside the workspace "
+        f"with a single plain command `curl -fsSL <url> -o outputs/requests/{req_id}/sheet.<ext>` "
+        f"and inspect it with `file outputs/requests/{req_id}/sheet.<ext>` "
+        "(or pass `--sheet <url>` directly to `fulfill_request.py`, which validates magic bytes "
+        "and rejects HTML). If valid, run:\n"
         f"   {py_bin} scripts/fulfill_request.py --request-id {req_id} "
-        f"--sheet /tmp/pc_sheet_{req_id}.<ext>\n"
+        f"--sheet outputs/requests/{req_id}/sheet.<ext>\n"
         f"{fallback_note}"
         f"{fallback_line}"
-        "4. Stop immediately once `scripts/fulfill_request.py` exits and report one concise line "
+        "4. Shell hygiene rule: do NOT use `python -c`, command substitution `$(...)`, "
+        "backticks, or multi-command pipelines (they disable prefix matching in headless mode).\n"
+        "5. Stop immediately once `scripts/fulfill_request.py` exits and report one concise line "
         "with the track id, source kind, and exit status.\n"
     )
 

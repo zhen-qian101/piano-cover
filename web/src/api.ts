@@ -4,6 +4,8 @@ import type {
   CoverRequest,
   CreateCoverRequestPayload,
   RequestStatus,
+  SearchPreviewCandidate,
+  SearchPreviewResponse,
   Track,
 } from "./types";
 
@@ -393,6 +395,48 @@ export async function createCoverRequest(
     if (isValidCoverRequest(created)) return created;
   }
   return null;
+}
+
+function isValidPreviewCandidate(value: unknown): value is SearchPreviewCandidate {
+  if (!value || typeof value !== "object") return false;
+  const c = value as Record<string, unknown>;
+  return (
+    typeof c.id === "string" &&
+    typeof c.kind === "string" &&
+    typeof c.source === "string" &&
+    typeof c.title === "string" &&
+    typeof c.artist === "string" &&
+    typeof c.external_url === "string"
+  );
+}
+
+export async function previewCoverRequest(payload: {
+  query?: string;
+  source_url?: string;
+}): Promise<SearchPreviewResponse> {
+  const response = await fetch("/api/requests/preview", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    credentials: "same-origin",
+    cache: "no-store",
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const msg = await readErrorMessage(response);
+    throw new ApiError(response.status, msg || `HTTP ${response.status}`);
+  }
+  const data: unknown = await response.json();
+  const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
+  const rawCandidates = Array.isArray(obj?.candidates) ? obj.candidates : [];
+  return {
+    query: typeof obj?.query === "string" ? obj.query : "",
+    candidates: rawCandidates.filter(isValidPreviewCandidate),
+    youtube_search_url:
+      typeof obj?.youtube_search_url === "string" ? sanitizeUrl(obj.youtube_search_url) : "",
+  };
 }
 
 export async function deleteTrack(trackId: string): Promise<void> {

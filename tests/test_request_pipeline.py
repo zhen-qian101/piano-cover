@@ -15,8 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FULFILL_PATH = REPO_ROOT / "scripts" / "fulfill_request.py"
 
 
-def _load_fulfill_module():
-    spec = importlib.util.spec_from_file_location("fulfill_request_mod", FULFILL_PATH)
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -24,9 +24,18 @@ def _load_fulfill_module():
     return module
 
 
+def _load_fulfill_module():
+    return _load_module("fulfill_request_mod", FULFILL_PATH)
+
+
 @pytest.fixture(scope="module")
 def fulfill():
     return _load_fulfill_module()
+
+
+@pytest.fixture(scope="module")
+def daemon():
+    return _load_module("request_daemon_mod", REPO_ROOT / "scripts" / "request_daemon.py")
 
 
 def test_tokenize_cjk_traditional_and_simplified(fulfill):
@@ -187,3 +196,195 @@ def test_recognizer_max_pages_and_bin_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(recognizer.shutil, "which", lambda _name: None)
     monkeypatch.setattr(recognizer.sys, "executable", str(fake_bin_dir / "python"))
     assert recognizer._resolve_omr_bin("homr") == str(fake_homr)
+
+
+def test_strip_query_noise_and_split_queries(fulfill):
+    assert fulfill._normalize_search_text("周杰倫") == fulfill._normalize_search_text("周杰伦")
+    assert (
+        fulfill._strip_query_noise("I Do - 周杰伦Jay Chou [Piano Sheet]") == "I Do - 周杰伦Jay Chou"
+    )
+    assert fulfill._strip_query_noise("I DO Jay Chou piano") == "I DO Jay Chou"
+    assert fulfill._strip_query_noise("晚风 (Official MV)") == "晚风"
+
+    assert fulfill._split_query_title_artist("I DO 周杰伦", "") == ("I DO", "周杰伦")
+    assert fulfill._split_query_title_artist("I Do - 周杰伦Jay Chou [Piano Sheet]", "") == (
+        "I Do",
+        "周杰伦Jay Chou",
+    )
+    assert fulfill._split_query_title_artist("I DO Jay Chou piano", "") == ("I DO Jay Chou", "")
+    assert fulfill._split_query_title_artist("周杰伦《I Do》", "") == ("I Do", "周杰伦")
+
+
+def test_score_solo_piano_candidate_short_title_i_do(fulfill):
+    genuine_1 = {
+        "title": "【Piano Cover】Jay Chou 周杰倫 - I Do｜【太陽之子】專輯新歌｜高還原純鋼琴版",
+        "channel": "Nice piano sheets",
+        "duration": 226,
+    }
+    genuine_2 = {
+        "title": "I Do - 周杰伦 Jay Chou [Piano Cover]",
+        "channel": "Piano Mood",
+        "duration": 218,
+    }
+    genuine_3 = {
+        "title": "周杰倫 I DO (Piano Cover)",
+        "channel": "Audrey You",
+        "duration": 219,
+    }
+    wrong_jay_1 = {
+        "title": "晴天 - 周杰倫 Jay Chou [Piano Cover]",
+        "channel": "山姆丘 SamChiu piano",
+        "duration": 265,
+    }
+    wrong_jay_2 = {
+        "title": "告白氣球 - 周杰倫 Jay Chou [Piano Sheet]",
+        "channel": "gtspiano",
+        "duration": 215,
+    }
+    wrong_artist = {
+        "title": "I Do - Colbie Caillat (Piano Cover)",
+        "channel": "Keys Studio",
+        "duration": 180,
+    }
+    backing_track = {
+        "title": "周杰倫《I Do》- 伴奏 Piano Cover",
+        "channel": "P.H. Lin Studio",
+        "duration": 217,
+    }
+    long_tutorial = {
+        "title": "周杰倫-I DO 鋼琴譜三個版本 Easy Intermediate Advanced",
+        "channel": "Maggi Piano",
+        "duration": 483,
+    }
+
+    for q in ("I DO 周杰伦", "I DO Jay Chou piano", "I Do - 周杰伦Jay Chou [Piano Sheet]"):
+        t_hint, a_hint = fulfill._split_query_title_artist(q, "")
+        s1 = fulfill._score_solo_piano_candidate(genuine_1, t_hint, a_hint)
+        s2 = fulfill._score_solo_piano_candidate(genuine_2, t_hint, a_hint)
+        assert s1 is not None and s1 >= 6.0
+        assert s2 is not None and s2 >= 6.0
+        assert fulfill._score_solo_piano_candidate(wrong_jay_1, t_hint, a_hint) is None
+        assert fulfill._score_solo_piano_candidate(wrong_jay_2, t_hint, a_hint) is None
+        assert fulfill._score_solo_piano_candidate(long_tutorial, t_hint, a_hint) is None
+        if a_hint:
+            assert fulfill._score_solo_piano_candidate(genuine_3, t_hint, a_hint) is not None
+            assert fulfill._score_solo_piano_candidate(wrong_artist, t_hint, a_hint) is None
+        s_back = fulfill._score_solo_piano_candidate(backing_track, t_hint, a_hint)
+        assert s_back is None or s_back < s1
+
+
+def test_build_yt_search_queries_quotes_only_separated_title(fulfill):
+    assert fulfill._build_yt_search_queries("I Do", "周杰伦", "piano cover") == [
+        '"I Do" 周杰伦 piano cover',
+        "I Do 周杰伦 piano cover",
+    ]
+    assert fulfill._build_yt_search_queries("I DO Jay Chou", "", "piano cover") == [
+        "I DO Jay Chou piano cover"
+    ]
+
+
+def test_search_github_sheet_offline(fulfill, monkeypatch, tmp_path):
+    import json
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self, *_args) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            pass
+
+    def fake_urlopen(req, timeout=10):
+        url = req.full_url
+        if "api.github.com/search/repositories" in url:
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "full_name": "alice/piano-scores",
+                                "default_branch": "main",
+                                "size": 1200,
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            )
+        if "/git/trees/main" in url:
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "tree": [
+                            {"type": "blob", "path": "tests/fixture_nocturne.musicxml"},
+                            {"type": "blob", "path": "chopin/unrelated_waltz.mid"},
+                            {"type": "blob", "path": "jay_chou/I_Do.musicxml"},
+                        ]
+                    }
+                ).encode("utf-8")
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    downloaded_urls: list[str] = []
+
+    def fake_download(url: str, dest_dir: Path) -> Path:
+        downloaded_urls.append(url)
+        out = dest_dir / "I_Do.musicxml"
+        out.write_text("<score-partwise/>", encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(fulfill.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(fulfill, "_download_sheet_url", fake_download)
+
+    hit = fulfill._search_github_sheet("I Do - Jay Chou", "", tmp_path)
+    assert hit is not None
+    path, raw_url = hit
+    assert path.name == "I_Do.musicxml"
+    assert (
+        raw_url
+        == "https://raw.githubusercontent.com/alice/piano-scores/main/jay_chou/I_Do.musicxml"
+    )
+    assert downloaded_urls == [raw_url]
+
+    # Non-matching query must NOT download unrelated_waltz.mid
+    downloaded_urls.clear()
+    miss = fulfill._search_github_sheet("Totally Different Song - Bob", "", tmp_path)
+    assert miss is None
+    assert downloaded_urls == []
+
+
+def test_request_daemon_agy_settings_and_prompt(daemon):
+    settings = daemon.build_agy_settings()
+    allow = settings["permissions"]["allow"]
+    deny = settings["permissions"]["deny"]
+
+    assert "read_url(*)" in allow
+    assert "command(curl)" in allow
+    assert "command(file)" in allow
+    assert "command(python scripts/fulfill_request.py)" in allow
+    assert "command(python3 scripts/fulfill_request.py)" in allow
+    assert "unsandboxed(*)" not in deny
+    assert "read_file(.env)" in deny
+    assert "write_file(src/**)" in deny
+    assert "write_file(web/**)" in deny
+    assert "write_file(scripts/**)" in deny
+    assert "command(rm -rf)" in deny
+    assert "command(sudo)" in deny
+
+    prompt = daemon.build_agy_prompt(
+        {
+            "id": "req_abc123",
+            "query": "I Do - 周杰伦",
+            "artist": "",
+            "source_url": "",
+            "notes": "",
+            "sheet_only": False,
+        }
+    )
+    assert "outputs/requests/req_abc123/sheet.<ext>" in prompt
+    assert "/tmp/pc_sheet_" not in prompt
+    assert "python -c" in prompt  # explicit shell-hygiene rule warning

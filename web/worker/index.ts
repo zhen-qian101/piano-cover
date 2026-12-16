@@ -142,6 +142,51 @@ interface SessionPayload {
   exp: number;
 }
 
+type SearchPreviewKind = "youtube_url" | "sheet_url" | "song" | "sheet_catalog";
+
+interface SearchPreviewCandidate {
+  id: string;
+  kind: SearchPreviewKind;
+  source: string;
+  title: string;
+  artist: string;
+  subtitle?: string;
+  suggested_query?: string;
+  source_url?: string;
+  external_url: string;
+  duration_sec?: number;
+}
+
+const PREVIEW_TIMEOUT_MS = 4500;
+const PREVIEW_SHEET_EXT_RE = /\.(musicxml|mxl|xml|mid|midi|abc|krn|pdf|png|jpe?g|webp)$/i;
+const PREVIEW_TAG_RE = /\s*(?:\[([^\]]*)\]|\(([^)]*)\)|【([^】]*)】|（([^）]*)）)\s*/g;
+const PREVIEW_TRAILING_NOISE_RE =
+  /(?:\s+(?:piano\s+sheet|piano\s+cover|piano\s+version|piano\s+solo|solo\s+piano|sheet\s+music|synthesia|piano|sheet)|\s*(?:钢琴版|钢琴谱|琴谱|乐谱))+$/i;
+const PREVIEW_NOISE_WORDS = [
+  "piano",
+  "sheet",
+  "cover",
+  "score",
+  "midi",
+  "musicxml",
+  "pdf",
+  "synthesia",
+  "tutorial",
+  "version",
+  "official",
+  "mv",
+  "lyrics",
+  "钢琴",
+  "琴谱",
+  "乐谱",
+  "翻奏",
+  "独奏",
+  "伴奏",
+  "附谱",
+];
+const PREVIEW_CJK_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+const PREVIEW_USER_AGENT = "piano-cover-worker/1.0";
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -982,6 +1027,398 @@ function handleAuthLogout(): Response {
   });
 }
 
+function cleanPreviewQuery(raw: string): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  const withoutTags = collapsed
+    .replace(PREVIEW_TAG_RE, (full, g1?: string, g2?: string, g3?: string, g4?: string) => {
+      const inner = (g1 ?? g2 ?? g3 ?? g4 ?? "").toLowerCase();
+      return PREVIEW_NOISE_WORDS.some((w) => inner.includes(w)) ? " " : full;
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+  const trimmed = withoutTags.replace(PREVIEW_TRAILING_NOISE_RE, "").replace(/^[\s\-–—|/·]+|[\s\-–—|/·]+$/g, "");
+  return trimmed || withoutTags || collapsed;
+}
+
+function isYouTubeUrlHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h === "youtu.be" ||
+    h === "youtube.com" ||
+    h === "www.youtube.com" ||
+    h === "m.youtube.com" ||
+    h === "music.youtube.com"
+  );
+}
+
+function previewTokens(text: string): string[] {
+  const low = text.toLowerCase();
+  const tokens: string[] = [];
+  for (const w of low.match(/[a-z0-9]+/g) ?? []) {
+    if (w.length >= 2) tokens.push(w);
+  }
+  for (const run of low.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g) ?? []) {
+    if (run.length <= 2) {
+      tokens.push(run);
+    } else {
+      for (let i = 0; i < run.length - 1; i += 1) {
+        tokens.push(run.slice(i, i + 2));
+      }
+    }
+  }
+  return Array.from(new Set(tokens));
+}
+
+function normKey(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[\s\-–—_'"’“”.,!?()[\]{}【】（）]/g, "");
+}
+
+async function fetchYouTubeOEmbedPreview(sourceUrl: string): Promise<SearchPreviewCandidate[]> {
+  let parsed: URL;
+  try {
+    parsed = new URL(sourceUrl);
+  } catch {
+    return [];
+  }
+  if (!isYouTubeUrlHost(parsed.hostname)) return [];
+  const endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(sourceUrl)}&format=json`;
+  const res = await fetch(endpoint, {
+    headers: { "User-Agent": PREVIEW_USER_AGENT, Accept: "application/json" },
+    signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    await cancelUnusedBody(res);
+    return [];
+  }
+  const data = (await res.json()) as Record<string, unknown>;
+  const title = typeof data.title === "string" ? data.title.trim() : "";
+  if (!title) return [];
+  const author = typeof data.author_name === "string" ? data.author_name.trim() : "YouTube";
+  return [
+    {
+      id: `yt:${sourceUrl}`,
+      kind: "youtube_url",
+      source: "YouTube",
+      title,
+      artist: author,
+      subtitle: "Verified YouTube video",
+      suggested_query: cleanPreviewQuery(title),
+      source_url: sourceUrl,
+      external_url: sourceUrl,
+    },
+  ];
+}
+
+function buildDirectSheetPreview(sourceUrl: string, query: string): SearchPreviewCandidate[] {
+  let parsed: URL;
+  try {
+    parsed = new URL(sourceUrl);
+  } catch {
+    return [];
+  }
+  if (!PREVIEW_SHEET_EXT_RE.test(parsed.pathname)) return [];
+  const rawName = parsed.pathname.split("/").pop() || "score";
+  let decodedName = rawName;
+  try {
+    decodedName = decodeURIComponent(rawName);
+  } catch {
+    decodedName = rawName;
+  }
+  const stem = decodedName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim() || decodedName;
+  return [
+    {
+      id: `sheet:${sourceUrl}`,
+      kind: "sheet_url",
+      source: "Direct Score",
+      title: decodedName,
+      artist: parsed.hostname,
+      subtitle: "Direct public score URL",
+      suggested_query: query || stem,
+      source_url: sourceUrl,
+      external_url: sourceUrl,
+    },
+  ];
+}
+
+async function fetchItunesPreview(cleanQ: string): Promise<SearchPreviewCandidate[]> {
+  const country = PREVIEW_CJK_RE.test(cleanQ) ? "TW" : "US";
+  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&country=${country}&entity=song&limit=5`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": PREVIEW_USER_AGENT, Accept: "application/json" },
+    signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    await cancelUnusedBody(res);
+    return [];
+  }
+  const data = (await res.json()) as { results?: unknown };
+  if (!Array.isArray(data.results)) return [];
+  const out: SearchPreviewCandidate[] = [];
+  for (const raw of data.results) {
+    if (!isPlainRecord(raw)) continue;
+    const title = typeof raw.trackName === "string" ? raw.trackName.trim() : "";
+    const artist = typeof raw.artistName === "string" ? raw.artistName.trim() : "";
+    const externalUrl = typeof raw.trackViewUrl === "string" ? raw.trackViewUrl.trim() : "";
+    if (!title || !artist || !isValidHttpUrl(externalUrl)) continue;
+    const album = typeof raw.collectionName === "string" ? raw.collectionName.trim() : "";
+    const durMs = typeof raw.trackTimeMillis === "number" ? raw.trackTimeMillis : 0;
+    const trackId = raw.trackId !== undefined ? String(raw.trackId) : `${title}-${artist}`;
+    out.push({
+      id: `itunes:${trackId}`,
+      kind: "song",
+      source: "iTunes",
+      title,
+      artist,
+      subtitle: album || undefined,
+      suggested_query: `${title} — ${artist}`,
+      external_url: externalUrl,
+      duration_sec: durMs > 0 ? Math.round(durMs / 1000) : undefined,
+    });
+  }
+  return out;
+}
+
+async function fetchDeezerPreview(cleanQ: string): Promise<SearchPreviewCandidate[]> {
+  const url = `https://api.deezer.com/search?q=${encodeURIComponent(cleanQ)}&limit=5`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": PREVIEW_USER_AGENT, Accept: "application/json" },
+    signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    await cancelUnusedBody(res);
+    return [];
+  }
+  const data = (await res.json()) as { data?: unknown };
+  if (!Array.isArray(data.data)) return [];
+  const out: SearchPreviewCandidate[] = [];
+  for (const raw of data.data) {
+    if (!isPlainRecord(raw)) continue;
+    const title = typeof raw.title === "string" ? raw.title.trim() : "";
+    const artistObj = isPlainRecord(raw.artist) ? raw.artist : null;
+    const artist = artistObj && typeof artistObj.name === "string" ? artistObj.name.trim() : "";
+    const externalUrl = typeof raw.link === "string" ? raw.link.trim() : "";
+    if (!title || !artist || !isValidHttpUrl(externalUrl)) continue;
+    const albumObj = isPlainRecord(raw.album) ? raw.album : null;
+    const album = albumObj && typeof albumObj.title === "string" ? albumObj.title.trim() : "";
+    const durSec = typeof raw.duration === "number" && raw.duration > 0 ? Math.round(raw.duration) : undefined;
+    const dzId = raw.id !== undefined ? String(raw.id) : `${title}-${artist}`;
+    out.push({
+      id: `deezer:${dzId}`,
+      kind: "song",
+      source: "Deezer",
+      title,
+      artist,
+      subtitle: album || undefined,
+      suggested_query: `${title} — ${artist}`,
+      external_url: externalUrl,
+      duration_sec: durSec,
+    });
+  }
+  return out;
+}
+
+async function fetchImslpPreview(cleanQ: string): Promise<SearchPreviewCandidate[]> {
+  const url = `https://imslp.org/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanQ)}&srlimit=3&format=json`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": PREVIEW_USER_AGENT, Accept: "application/json" },
+    signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    await cancelUnusedBody(res);
+    return [];
+  }
+  const data = (await res.json()) as { query?: { search?: unknown } };
+  const items = Array.isArray(data.query?.search) ? data.query.search : [];
+  const out: SearchPreviewCandidate[] = [];
+  for (const raw of items) {
+    if (!isPlainRecord(raw)) continue;
+    const pageTitle = typeof raw.title === "string" ? raw.title.trim() : "";
+    if (!pageTitle || pageTitle.toLowerCase().startsWith("category:")) continue;
+    const pageUrl = `https://imslp.org/wiki/${encodeURIComponent(pageTitle.replace(/ /g, "_"))}`;
+    out.push({
+      id: `imslp:${pageTitle}`,
+      kind: "sheet_catalog",
+      source: "IMSLP",
+      title: pageTitle,
+      artist: "Public-domain score catalog",
+      subtitle: "IMSLP wiki entry",
+      external_url: pageUrl,
+    });
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+
+async function fetchGitHubPreview(cleanQ: string): Promise<SearchPreviewCandidate[]> {
+  const ghQuery = `${cleanQ} musicxml OR midi OR piano`;
+  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(ghQuery)}&per_page=3`;
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": PREVIEW_USER_AGENT,
+      Accept: "application/vnd.github+json",
+    },
+    signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    await cancelUnusedBody(res);
+    return [];
+  }
+  const data = (await res.json()) as { items?: unknown };
+  if (!Array.isArray(data.items)) return [];
+  const qToks = previewTokens(cleanQ);
+  const out: SearchPreviewCandidate[] = [];
+  for (const raw of data.items) {
+    if (!isPlainRecord(raw)) continue;
+    const fullName = typeof raw.full_name === "string" ? raw.full_name.trim() : "";
+    const htmlUrl = typeof raw.html_url === "string" ? raw.html_url.trim() : "";
+    const desc = typeof raw.description === "string" ? raw.description.trim() : "";
+    if (!fullName || !isValidHttpUrl(htmlUrl)) continue;
+    const hay = `${fullName} ${desc}`.toLowerCase();
+    if (qToks.length > 0 && !qToks.some((t) => hay.includes(t))) continue;
+    out.push({
+      id: `github:${fullName}`,
+      kind: "sheet_catalog",
+      source: "GitHub",
+      title: fullName,
+      artist: "Public repository",
+      subtitle: desc || "Check for .musicxml / .mid / .pdf files",
+      external_url: htmlUrl,
+    });
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+
+function rankSongCandidates(cleanQ: string, songs: SearchPreviewCandidate[]): SearchPreviewCandidate[] {
+  const qLow = cleanQ.toLowerCase();
+  const qTokens = previewTokens(cleanQ);
+  const seen = new Set<string>();
+  const deduped: Array<{ score: number; item: SearchPreviewCandidate }> = [];
+
+  for (const item of songs) {
+    const key = `${normKey(item.title)}::${normKey(item.artist)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const tLow = item.title.toLowerCase();
+    const hay = `${tLow} ${item.artist.toLowerCase()}`;
+    let score = 0;
+    if (qLow === tLow || qLow.startsWith(`${tLow} `) || qLow.includes(` ${tLow}`)) {
+      score += 4;
+    }
+    if (tLow.length >= 2 && qLow.includes(tLow)) {
+      score += 3;
+    }
+    for (const tok of qTokens) {
+      if (hay.includes(tok)) score += 1;
+    }
+    if (item.source === "iTunes") score += 0.2;
+    deduped.push({ score, item });
+  }
+
+  deduped.sort((a, b) => b.score - a.score);
+  return deduped.slice(0, 4).map((entry) => entry.item);
+}
+
+async function handlePreviewRequest(request: Request, env: Env): Promise<Response> {
+  const actor = await resolveRequestActor(request, env);
+  if (!actor) {
+    return jsonResponse({ error: "Authentication required" }, 401);
+  }
+
+  const body = await readBoundedJson(request, MAX_REQUEST_BODY_BYTES);
+  if (!body.ok) return jsonResponse({ error: body.error }, body.status);
+
+  let query = "";
+  if (body.data.query !== undefined && body.data.query !== null) {
+    if (typeof body.data.query !== "string") {
+      return jsonResponse({ error: "query must be a string" }, 400);
+    }
+    query = sanitizeText(body.data.query, true);
+    if (query.length > 200) {
+      return jsonResponse({ error: "query must be 200 characters or fewer" }, 400);
+    }
+  }
+
+  let sourceUrl = "";
+  if (body.data.source_url !== undefined && body.data.source_url !== null) {
+    if (typeof body.data.source_url !== "string") {
+      return jsonResponse({ error: "source_url must be a string" }, 400);
+    }
+    const cleaned = sanitizeText(body.data.source_url, true);
+    if (cleaned.length > 0) {
+      if (cleaned.length > 1000 || !isValidHttpUrl(cleaned)) {
+        return jsonResponse({ error: "source_url must be a valid http or https URL" }, 400);
+      }
+      sourceUrl = cleaned;
+    }
+  }
+
+  if (query.length < 2 && !sourceUrl) {
+    return jsonResponse({ error: "Provide a song query (2+ chars) or a valid URL" }, 400);
+  }
+
+  const cleanQ = cleanPreviewQuery(query);
+  const urlTasks: Promise<SearchPreviewCandidate[]>[] = [];
+  const songTasks: Promise<SearchPreviewCandidate[]>[] = [];
+  const catalogTasks: Promise<SearchPreviewCandidate[]>[] = [];
+
+  if (sourceUrl) {
+    urlTasks.push(fetchYouTubeOEmbedPreview(sourceUrl));
+    urlTasks.push(Promise.resolve(buildDirectSheetPreview(sourceUrl, cleanQ || query)));
+  }
+  if (cleanQ.length >= 2) {
+    songTasks.push(fetchItunesPreview(cleanQ));
+    songTasks.push(fetchDeezerPreview(cleanQ));
+    catalogTasks.push(fetchImslpPreview(cleanQ));
+    catalogTasks.push(fetchGitHubPreview(cleanQ));
+  }
+
+  const allSettled = await Promise.allSettled([...urlTasks, ...songTasks, ...catalogTasks]);
+  const extract = (idx: number): SearchPreviewCandidate[] => {
+    const res = allSettled[idx];
+    return res && res.status === "fulfilled" ? res.value : [];
+  };
+
+  let cursor = 0;
+  const urlMatches: SearchPreviewCandidate[] = [];
+  for (let i = 0; i < urlTasks.length; i += 1) {
+    urlMatches.push(...extract(cursor));
+    cursor += 1;
+  }
+  const songMatchesRaw: SearchPreviewCandidate[] = [];
+  for (let i = 0; i < songTasks.length; i += 1) {
+    songMatchesRaw.push(...extract(cursor));
+    cursor += 1;
+  }
+  const catalogMatches: SearchPreviewCandidate[] = [];
+  for (let i = 0; i < catalogTasks.length; i += 1) {
+    catalogMatches.push(...extract(cursor));
+    cursor += 1;
+  }
+
+  const candidates = [
+    ...urlMatches,
+    ...rankSongCandidates(cleanQ || query, songMatchesRaw),
+    ...catalogMatches.slice(0, 2),
+  ].slice(0, 8);
+
+  const ytSearchTerm = `${cleanQ || query} piano cover`.trim();
+  const youtubeSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(ytSearchTerm)}`;
+
+  return jsonResponse(
+    {
+      query: cleanQ || query,
+      candidates,
+      youtube_search_url: youtubeSearchUrl,
+    },
+    200,
+  );
+}
+
 async function handleGetRequests(request: Request, env: Env): Promise<Response> {
   const actor = await resolveRequestActor(request, env);
   if (!actor) {
@@ -1492,6 +1929,10 @@ async function routeApi(request: Request, env: Env, ctx: ExecutionContext, url: 
     if (method === "GET") return handleGetRequests(request, env);
     if (method === "POST") return handleCreateRequest(request, env);
     return methodNotAllowed("GET, POST");
+  }
+  if (pathname === "/api/requests/preview") {
+    if (method !== "POST") return methodNotAllowed("POST");
+    return handlePreviewRequest(request, env);
   }
 
   // Admin endpoints (strict Bearer token required before parameter checks)

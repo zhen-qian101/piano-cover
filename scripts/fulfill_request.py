@@ -40,6 +40,7 @@ import hashlib
 import html
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -125,16 +126,66 @@ _CJK_TRAD_SRC = (
     "個們來點對過還讓從進發後氣書畫語話頭淚藍紅綠黃雲葉樹鳥魚龍鳳劍戰國邊遠難輕"
     "強萬雙隻節調鍵盤錄號組總結終絕斷續飛躍墜歸離見親問認識記憶歲舊轉輪迴變滅燒"
     "燈燭鏡傷嘆願歡驚懼靜翻奏"
+    "倫傑陽專輯詞質陳張劉楊趙許孫鄭謝韓馮蕭鄧臺灣粵漢戀兒體單動遊戲劇電損簡線藝術"
 )
 _CJK_SIMP_DST = (
     "钢谱华鸦烟梦风爱听说开门独弹乐纯现场斗苍尘里题视频学编声响时间长无与为这"
     "个们来点对过还让从进发后气书画语话头泪蓝红绿黄云叶树鸟鱼龙凤剑战国边远难轻"
     "强万双只节调键盘录号组总结终绝断续飞跃坠归离见亲问认识记忆岁旧转轮回变灭烧"
     "灯烛镜伤叹愿欢惊惧静翻奏"
+    "伦杰阳专辑词质陈张刘杨赵许孙郑谢韩冯萧邓台湾粤汉恋儿体单动游戏剧电损简线艺术"
 )
 assert len(_CJK_TRAD_SRC) == len(_CJK_SIMP_DST)
+assert len(set(_CJK_TRAD_SRC)) == len(_CJK_TRAD_SRC)
 _CJK_TRAD_TO_SIMP = str.maketrans(_CJK_TRAD_SRC, _CJK_SIMP_DST)
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+_QUERY_NOISE_TAG_MARKERS = (
+    "piano",
+    "sheet",
+    "cover",
+    "score",
+    "midi",
+    "musicxml",
+    "pdf",
+    "synthesia",
+    "tutorial",
+    "version",
+    "ver",
+    "official",
+    "mv",
+    "pv",
+    "audio",
+    "lyrics",
+    "hd",
+    "4k",
+    "钢琴",
+    "琴谱",
+    "乐谱",
+    "纯音乐",
+    "翻奏",
+    "独奏",
+    "教学",
+    "伴奏",
+    "简谱",
+    "五线谱",
+    "附谱",
+)
+_BRACKET_TAG_RE = re.compile(r"\s*(?:\[([^\]]*)\]|\(([^)]*)\)|【([^】]*)】|（([^）]*)）)\s*")
+_TRAILING_NOISE_RE = re.compile(
+    r"(?:\s+(?:piano\s+sheet|piano\s+cover|piano\s+version|piano\s+solo|solo\s+piano|"
+    r"sheet\s+music|synthesia|piano|sheet)|"
+    r"\s*(?:钢琴版|钢琴谱|琴谱|乐谱))+$",
+    re.I,
+)
+_BOOK_TITLE_LEFT_RE = re.compile(r"^(.+?)\s*《([^》]+)》\s*$")
+_BOOK_TITLE_RIGHT_RE = re.compile(r"^\s*《([^》]+)》\s*(.+?)$")
+_LATIN_THEN_CJK_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9\s'’&.,!?\-]*?)\s+([\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af].*)$"
+)
+_CJK_THEN_LATIN_RE = re.compile(
+    r"^([\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af][\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\s·•]*?)"
+    r"\s+([A-Za-z0-9][A-Za-z0-9\s'’&.,!?\-]*)$"
+)
 
 _SOLO_PIANO_TITLE_MARKERS = (
     "piano cover",
@@ -143,8 +194,13 @@ _SOLO_PIANO_TITLE_MARKERS = (
     "piano version",
     "piano arrangement",
     "piano tutorial",
+    "piano sheet",
     "synthesia",
     "钢琴版",
+    "钢琴谱",
+    "纯钢琴",
+    "钢琴 piano",
+    "piano -",
     "钢琴独奏",
     "钢琴翻奏",
     "钢琴演奏",
@@ -173,6 +229,11 @@ _SOLO_PIANO_AVOID_MARKERS = (
     "reaction",
     "karaoke",
     "backing track",
+    "伴奏",
+    "compilation",
+    "playlist",
+    "1 hour",
+    "10 hours",
     "有什么特别",
     "乐评",
     "翻唱",
@@ -395,15 +456,71 @@ def _safe_update_request(req_id: str | None, dry_run: bool, **fields: Any) -> No
         print(f"[WARN] Could not update request {req_id} status ({fields.get('status')}): {exc}")
 
 
+def _strip_query_noise(text: str) -> str:
+    """Remove format/sheet/video tag noise while keeping meaningful title & artist text."""
+    raw = " ".join((text or "").split())
+    if not raw:
+        return ""
+
+    def _drop_tag(match: re.Match[str]) -> str:
+        inner = next((g for g in match.groups() if g is not None), "")
+        norm_inner = _normalize_search_text(inner)
+        if any(marker in norm_inner for marker in _QUERY_NOISE_TAG_MARKERS):
+            return " "
+        return match.group(0)
+
+    cleaned = " ".join(_BRACKET_TAG_RE.sub(_drop_tag, raw).split())
+    trimmed = _TRAILING_NOISE_RE.sub("", cleaned).strip(" -–—|/·")
+    if trimmed:
+        cleaned = trimmed
+    return cleaned or raw
+
+
 def _split_query_title_artist(query: str, explicit_artist: str = "") -> tuple[str, str]:
-    q = query.strip()
+    q_raw = query.strip()
+    q = _strip_query_noise(q_raw)
     if explicit_artist.strip():
-        return q, explicit_artist.strip()
-    for sep in (" — ", " - ", " – ", " by "):
+        return q, _strip_query_noise(explicit_artist.strip())
+
+    book_left = _BOOK_TITLE_LEFT_RE.match(q)
+    if book_left:
+        artist_part, title_part = (
+            _strip_query_noise(book_left.group(1)),
+            _strip_query_noise(book_left.group(2)),
+        )
+        if title_part and artist_part:
+            return title_part, artist_part
+    book_right = _BOOK_TITLE_RIGHT_RE.match(q)
+    if book_right:
+        title_part, artist_part = (
+            _strip_query_noise(book_right.group(1)),
+            _strip_query_noise(book_right.group(2)),
+        )
+        if title_part and artist_part:
+            return title_part, artist_part
+
+    for sep in (" — ", " - ", " – ", " | ", " by ", " / "):
         if sep in q:
             left, right = q.split(sep, 1)
-            if left.strip() and right.strip():
-                return left.strip(), right.strip()
+            left_clean = _strip_query_noise(left)
+            right_clean = _strip_query_noise(right)
+            if left_clean and right_clean:
+                return left_clean, right_clean
+
+    m_lc = _LATIN_THEN_CJK_RE.match(q)
+    if m_lc:
+        left_clean = _strip_query_noise(m_lc.group(1))
+        right_clean = _strip_query_noise(m_lc.group(2))
+        if left_clean and right_clean:
+            return left_clean, right_clean
+
+    m_cl = _CJK_THEN_LATIN_RE.match(q)
+    if m_cl:
+        left_clean = _strip_query_noise(m_cl.group(1))
+        right_clean = _strip_query_noise(m_cl.group(2))
+        if left_clean and right_clean:
+            return left_clean, right_clean
+
     return q, ""
 
 
@@ -461,6 +578,107 @@ def _tokenize(text: str) -> set[str]:
         for i in range(len(run) - 1):
             toks.add(run[i : i + 2])
     return toks
+
+
+def _compute_bilingual_artist_overlap(artist_hint: str, norm_combined: str) -> float:
+    clean_artist = _strip_query_noise(artist_hint)
+    norm_artist = _normalize_search_text(clean_artist)
+    if not norm_artist:
+        return 0.0
+    cand_toks = _tokenize(norm_combined)
+    cjk_runs = _CJK_RUN_RE.findall(norm_artist)
+    latin_words = [
+        w for w in re.findall(r"[a-z0-9]+", norm_artist) if len(w) >= 2 and w not in _STOPWORDS
+    ]
+    if cjk_runs and latin_words:
+        cjk_toks = _tokenize(" ".join(cjk_runs))
+        latin_toks = set(latin_words)
+        cjk_ov = len(cjk_toks & cand_toks) / float(len(cjk_toks)) if cjk_toks else 0.0
+        lat_ov = len(latin_toks & cand_toks) / float(len(latin_toks)) if latin_toks else 0.0
+        return max(cjk_ov, lat_ov)
+    artist_toks = _tokenize(norm_artist)
+    if not artist_toks:
+        return 0.0
+    return len(artist_toks & cand_toks) / float(len(artist_toks))
+
+
+def _match_title_and_artist(
+    cand_title: str,
+    cand_channel: str,
+    title_hint: str,
+    artist_hint: str,
+) -> tuple[bool, float, float]:
+    """Strictly verify title & artist match, protecting short & 1-letter English titles."""
+    clean_title_hint = _strip_query_noise(title_hint)
+    clean_artist_hint = _strip_query_noise(artist_hint)
+    norm_title_hint = _normalize_search_text(clean_title_hint)
+    norm_title = _normalize_search_text(cand_title)
+    norm_combined = _normalize_search_text(f"{cand_title} {cand_channel}")
+
+    if not norm_title_hint or not norm_title:
+        return False, 0.0, 0.0
+
+    cand_title_toks = _tokenize(norm_title)
+    artist_toks = _tokenize(clean_artist_hint)
+    raw_title_toks = _tokenize(norm_title_hint)
+    title_toks = raw_title_toks - artist_toks if (raw_title_toks - artist_toks) else raw_title_toks
+
+    latin_words = re.findall(r"[a-z0-9]+", norm_title_hint)
+    cjk_runs = _CJK_RUN_RE.findall(norm_title_hint)
+
+    # Protect short 1-letter words in adjacent English phrases (e.g. "I Do", "A Team").
+    for i in range(len(latin_words) - 1):
+        w1, w2 = latin_words[i], latin_words[i + 1]
+        if len(w1) == 1 or len(w2) == 1:
+            pair_re = re.compile(
+                rf"(?<![a-z0-9]){re.escape(w1)}[\s'’\-]+{re.escape(w2)}(?![a-z0-9])"
+            )
+            if not pair_re.search(norm_title):
+                return False, 0.0, 0.0
+
+    # If the entire non-CJK title is <= 2 words (e.g. "I Do", "Unravel"), require exact phrase.
+    if latin_words and not cjk_runs and len(latin_words) <= 2:
+        phrase_pat = r"[\s'’\-]+".join(re.escape(w) for w in latin_words)
+        phrase_re = re.compile(rf"(?<![a-z0-9]){phrase_pat}(?![a-z0-9])")
+        if not phrase_re.search(norm_title):
+            return False, 0.0, 0.0
+
+    # Protect short CJK titles (2-4 chars, e.g. "晚风", "晴天", "寒鸦少年").
+    for run in cjk_runs:
+        if 2 <= len(run) <= 4 and run not in norm_title:
+            if len(run) == 2:
+                return False, 0.0, 0.0
+            bigrams = [run[i : i + 2] for i in range(len(run) - 1)]
+            bigram_hits = sum(1 for bg in bigrams if bg in norm_title)
+            if bigram_hits / float(len(bigrams)) < 0.75:
+                return False, 0.0, 0.0
+
+    if title_toks:
+        title_overlap = len(title_toks & cand_title_toks) / float(len(title_toks))
+    elif latin_words:
+        # Single-letter-only title fallback (e.g. "U").
+        joined = r"[\s'’\-]+".join(re.escape(w) for w in latin_words)
+        title_overlap = 1.0 if re.search(rf"(?<![a-z0-9]){joined}(?![a-z0-9])", norm_title) else 0.0
+    else:
+        title_overlap = 0.0
+
+    if clean_artist_hint:
+        if title_overlap < 0.75:
+            return False, title_overlap, 0.0
+    else:
+        min_ov = 1.0 if len(title_toks) <= 3 else 0.85
+        if title_overlap < min_ov:
+            return False, title_overlap, 0.0
+
+    artist_overlap = _compute_bilingual_artist_overlap(clean_artist_hint, norm_combined)
+    no_space_len = len(re.sub(r"\s+", "", norm_title_hint))
+    is_short_title = no_space_len <= 6 or (
+        bool(latin_words) and not cjk_runs and len(latin_words) <= 2
+    )
+    if clean_artist_hint and is_short_title and artist_overlap < 0.5:
+        return False, title_overlap, artist_overlap
+
+    return True, title_overlap, artist_overlap
 
 
 def _truncate_display(text: str, max_chars: int) -> str:
@@ -678,6 +896,98 @@ def _search_imslp_sheet(query: str, artist: str, dest_dir: Path) -> tuple[Path, 
     return None
 
 
+def _search_github_sheet(query: str, artist: str, dest_dir: Path) -> tuple[Path, str] | None:
+    """Search unauthenticated public GitHub repositories for matching symbolic/PDF scores."""
+    title_hint, artist_hint = _split_query_title_artist(query, artist)
+    if not title_hint:
+        return None
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    }
+    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+
+    search_terms = f"{title_hint} {artist_hint} musicxml OR mxl OR midi OR sheet".strip()[:120]
+    api_url = (
+        f"https://api.github.com/search/repositories?q={urllib.parse.quote_plus(search_terms)}"
+        "&per_page=5"
+    )
+    try:
+        req = urllib.request.Request(api_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            repos_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        items = repos_data.get("items") or []
+    except Exception as exc:
+        print(f"[INFO] GitHub sheet lookup skipped ({exc}).")
+        return None
+
+    best_score = -1.0
+    best_raw_url = ""
+    skip_markers = ("test", "sample", "example", "fixture")
+
+    for repo in items[:3]:
+        full_name = str(repo.get("full_name") or "").strip()
+        default_branch = str(repo.get("default_branch") or "main").strip()
+        repo_size = int(repo.get("size") or 0)
+        if not full_name or repo_size > 250_000:
+            continue
+        tree_url = (
+            f"https://api.github.com/repos/{full_name}/git/trees/"
+            f"{urllib.parse.quote(default_branch, safe='')}?recursive=1"
+        )
+        try:
+            t_req = urllib.request.Request(tree_url, headers=headers)
+            with urllib.request.urlopen(t_req, timeout=10) as resp:
+                tree_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        tree = tree_data.get("tree") or []
+        for entry in tree:
+            if entry.get("type") != "blob":
+                continue
+            item_path = str(entry.get("path") or "").strip()
+            if not item_path:
+                continue
+            p_obj = Path(item_path)
+            suffix = p_obj.suffix.lower()
+            if suffix not in ALLOWED_SHEET_EXTS:
+                continue
+            lower_parts = {part.lower() for part in p_obj.parts}
+            if any(m in lower_parts or m in p_obj.stem.lower() for m in skip_markers):
+                continue
+            cand_title_text = re.sub(r"[_]+", " ", f"{p_obj.stem} {p_obj.parent.name}").strip()
+            matched, t_ov, a_ov = _match_title_and_artist(
+                cand_title_text, full_name, title_hint, artist_hint
+            )
+            if not matched:
+                continue
+            score = t_ov * 3.0 + a_ov * 1.5
+            if suffix in SYMBOLIC_SHEET_EXTS:
+                score += 2.0
+            if suffix in (".musicxml", ".mxl"):
+                score += 0.5
+            if score > best_score:
+                encoded_path = urllib.parse.quote(item_path, safe="/")
+                best_score = score
+                best_raw_url = (
+                    f"https://raw.githubusercontent.com/{full_name}/"
+                    f"{urllib.parse.quote(default_branch, safe='')}/{encoded_path}"
+                )
+
+    if not best_raw_url:
+        return None
+    try:
+        path = _download_sheet_url(best_raw_url, dest_dir)
+        print(f"[INFO] Found public GitHub score (score={best_score:.2f}): {best_raw_url}")
+        return path, best_raw_url
+    except Exception as exc:
+        print(f"[INFO] GitHub candidate download failed ({exc}).")
+        return None
+
+
 def _resolve_sheet_input(
     sheet_arg: str | None,
     req: RequestSpec,
@@ -707,7 +1017,10 @@ def _resolve_sheet_input(
     hit = _search_mutopia_sheet(req.query, req.artist, dest_dir)
     if hit is not None:
         return hit
-    return _search_imslp_sheet(req.query, req.artist, dest_dir)
+    hit = _search_imslp_sheet(req.query, req.artist, dest_dir)
+    if hit is not None:
+        return hit
+    return _search_github_sheet(req.query, req.artist, dest_dir)
 
 
 def _apply_vocal_masking_window(
@@ -1108,12 +1421,10 @@ def _score_solo_piano_candidate(
     norm_channel = _normalize_search_text(raw_channel)
     combined = f"{norm_title} {norm_channel}"
 
-    title_tokens = _tokenize(title_hint)
-    if not title_tokens:
-        return None
-    cand_tokens = _tokenize(f"{raw_title} {raw_channel}")
-    title_overlap = len(title_tokens & cand_tokens) / float(len(title_tokens))
-    if title_overlap < 0.6:
+    matched, title_overlap, artist_overlap = _match_title_and_artist(
+        raw_title, raw_channel, title_hint, artist_hint
+    )
+    if not matched:
         return None
 
     try:
@@ -1139,9 +1450,8 @@ def _score_solo_piano_candidate(
     if any(m in combined for m in _SOLO_PIANO_SHEET_MARKERS):
         score += 1.5
 
-    artist_tokens = _tokenize(artist_hint)
-    if artist_tokens and (artist_tokens & cand_tokens):
-        score += 1.5
+    if artist_overlap > 0.0:
+        score += 1.5 * artist_overlap
 
     is_mashup = any(m in norm_title for m in _SOLO_PIANO_MASHUP_MARKERS) or bool(
         re.search(r"[a-z0-9\u4e00-\u9fff]\s*\+\s*[a-z0-9\u4e00-\u9fff]", norm_title)
@@ -1156,22 +1466,12 @@ def _score_solo_piano_candidate(
     return score if score >= 3.0 else None
 
 
-def _fetch_solo_piano_cover_ytdlp(
-    req: RequestSpec,
-    work_dir: Path,
-) -> tuple[Path, str, str, str] | None:
-    """Search & download a matching solo piano cover via unauthenticated `yt-dlp`."""
-    yt_dlp = _resolve_env_bin("yt-dlp")
-    ffmpeg_bin = resolve_ffmpeg()
-    if not yt_dlp or not ffmpeg_bin:
-        return None
-
-    title_hint, artist_hint = _split_query_title_artist(req.query, req.artist)
-    has_cjk = bool(_CJK_RUN_RE.search(f"{title_hint} {artist_hint}"))
-    suffix = "piano cover 钢琴版" if has_cjk else "solo piano cover"
-    search_q = f"{title_hint} {artist_hint} {suffix}".strip()
-    node_bin = _resolve_node_bin()
-
+def _run_ytdlp_search_json(
+    yt_dlp: str,
+    node_bin: str | None,
+    yt_query: str,
+    limit: int,
+) -> list[dict[str, Any]]:
     search_cmd = [
         yt_dlp,
         "--no-playlist",
@@ -1181,41 +1481,81 @@ def _fetch_solo_piano_cover_ytdlp(
     ]
     if node_bin:
         search_cmd.extend(["--js-runtimes", f"node:{node_bin}"])
-    search_cmd.append(f"ytsearch8:{search_q}")
-    try:
-        proc = subprocess.run(search_cmd, capture_output=True, text=True, timeout=45)
-    except Exception as exc:
-        print(f"[WARN] Solo piano search skipped ({exc}).")
-        return None
+    search_cmd.append(f"ytsearch{limit}:{yt_query}")
+    proc = subprocess.run(search_cmd, capture_output=True, text=True, timeout=45)
     if proc.returncode != 0:
         _check_ytdlp_error_for_blocks(proc.stderr)
-        print(f"[WARN] Solo piano search returned {proc.returncode}: {proc.stderr.strip()[-200:]}")
-        return None
-
-    candidates: list[tuple[float, str, str, str]] = []
-    seen_urls: set[str] = set()
+        print(f"[WARN] YouTube search returned {proc.returncode}: {proc.stderr.strip()[-200:]}")
+        return []
+    rows: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            meta = json.loads(line)
+            rows.append(json.loads(line))
         except json.JSONDecodeError:
             continue
-        entry_url = meta.get("url") or meta.get("webpage_url") or ""
-        vid = meta.get("id") or ""
-        if not entry_url.startswith("http") and vid:
-            entry_url = f"https://www.youtube.com/watch?v={vid}"
-        if not entry_url or entry_url in seen_urls:
+    return rows
+
+
+def _build_yt_search_queries(title_hint: str, artist_hint: str, suffix: str = "") -> list[str]:
+    clean_t = _strip_query_noise(title_hint)
+    clean_a = _strip_query_noise(artist_hint)
+    queries: list[str] = []
+    # Only quote the title when separated from the artist; never quote an unsplit "Title Artist".
+    if clean_t and clean_a and '"' not in clean_t:
+        q1 = " ".join(p for p in (f'"{clean_t}"', clean_a, suffix) if p)
+        queries.append(q1)
+    q2 = " ".join(p for p in (clean_t, clean_a, suffix) if p)
+    if q2 and q2 not in queries:
+        queries.append(q2)
+    return queries
+
+
+def _fetch_solo_piano_cover_ytdlp(
+    req: RequestSpec,
+    work_dir: Path,
+    match_out: dict[str, Any] | None = None,
+) -> tuple[Path, str, str, str] | None:
+    """Search & download a matching solo piano cover via unauthenticated `yt-dlp`."""
+    yt_dlp = _resolve_env_bin("yt-dlp")
+    ffmpeg_bin = resolve_ffmpeg()
+    if not yt_dlp or not ffmpeg_bin:
+        return None
+
+    title_hint, artist_hint = _split_query_title_artist(req.query, req.artist)
+    has_cjk = bool(_CJK_RUN_RE.search(f"{title_hint} {artist_hint}"))
+    suffix = "piano cover 钢琴版" if has_cjk else "piano cover"
+    node_bin = _resolve_node_bin()
+
+    candidates: list[tuple[float, str, str, str, str]] = []
+    seen_urls: set[str] = set()
+    for search_q in _build_yt_search_queries(title_hint, artist_hint, suffix):
+        try:
+            metas = _run_ytdlp_search_json(yt_dlp, node_bin, search_q, limit=15)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            print(f"[WARN] Solo piano search skipped ({exc}).")
             continue
-        seen_urls.add(entry_url)
-        score = _score_solo_piano_candidate(meta, title_hint, artist_hint)
-        if score is None:
-            continue
-        ch = str(meta.get("channel") or meta.get("uploader") or "").strip()
-        cand_title = str(meta.get("title") or title_hint).strip()
-        cand_artist = artist_hint or ch or "Artist"
-        candidates.append((score, entry_url, cand_title, cand_artist))
+        for meta in metas:
+            entry_url = meta.get("url") or meta.get("webpage_url") or ""
+            vid = meta.get("id") or ""
+            if not entry_url.startswith("http") and vid:
+                entry_url = f"https://www.youtube.com/watch?v={vid}"
+            if not entry_url or entry_url in seen_urls:
+                continue
+            seen_urls.add(entry_url)
+            score = _score_solo_piano_candidate(meta, title_hint, artist_hint)
+            if score is None:
+                continue
+            ch = str(meta.get("channel") or meta.get("uploader") or "").strip()
+            cand_title = str(meta.get("title") or title_hint).strip()
+            cand_artist = artist_hint or ch or "Artist"
+            candidates.append((score, entry_url, cand_title, cand_artist, ch))
+        if candidates:
+            break
 
     if not candidates:
         print(f"[INFO] No qualifying solo piano cover found for {req.query!r}.")
@@ -1224,8 +1564,11 @@ def _fetch_solo_piano_cover_ytdlp(
 
     downloaded: Path | None = None
     selected_url = ""
+    selected_artist = ""
+    selected_title = ""
     selected_channel = ""
-    for attempt_idx, (score, cand_url, cand_title, cand_artist) in enumerate(
+    selected_score = 0.0
+    for attempt_idx, (score, cand_url, cand_title, cand_artist, cand_ch) in enumerate(
         candidates[:3], start=1
     ):
         for stale in work_dir.glob("solo_piano_raw.*"):
@@ -1254,9 +1597,13 @@ def _fetch_solo_piano_cover_ytdlp(
         if found:
             downloaded = found[0]
             selected_url = cand_url
-            selected_channel = cand_artist
+            selected_artist = cand_artist
+            selected_title = cand_title
+            selected_channel = cand_ch
+            selected_score = score
             print(
-                f"[INFO] Selected solo piano cover (score={score:.2f}): {cand_title} ({cand_url})"
+                f"[INFO] Selected solo piano cover (score={score:.2f}, channel={cand_ch!r}): "
+                f"{cand_title} ({cand_url})"
             )
             break
 
@@ -1284,10 +1631,24 @@ def _fetch_solo_piano_cover_ytdlp(
         print(f"[WARN] ffmpeg decode failed for solo piano cover: {dec.stderr.strip()[-200:]}")
         return None
 
-    return wav_out, title_hint, selected_channel, selected_url
+    if match_out is not None:
+        match_out.clear()
+        match_out.update(
+            {
+                "url": selected_url,
+                "title": selected_title,
+                "channel": selected_channel,
+                "score": round(selected_score, 3),
+            }
+        )
+    return wav_out, title_hint, selected_artist, selected_url
 
 
-def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str, str]:
+def _fetch_audio_ytdlp(
+    req: RequestSpec,
+    work_dir: Path,
+    match_out: dict[str, Any] | None = None,
+) -> tuple[Path, str, str, str]:
     """Fetch audio via standard unauthenticated `yt-dlp`. Returns `(wav_path, title, artist, src_url)`."""
     yt_dlp = _resolve_env_bin("yt-dlp")
     if not yt_dlp:
@@ -1306,90 +1667,74 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
     selected_url = ""
     found_title = req.song_title.strip() or title_hint
     found_artist = artist_hint
+    selected_channel = ""
+    selected_score = 0.0
 
     node_bin = _resolve_node_bin()
-    candidates_list: list[tuple[float, str, str, str]] = []
+    candidates_list: list[tuple[float, str, str, str, str]] = []
 
     if req.source_url and _is_http_url(req.source_url):
-        candidates_list.append((10.0, req.source_url.strip(), found_title, found_artist))
+        candidates_list.append((10.0, req.source_url.strip(), found_title, found_artist, ""))
     else:
-        search_q = f"{title_hint} {artist_hint}".strip()
-        search_cmd = [
-            yt_dlp,
-            "--no-playlist",
-            "--dump-json",
-            "--flat-playlist",
-            "--no-warnings",
-        ]
-        if node_bin:
-            search_cmd.extend(["--js-runtimes", f"node:{node_bin}"])
-        search_cmd.append(f"ytsearch8:{search_q}")
-        proc = subprocess.run(
-            search_cmd,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        if proc.returncode != 0:
-            _check_ytdlp_error_for_blocks(proc.stderr)
-            raise RuntimeError(f"yt-dlp search failed: {proc.stderr.strip()[-400:]}")
-
-        q_toks = _tokenize(search_q)
         seen_urls: set[str] = set()
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                meta = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            entry_url = meta.get("url") or meta.get("webpage_url") or ""
-            vid = meta.get("id") or ""
-            if not entry_url.startswith("http") and vid:
-                entry_url = f"https://www.youtube.com/watch?v={vid}"
-            if not entry_url or entry_url in seen_urls:
-                continue
-            seen_urls.add(entry_url)
-            t_str = str(meta.get("title") or "")
-            t_low = t_str.lower()
-            dur = float(meta.get("duration") or 0.0)
-            score = 0.0
-            if 50.0 <= dur <= 420.0:
-                score += 2.5
-            elif dur > 540.0 or (0.0 < dur < 40.0):
-                score -= 5.0
-            if any(tok in t_low for tok in _AVOID_TITLE_TOKENS) and (
-                not allow_instrumental or "karaoke" not in t_low
-            ):
-                score -= 4.0
-            if not want_live and any(tok in t_low for tok in live_tokens):
-                score -= 2.5
-            if any(
-                k in t_low for k in ("official audio", "official video", "official mv", "lyric")
-            ):
-                score += 1.2
-            ch = str(meta.get("channel") or meta.get("uploader") or "")
-            if "topic" in ch.lower():
-                score += 1.5
-            if not want_live and t_str.strip().lower() == title_hint.strip().lower():
-                score += 1.5
-            cand_toks = _tokenize(f"{t_str} {ch}")
-            if q_toks:
-                score += 4.0 * (len(q_toks & cand_toks) / float(len(q_toks)))
-            cand_title = t_str or found_title
-            cand_artist = artist_hint or (
-                re.sub(r"\s*-\s*Topic$", "", ch, flags=re.I).strip() if ch else ""
-            )
-            candidates_list.append((score, entry_url, cand_title, cand_artist))
+        for search_q in _build_yt_search_queries(title_hint, artist_hint):
+            metas = _run_ytdlp_search_json(yt_dlp, node_bin, search_q, limit=12)
+            for meta in metas:
+                entry_url = meta.get("url") or meta.get("webpage_url") or ""
+                vid = meta.get("id") or ""
+                if not entry_url.startswith("http") and vid:
+                    entry_url = f"https://www.youtube.com/watch?v={vid}"
+                if not entry_url or entry_url in seen_urls:
+                    continue
+                seen_urls.add(entry_url)
+                t_str = str(meta.get("title") or "")
+                ch = str(meta.get("channel") or meta.get("uploader") or "")
+                matched, title_ov, artist_ov = _match_title_and_artist(
+                    t_str, ch, title_hint, artist_hint
+                )
+                if not matched:
+                    continue
+                t_low = _normalize_search_text(t_str)
+                dur = float(meta.get("duration") or 0.0)
+                score = 4.0 * title_ov + 1.5 * artist_ov
+                if 50.0 <= dur <= 420.0:
+                    score += 2.5
+                elif dur > 540.0 or (0.0 < dur < 40.0):
+                    score -= 5.0
+                if any(tok in t_low for tok in _AVOID_TITLE_TOKENS) and (
+                    not allow_instrumental or "karaoke" not in t_low
+                ):
+                    score -= 4.0
+                if not allow_instrumental and "伴奏" in t_low:
+                    score -= 4.0
+                if not want_live and any(tok in t_low for tok in live_tokens):
+                    score -= 2.5
+                if any(
+                    k in t_low for k in ("official audio", "official video", "official mv", "lyric")
+                ):
+                    score += 1.2
+                if "topic" in ch.lower():
+                    score += 1.5
+                if not want_live and t_str.strip().lower() == title_hint.strip().lower():
+                    score += 1.5
+                cand_title = t_str or found_title
+                cand_artist = artist_hint or (
+                    re.sub(r"\s*-\s*Topic$", "", ch, flags=re.I).strip() if ch else ""
+                )
+                candidates_list.append((score, entry_url, cand_title, cand_artist, ch))
+            if candidates_list:
+                break
 
         if not candidates_list:
-            raise RuntimeError(f"No suitable public audio result found for {search_q!r}.")
+            raise RuntimeError(
+                f"No accurate matching public audio result found for {req.query!r}. "
+                "Try 'Title — Artist' or paste a verified YouTube URL."
+            )
         candidates_list.sort(key=lambda item: item[0], reverse=True)
 
     downloaded: Path | None = None
     last_err = ""
-    for attempt_idx, (_score, cand_url, cand_title, cand_artist) in enumerate(
+    for attempt_idx, (score, cand_url, cand_title, cand_artist, cand_ch) in enumerate(
         candidates_list[:3], start=1
     ):
         for stale in work_dir.glob("source_audio.*"):
@@ -1416,6 +1761,12 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
             selected_url = cand_url
             found_title = cand_title
             found_artist = cand_artist
+            selected_channel = cand_ch
+            selected_score = score
+            print(
+                f"[INFO] Selected source audio (score={score:.2f}, channel={cand_ch!r}): "
+                f"{cand_title} ({cand_url})"
+            )
             break
         last_err = "yt-dlp completed without producing an audio file."
 
@@ -1442,6 +1793,16 @@ def _fetch_audio_ytdlp(req: RequestSpec, work_dir: Path) -> tuple[Path, str, str
     if dec.returncode != 0 or not full_wav.exists():
         raise RuntimeError(f"ffmpeg decode failed: {dec.stderr.strip()[-400:]}")
 
+    if match_out is not None:
+        match_out.clear()
+        match_out.update(
+            {
+                "url": selected_url,
+                "title": found_title,
+                "channel": selected_channel,
+                "score": round(selected_score, 3),
+            }
+        )
     return full_wav, found_title, found_artist or "Artist", selected_url
 
 
@@ -3892,6 +4253,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         sheet_hit: tuple[Path, str] | None = None
+        source_match: dict[str, Any] = {}
         with tempfile.TemporaryDirectory(prefix="pc_work_") as work_tmp:
             work_dir = Path(work_tmp)
             if not args.from_audio:
@@ -3908,6 +4270,12 @@ def main(argv: list[str] | None = None) -> int:
 
             if sheet_hit is not None:
                 score_path, source_label = sheet_hit
+                source_match = {
+                    "url": source_label,
+                    "title": score_path.name,
+                    "channel": "public_score",
+                    "score": None,
+                }
                 is_omr = score_path.suffix.lower() in OMR_SHEET_EXTS
                 if is_omr:
                     from piano_cover.omr.recognizer import run_omr
@@ -3984,9 +4352,19 @@ def main(argv: list[str] | None = None) -> int:
                         source_kind="solo_piano_transcription",
                         stage_message="Searching for solo piano cover…",
                     )
-                    solo_hit = _fetch_solo_piano_cover_ytdlp(req, work_dir)
+                    solo_match: dict[str, Any] = {}
+                    solo_hit = _fetch_solo_piano_cover_ytdlp(req, work_dir, match_out=solo_match)
                     if solo_hit is not None:
                         solo_wav, solo_title_hint, solo_artist, solo_url = solo_hit
+                        source_match = solo_match or {
+                            "url": solo_url,
+                            "title": solo_title_hint,
+                            "channel": solo_artist,
+                            "score": None,
+                        }
+                        matched_display = _truncate_display(
+                            str(source_match.get("title") or solo_title_hint), 60
+                        )
                         try:
                             source_kind = "solo_piano_transcription"
                             _safe_update_request(
@@ -3994,7 +4372,9 @@ def main(argv: list[str] | None = None) -> int:
                                 args.dry_run,
                                 status="converting",
                                 source_kind=source_kind,
-                                stage_message="Transcribing solo piano cover with transkun v2…",
+                                stage_message=(
+                                    f"Transcribing solo piano cover: {matched_display}…"
+                                ),
                             )
                             (
                                 arr,
@@ -4019,7 +4399,9 @@ def main(argv: list[str] | None = None) -> int:
                             description = (
                                 f"Solo piano transcription via transkun v2 hand-split with piano-cover "
                                 f"({arr_stats['final_notes']} notes, {arr_stats['pedal_events']} CC64 "
-                                f"pedal events, max_span=12), re-synthesized on MuseScoreGeneral grand piano."
+                                f"pedal events, max_span=12), sourced from {matched_display} "
+                                f"and re-synthesized on studio concert grand piano "
+                                f"(Accurate-Salamander SFZ / grand piano)."
                             )
                             style = ArrangementStyle.VIRTUOSO
                             difficulty = Difficulty.ADVANCED
@@ -4040,7 +4422,19 @@ def main(argv: list[str] | None = None) -> int:
                         source_kind=source_kind,
                         stage_message="Fetching source audio…",
                     )
-                    full_wav, found_title, found_artist, src_url = _fetch_audio_ytdlp(req, work_dir)
+                    audio_match: dict[str, Any] = {}
+                    full_wav, found_title, found_artist, src_url = _fetch_audio_ytdlp(
+                        req, work_dir, match_out=audio_match
+                    )
+                    source_match = audio_match or {
+                        "url": src_url,
+                        "title": found_title,
+                        "channel": found_artist,
+                        "score": None,
+                    }
+                    matched_display = _truncate_display(
+                        str(source_match.get("title") or found_title), 60
+                    )
                     title = req.song_title.strip() or found_title
                     artist = artist_hint or found_artist
 
@@ -4053,7 +4447,7 @@ def main(argv: list[str] | None = None) -> int:
                             args.dry_run,
                             status="converting",
                             source_kind=source_kind,
-                            stage_message="Transcribing solo piano cover with transkun v2…",
+                            stage_message=(f"Transcribing solo piano cover: {matched_display}…"),
                         )
                         (
                             arr,
@@ -4076,7 +4470,9 @@ def main(argv: list[str] | None = None) -> int:
                         description = (
                             f"Solo piano transcription via transkun v2 hand-split with piano-cover "
                             f"({arr_stats['final_notes']} notes, {arr_stats['pedal_events']} CC64 "
-                            f"pedal events, max_span=12), re-synthesized on MuseScoreGeneral grand piano."
+                            f"pedal events, max_span=12), sourced from {matched_display} "
+                            f"and re-synthesized on studio concert grand piano "
+                            f"(Accurate-Salamander SFZ / grand piano)."
                         )
                         style = ArrangementStyle.VIRTUOSO
                         difficulty = Difficulty.ADVANCED
@@ -4214,6 +4610,7 @@ def main(argv: list[str] | None = None) -> int:
         result_payload = {
             "track_id": track_id,
             "source_kind": source_kind,
+            "source_match": source_match,
             "media_dir": str(media_dir),
             "manifest": manifest,
             "arrangement_stats": arr_stats,

@@ -58,6 +58,27 @@ export interface CreateCoverRequestPayload {
   sheet_only?: boolean;
 }
 
+export type SearchPreviewKind = "youtube_url" | "sheet_url" | "song" | "sheet_catalog";
+
+export interface SearchPreviewCandidate {
+  id: string;
+  kind: SearchPreviewKind;
+  source: string;
+  title: string;
+  artist: string;
+  subtitle?: string;
+  suggested_query?: string;
+  source_url?: string;
+  external_url: string;
+  duration_sec?: number;
+}
+
+export interface SearchPreviewResponse {
+  query: string;
+  candidates: SearchPreviewCandidate[];
+  youtube_search_url: string;
+}
+
 export interface AuthUser {
   username: string;
   role: string;

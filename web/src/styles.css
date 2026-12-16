@@ -2154,6 +2154,204 @@ html[data-theme="dark"] .request-dialog {
   box-shadow: inset 0 -1px 0 0 var(--ink);
 }
 
+.field-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.field-input-row .field-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.preview-btn {
+  padding: 6px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background-color: transparent;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color var(--transition), background-color var(--transition), color var(--transition), opacity var(--transition);
+}
+
+.preview-btn:hover:not(:disabled) {
+  border-color: var(--ink);
+  background-color: var(--ink);
+  color: var(--bg);
+}
+
+.preview-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.preview-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--surface);
+}
+
+.preview-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.preview-label {
+  font-family: var(--font-mono);
+  font-size: 0.65625rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-tertiary);
+}
+
+.preview-dismiss-btn {
+  font-family: var(--font-mono);
+  font-size: 0.65625rem;
+  color: var(--ink-secondary);
+  border-bottom: 1px solid transparent;
+  transition: color var(--transition), border-color var(--transition);
+}
+
+.preview-dismiss-btn:hover {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+
+.preview-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.preview-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.preview-row:first-child {
+  border-top: 0;
+}
+
+.preview-item {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 6px;
+  text-align: left;
+  background-color: transparent;
+  color: var(--ink);
+  transition: background-color var(--transition), color var(--transition);
+}
+
+button.preview-item:hover {
+  background-color: var(--active-row);
+}
+
+button.preview-item.is-selected {
+  background-color: var(--ink);
+  color: var(--bg);
+}
+
+button.preview-item.is-selected .preview-item-sub,
+button.preview-item.is-selected .preview-item-action {
+  color: var(--bg);
+  opacity: 0.88;
+}
+
+.preview-item-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.preview-item-title {
+  font-family: var(--font-serif);
+  font-size: 0.9375rem;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-item-sub {
+  font-family: var(--font-mono);
+  font-size: 0.65625rem;
+  line-height: 1.35;
+  color: var(--ink-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-item-action {
+  font-family: var(--font-mono);
+  font-size: 0.65625rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.preview-ext-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--ink-tertiary);
+  text-decoration: none;
+  flex-shrink: 0;
+  transition: color var(--transition);
+}
+
+.preview-ext-link:hover {
+  color: var(--ink);
+}
+
+.preview-empty {
+  margin: 0;
+  font-size: 0.78125rem;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.preview-yt-link {
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: 0.65625rem;
+  color: var(--ink-secondary);
+  text-decoration: none;
+  border-bottom: 1px solid var(--border-strong);
+  padding-bottom: 1px;
+  transition: color var(--transition), border-color var(--transition);
+}
+
+.preview-yt-link:hover {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+
 .field-input[aria-invalid="true"],
 .field-textarea[aria-invalid="true"] {
   border-bottom-color: var(--ink);
