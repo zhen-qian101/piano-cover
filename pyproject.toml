@@ -81,10 +81,14 @@ omr = [
 ]
 express = [
     "pysfizz>=0.1",
+    "pyloudnorm>=0.1.1",
     "faster-whisper>=1.1",
 ]
+video-gpu = [
+    "moderngl>=5.11",
+]
 all = [
-    "piano-cover[spotify,url,ml,stems,omr,express]",
+    "piano-cover[spotify,url,ml,stems,omr,express,video-gpu]",
 ]
 dev = [
     "pytest>=8.2",

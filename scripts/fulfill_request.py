@@ -2189,6 +2189,7 @@ def _build_locked_vocal_arrangement(
     device: str,
     blueprint_path: Path | None = None,
     cleanup_patch_path: Path | None = None,
+    neural_express: bool = False,
     on_stage: Callable[[str], None] | None = None,
 ) -> tuple[
     PianoArrangement,
@@ -2300,7 +2301,19 @@ def _build_locked_vocal_arrangement(
         difficulty=Difficulty.ADVANCED,
         blueprint=blueprint,
     )
-    arr, expr_stats = apply_kth_expression(raw_arr, phrases=phrases, blueprint=blueprint)
+    arr, expr_stats = apply_kth_expression(
+        raw_arr,
+        phrases=phrases,
+        blueprint=blueprint,
+        beat_times=beats_rel.tolist() if hasattr(beats_rel, "tolist") else list(beats_rel),
+    )
+    neural_stats: dict[str, object] = {}
+    if neural_express:
+        from piano_cover.arrange.neural_express import apply_symupe_pianoflow
+
+        if on_stage:
+            on_stage("Blending SyMuPe/PianoFlow-base expressive nuances…")
+        arr, neural_stats = apply_symupe_pianoflow(arr, device=device)
 
     mel_stem = [n for n in arr.rh_notes if n.voice == "vocal_lead"]
     acc_stem = [*arr.lh_notes, *[n for n in arr.rh_notes if n.voice != "vocal_lead"]]
@@ -2314,6 +2327,7 @@ def _build_locked_vocal_arrangement(
         "cleanup_stats": cleanup_stats,
         "composer_stats": comp_stats,
         "expression_stats": expr_stats,
+        "neural_express_stats": neural_stats,
         "vocal_clearance_eq_pct": comp_stats.get("vocal_clearance_3st_pct", 100.0),
     }
     return arr, mel_stem, acc_stem, lead_only, mel_keys, dbl_keys, arr_stats
@@ -3577,6 +3591,8 @@ def _render_bundle(
     double_key_set: set[tuple[int, int]],
     target_lead_db: float,
     media_dir: Path,
+    video_preset: str = "obsidian-gold",
+    video_backend: str = "auto",
     on_stage: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     media_dir.mkdir(parents=True, exist_ok=True)
@@ -3607,9 +3623,8 @@ def _render_bundle(
         if on_stage:
             on_stage("Rendering stereo grand piano audio…")
         sfz_path = find_default_sfz()
-        has_vocal_lead = any(n.voice == "vocal_lead" for n in arr.rh_notes)
         rendered_unified_sfz = False
-        if has_vocal_lead and sfz_path is not None:
+        if sfz_path is not None:
             try:
                 render_midi_to_wav(
                     midi_path,
@@ -3655,18 +3670,40 @@ def _render_bundle(
             mp3_rms_db, mp3_pk_db, mp3_tp_db = _measure_encoded_audio_stats(mp3_path)
 
         if on_stage:
-            on_stage("Rendering minimalist piano video…")
-        _render_video_and_poster(
-            arr=arr,
-            title=title,
-            subtitle=subtitle,
-            melody_key_set=melody_key_set,
-            double_key_set=double_key_set,
-            wav_path=master_wav,
-            mp4_path=mp4_path,
-            poster_path=poster_path,
-            duration_sec=dur_sec,
-        )
+            on_stage("Rendering glowing piano video…")
+        video_info: dict[str, object] = {"backend": "cpu-pillow"}
+        rendered_gpu_video = False
+        if video_backend != "cpu":
+            try:
+                from piano_cover.render.gpu_video import render_gpu_piano_video
+
+                video_info = render_gpu_piano_video(
+                    arrangement=arr,
+                    wav_path=master_wav,
+                    mp4_path=mp4_path,
+                    poster_path=poster_path,
+                    title=title,
+                    subtitle=subtitle,
+                    preset_name=video_preset,
+                )
+                rendered_gpu_video = True
+            except Exception as exc:
+                if video_backend == "gpu":
+                    raise
+                print(f"[WARN] GPU video failed ({exc}); falling back to CPU Pillow renderer.")
+
+        if not rendered_gpu_video:
+            _render_video_and_poster(
+                arr=arr,
+                title=title,
+                subtitle=subtitle,
+                melody_key_set=melody_key_set,
+                double_key_set=double_key_set,
+                wav_path=master_wav,
+                mp4_path=mp4_path,
+                poster_path=poster_path,
+                duration_sec=dur_sec,
+            )
         mp4_rms_db, mp4_pk_db, mp4_tp_db = _measure_encoded_audio_stats(mp4_path)
 
     manifest: dict[str, object] = {
@@ -3694,6 +3731,7 @@ def _render_bundle(
 
     render_stats: dict[str, object] = {
         "audio_backend": backend_label,
+        "video_backend": video_info.get("backend", "cpu-pillow"),
         "stem_mix": mix_stats,
         "wav_tp_db": round(tp_wav_db, 2),
         "mp3_rms_db": round(mp3_rms_db, 2),
@@ -3806,6 +3844,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--cleanup-patch",
         default="",
         help="Optional VocalCleanupPatch JSON path for the locked-vocal composer.",
+    )
+    parser.add_argument(
+        "--video-preset",
+        default="obsidian-gold",
+        choices=("obsidian-gold", "aurora-embers", "nocturne-amber"),
+        help="Visual preset for the ModernGL HDR piano video renderer.",
+    )
+    parser.add_argument(
+        "--video-backend",
+        default="auto",
+        choices=("auto", "gpu", "cpu"),
+        help="Piano video rendering backend (default: auto -> GPU EGL with CPU fallback).",
+    )
+    parser.add_argument(
+        "--neural-express",
+        action="store_true",
+        help="Optionally blend SyMuPe/PianoFlow-base neural expression (CC-BY-NC-SA 4.0 weights).",
     )
     return parser
 
@@ -4062,6 +4117,7 @@ def main(argv: list[str] | None = None) -> int:
                                     device=device,
                                     blueprint_path=bp_path,
                                     cleanup_patch_path=cp_path,
+                                    neural_express=bool(args.neural_express),
                                     on_stage=_report_convert_stage,
                                 )
                                 used_roformer = True
@@ -4150,6 +4206,8 @@ def main(argv: list[str] | None = None) -> int:
                 double_key_set=dbl_keys,
                 target_lead_db=target_lead_db,
                 media_dir=media_dir,
+                video_preset=args.video_preset,
+                video_backend=args.video_backend,
                 on_stage=_report_render_stage,
             )
 

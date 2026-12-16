@@ -51,16 +51,37 @@ def write_midi(arrangement: PianoArrangement, output_path: Path) -> Path:
             )
         )
 
-    # CC64 sustain pedal events on BOTH tracks (grand piano sustain across RH & LH in SFZ/multi-channel synths).
-    for pedal in sorted(arrangement.pedal_events, key=lambda p: p.start):
-        p_end = float(max(pedal.start + 0.05, pedal.end))
+    # Continuous CC64 sustain pedal events on BOTH tracks (skip redundant zero when touching/overlapping).
+    pedals = sorted(arrangement.pedal_events, key=lambda p: (p.start, p.end))
+    for idx, pedal in enumerate(pedals):
+        p_start = max(0.0, float(pedal.start))
+        p_end = float(max(p_start + 0.02, pedal.end))
+        p_val = max(0, min(127, int(pedal.value)))
+        touches_next = idx + 1 < len(pedals) and pedals[idx + 1].start <= p_end + 0.004
         for inst in (rh_inst, lh_inst):
             inst.control_changes.append(
-                pretty_midi.ControlChange(
-                    number=64, value=int(pedal.value), time=float(pedal.start)
-                )
+                pretty_midi.ControlChange(number=64, value=p_val, time=p_start)
             )
-            inst.control_changes.append(pretty_midi.ControlChange(number=64, value=0, time=p_end))
+            if not touches_next:
+                inst.control_changes.append(
+                    pretty_midi.ControlChange(number=64, value=0, time=p_end)
+                )
+
+    # CC67 una corda soft pedal events on BOTH tracks.
+    soft_pedals = sorted(arrangement.soft_pedal_events, key=lambda p: (p.start, p.end))
+    for idx, pedal in enumerate(soft_pedals):
+        p_start = max(0.0, float(pedal.start))
+        p_end = float(max(p_start + 0.05, pedal.end))
+        p_val = max(0, min(127, int(pedal.value)))
+        touches_next = idx + 1 < len(soft_pedals) and soft_pedals[idx + 1].start <= p_end + 0.004
+        for inst in (rh_inst, lh_inst):
+            inst.control_changes.append(
+                pretty_midi.ControlChange(number=67, value=p_val, time=p_start)
+            )
+            if not touches_next:
+                inst.control_changes.append(
+                    pretty_midi.ControlChange(number=67, value=0, time=p_end)
+                )
 
     pm.instruments.append(rh_inst)
     pm.instruments.append(lh_inst)

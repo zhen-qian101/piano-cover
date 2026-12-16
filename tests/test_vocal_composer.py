@@ -472,3 +472,193 @@ def test_render_pysfizz_mocked_and_additive_fallback(monkeypatch, tmp_path: Path
     render_midi_to_wav(mid_path, wav_add, sample_rate=22050, backend="additive")
     data2, sr2 = sf.read(str(wav_add), dtype="float32", always_2d=True)
     assert sr2 == 22050 and data2.shape[1] == 2 and float(np.max(np.abs(data2))) > 0.01
+
+
+def test_express_monotonic_caesura_syncopated_pedal_and_falsetto() -> None:
+    from piano_cover.models import ExpressiveMarker
+
+    vocal = [
+        NoteEvent(pitch=67, start=0.0, end=0.8, velocity=94, hand="RH", voice="vocal_lead"),
+        # Soft airy high falsetto (high pitch, low velocity) must stay gentler than loud chest note.
+        NoteEvent(pitch=79, start=0.85, end=1.6, velocity=68, hand="RH", voice="vocal_lead"),
+        NoteEvent(pitch=72, start=2.4, end=3.2, velocity=108, hand="RH", voice="vocal_lead"),
+    ]
+    lh = [
+        NoteEvent(pitch=39, start=0.0, end=1.8, velocity=50, hand="LH"),
+        NoteEvent(pitch=51, start=0.0, end=1.8, velocity=48, hand="LH"),  # wide 12-st span -> rolls
+        NoteEvent(pitch=46, start=1.0, end=1.5, velocity=48, hand="LH"),
+        NoteEvent(
+            pitch=50, start=1.0, end=1.5, velocity=48, hand="LH"
+        ),  # compact 4-st mid-bar -> no roll
+        NoteEvent(pitch=39, start=2.4, end=3.6, velocity=52, hand="LH"),
+    ]
+    chords = [
+        ChordEvent(start=0.0, end=2.0, root_pc=3, quality="maj9", symbol="Ebmaj9"),
+        ChordEvent(start=2.0, end=4.0, root_pc=8, quality="maj9", symbol="Abmaj9"),
+    ]
+    arr = PianoArrangement(
+        tempo_bpm=60.0,
+        time_signature="4/4",
+        key_signature="Eb",
+        rh_notes=vocal,
+        lh_notes=lh,
+        chords=chords,
+    )
+    bp = ArrangementBlueprint(
+        sections=[
+            SectionPlan(
+                name="bridge",
+                start_bar=0,
+                end_bar=1,
+                texture="bridge_sparse_bells",
+                dynamic="p",
+                una_corda=True,
+                suppress_rest_fills=True,
+            )
+        ],
+        expressive_markers=[
+            ExpressiveMarker(bar=0, beat=1.9, kind="caesura", amount_ms=180.0, dur_beats=0.5)
+        ],
+    )
+    expr_arr, stats = apply_kth_expression(arr, blueprint=bp)
+    assert stats["monotonic_timeline"] is True
+    assert int(stats["caesura_count"]) >= 1  # type: ignore[arg-type]
+    assert float(stats["total_breath_pause_ms"]) >= 150.0  # type: ignore[arg-type]
+    assert len(expr_arr.soft_pedal_events) >= 1
+
+    v_out = sorted([n for n in expr_arr.rh_notes if n.voice == "vocal_lead"], key=lambda n: n.start)
+    # Caesura at 1.9 s pushes the 2.4 s entrance significantly past 2.4 s (real breath pause).
+    assert v_out[2].start - 2.4 >= 0.14
+    # Soft airy falsetto stays softer than loud chest climax note.
+    assert v_out[1].velocity < v_out[2].velocity
+
+    # Selective rolling: compact 4-st mid-bar pair stays cohesive (<= 1 ms apart).
+    mid_pair = sorted(
+        [n for n in expr_arr.lh_notes if 0.85 <= n.start <= 1.25], key=lambda n: n.pitch
+    )
+    assert len(mid_pair) == 2
+    assert abs(mid_pair[1].start - mid_pair[0].start) < 0.002
+
+    # Post-expression vocal margin >= 20 on overlapping accomp.
+    for n in expr_arr.lh_notes:
+        ov = [v.velocity for v in v_out if v.end > n.start - 0.02 and v.start < n.end + 0.02]
+        if ov:
+            assert n.velocity <= max(26, min(ov) - 20)
+
+
+def test_midi_writes_cc67_and_streaming_pysfizz_dedupes_cc(monkeypatch, tmp_path: Path) -> None:
+    from piano_cover.render.audio import _collect_midi_stream_events, _lookahead_limit
+
+    arr = PianoArrangement(
+        tempo_bpm=80.0,
+        rh_notes=[
+            NoteEvent(pitch=72, start=0.0, end=0.5, velocity=95, hand="RH", voice="vocal_lead")
+        ],
+        lh_notes=[NoteEvent(pitch=48, start=0.0, end=0.5, velocity=60, hand="LH", voice="lh_bass")],
+        pedal_events=[PedalEvent(start=0.05, end=0.45, value=100)],
+        soft_pedal_events=[PedalEvent(start=0.0, end=0.5, value=110)],
+    )
+    mid_path = tmp_path / "stream.mid"
+    write_midi(arr, mid_path)
+    pm = pretty_midi.PrettyMIDI(str(mid_path))
+    # Both tracks carry CC64 & CC67.
+    assert all(
+        any(cc.number == 67 and cc.value == 110 for cc in i.control_changes) for i in pm.instruments
+    )
+
+    events, cc64, _roots, _last = _collect_midi_stream_events(pm, sample_rate=16000)
+    cc64_on = [ev for ev in events if ev[2] == "cc" and ev[3] == 64 and ev[4] == 100]
+    assert len(cc64_on) == 1  # deduplicated across RH & LH
+    assert len(cc64) == 2
+
+    # Mock streaming _sfizz.Synth verifying exact block streaming & zero bleed.
+    calls: list[tuple] = []
+
+    class FakeStreamingSynth:
+        def __init__(self, sample_rate: int = 16000, block_size: int = 256) -> None:
+            self.sr = sample_rate
+            self.bs = block_size
+            self.phase = 0.0
+            self.active = 0
+
+        def enable_freewheeling(self) -> None:
+            pass
+
+        def set_num_voices(self, n: int) -> None:
+            assert n >= 128
+
+        def set_sample_quality(self, q: int) -> None:
+            pass
+
+        def load_sfz_file(self, path: str) -> bool:
+            return True
+
+        def note_on(self, delay: int, pitch: int, vel: int) -> None:
+            calls.append(("on", delay, pitch, vel))
+            self.active += 1
+
+        def note_off(self, delay: int, pitch: int, vel: int) -> None:
+            calls.append(("off", delay, pitch))
+            self.active = max(0, self.active - 1)
+
+        def cc(self, delay: int, num: int, val: int) -> None:
+            calls.append(("cc", delay, num, val))
+
+        def get_num_active_voices(self) -> int:
+            return self.active
+
+        def render_block(self) -> tuple[np.ndarray, np.ndarray]:
+            t = (np.arange(self.bs, dtype=np.float32) + self.phase) / float(self.sr)
+            self.phase += self.bs
+            amp = 0.25 if self.active > 0 else 0.0
+            sig = amp * np.sin(2.0 * np.pi * 440.0 * t)
+            return sig, sig
+
+    fake_sfizz = types.ModuleType("pysfizz._sfizz")
+    fake_sfizz.Synth = FakeStreamingSynth  # type: ignore[attr-defined]
+    fake_pkg = types.ModuleType("pysfizz")
+    fake_pkg._sfizz = fake_sfizz  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pysfizz", fake_pkg)
+    monkeypatch.setitem(sys.modules, "pysfizz._sfizz", fake_sfizz)
+
+    sfz_dummy = tmp_path / "AccurateTest.sfz"
+    sfz_dummy.write_text("<group>\n", encoding="utf-8")
+    wav_out = tmp_path / "stream_out.wav"
+    _render_with_pysfizz(mid_path, wav_out, sfz_dummy, sample_rate=16000)
+    data, sr = sf.read(str(wav_out), dtype="float32", always_2d=True)
+    assert sr == 16000 and data.shape[1] == 2
+    assert any(c[0] == "cc" and c[2] == 64 for c in calls)
+    assert any(c[0] == "cc" and c[2] == 67 for c in calls)
+    assert sum(1 for c in calls if c[0] == "cc" and c[2] == 64 and c[3] == 100) == 1
+
+    # Lookahead limiter enforces ceiling cleanly.
+    hot = np.full((8000, 2), 1.8, dtype=np.float32)
+    lim = _lookahead_limit(hot, sr=16000, ceiling_db=-1.5)
+    assert float(np.max(np.abs(lim))) <= float(10.0 ** (-1.5 / 20.0)) + 1e-4
+
+
+def test_gpu_video_offline_geometry_presets_and_audio_features(tmp_path: Path) -> None:
+    from piano_cover.render.gpu_video import (
+        BLACK_OFFSET_FRAC,
+        VIDEO_PRESETS,
+        build_88_key_geometry,
+        extract_audio_reactive_features,
+    )
+
+    assert set(VIDEO_PRESETS) == {"obsidian-gold", "aurora-embers", "nocturne-amber"}
+    rects = build_88_key_geometry()
+    assert len(rects) == 88
+    assert rects[21].x0 == pytest.approx(0.0, abs=1e-6)
+    assert rects[108].x1 == pytest.approx(1.0, abs=1e-6)
+    # Authentic C# offset shifts slightly left relative to the C/D crack.
+    assert rects[61].cx < rects[60].x1
+    assert BLACK_OFFSET_FRAC[1] < 0.0 < BLACK_OFFSET_FRAC[3]
+
+    sr = 16000
+    t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    sig = 0.4 * np.sin(2.0 * np.pi * 80.0 * t) + 0.3 * np.sin(2.0 * np.pi * 880.0 * t)
+    wav = tmp_path / "feat.wav"
+    sf.write(str(wav), np.stack([sig, sig], axis=1), sr)
+    sub, mid, flux = extract_audio_reactive_features(wav, fps=30, n_frames=30)
+    assert sub.shape == mid.shape == flux.shape == (30,)
+    assert float(np.max(sub)) > 0.5 and float(np.max(mid)) > 0.5

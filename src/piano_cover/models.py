@@ -127,6 +127,8 @@ class VocalPhrase(BaseModel):
     bar_start: int = Field(default=0, ge=0)
     bar_end: int = Field(default=0, ge=0)
     peak_pitch: int = Field(default=60, ge=PIANO_MIN_MIDI, le=PIANO_MAX_MIDI)
+    peak_time: float | None = Field(default=None, ge=0.0)
+    breath_gap_sec: float = Field(default=0.0, ge=0.0)
     lyrics: str = ""
 
 
@@ -155,6 +157,19 @@ class SectionPlan(BaseModel):
     rubato_pct: float = Field(default=0.03, ge=0.0, le=0.12)
     pedal_depth: int = Field(default=96, ge=0, le=127)
     rh_harmony: bool = True
+    emotion: str = "tender"
+    una_corda: bool = False
+    suppress_rest_fills: bool = False
+
+
+class ExpressiveMarker(BaseModel):
+    """Beat-indexed breath pause, agogic hesitation, ritardando, or dynamic curve."""
+
+    bar: int = Field(..., ge=0)
+    beat: float = Field(default=0.0, ge=0.0)
+    kind: Literal["caesura", "agogic_hold", "ritardando", "crescendo", "diminuendo"] = "caesura"
+    amount_ms: float = Field(default=140.0, ge=0.0, le=600.0)
+    dur_beats: float = Field(default=1.0, gt=0.0)
 
 
 class BlueprintNote(BaseModel):
@@ -196,6 +211,7 @@ class ArrangementBlueprint(BaseModel):
     sections: list[SectionPlan] = Field(default_factory=list)
     reharmonizations: list[ChordReharm] = Field(default_factory=list)
     bespoke_notes: list[BlueprintNote] = Field(default_factory=list)
+    expressive_markers: list[ExpressiveMarker] = Field(default_factory=list)
     style_notes: str = ""
 
 
@@ -210,6 +226,7 @@ class PianoArrangement(BaseModel):
     lh_notes: list[NoteEvent] = Field(default_factory=list)
     chords: list[ChordEvent] = Field(default_factory=list)
     pedal_events: list[PedalEvent] = Field(default_factory=list)
+    soft_pedal_events: list[PedalEvent] = Field(default_factory=list)
 
     @property
     def all_notes(self) -> list[NoteEvent]:

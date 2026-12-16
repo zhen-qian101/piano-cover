@@ -15,6 +15,7 @@ from piano_cover.models import (
     ArrangementBlueprint,
     BlueprintNote,
     ChordReharm,
+    ExpressiveMarker,
     NoteEvent,
     SectionPlan,
     VocalLeadSheet,
@@ -163,6 +164,9 @@ def parse_arrangement_blueprint(source: Path | str | dict[str, object]) -> Arran
                     rubato_pct=max(0.0, min(0.08, float(item.get("rubato_pct", 0.025)))),
                     pedal_depth=max(0, min(127, int(item.get("pedal_depth", 96)))),
                     rh_harmony=bool(item.get("rh_harmony", True)),
+                    emotion=str(item.get("emotion", "tender")),
+                    una_corda=bool(item.get("una_corda", False)),
+                    suppress_rest_fills=bool(item.get("suppress_rest_fills", False)),
                 )
             )
 
@@ -209,10 +213,30 @@ def parse_arrangement_blueprint(source: Path | str | dict[str, object]) -> Arran
                 )
             )
 
+    markers: list[ExpressiveMarker] = []
+    allowed_kinds = ("caesura", "agogic_hold", "ritardando", "crescendo", "diminuendo")
+    raw_markers = data.get("expressive_markers")
+    if isinstance(raw_markers, list):
+        for item in raw_markers:
+            if not isinstance(item, dict):
+                continue
+            kind_raw = str(item.get("kind", "caesura"))
+            kind_val = kind_raw if kind_raw in allowed_kinds else "caesura"
+            markers.append(
+                ExpressiveMarker(
+                    bar=max(0, int(item.get("bar", 0))),
+                    beat=max(0.0, float(item.get("beat", 0.0))),
+                    kind=kind_val,  # type: ignore[arg-type]
+                    amount_ms=max(0.0, min(450.0, float(item.get("amount_ms", 140.0)))),
+                    dur_beats=max(0.125, float(item.get("dur_beats", 1.0))),
+                )
+            )
+
     return ArrangementBlueprint(
         sections=sections,
         reharmonizations=reharms,
         bespoke_notes=bespoke,
+        expressive_markers=markers,
         style_notes=str(data.get("style_notes", "")),
     )
 
@@ -286,11 +310,14 @@ def build_arrangement_blueprint_prompt(
         f"Allowed chord qualities: {qualities_list}\n"
         "Return ONLY JSON matching ArrangementBlueprint:\n"
         '{"sections": [{"name": "verse", "start_bar": 0, "end_bar": 3, "texture": "...", '
-        '"dynamic": "mp", "density": 0.9, "rubato_pct": 0.02, "pedal_depth": 94, "rh_harmony": true}], '
+        '"dynamic": "mp", "density": 0.9, "rubato_pct": 0.02, "pedal_depth": 94, "rh_harmony": true, '
+        '"emotion": "tender", "una_corda": false, "suppress_rest_fills": false}], '
         '"reharmonizations": [{"bar": 0, "beat": 0.0, "symbol": "Ebmaj9", "root_pc": 3, '
         '"quality": "maj9", "bass_pc": 3}], '
         '"bespoke_notes": [{"bar": 3, "beat": 3.0, "dur_beats": 0.5, "pitch": 67, '
         '"velocity": 54, "hand": "RH", "voice": "rh_fill"}], '
+        '"expressive_markers": [{"bar": 3, "beat": 0.0, "kind": "caesura", '
+        '"amount_ms": 180.0, "dur_beats": 1.0}], '
         '"style_notes": "..."}\n'
         "Rules: keep all bespoke_notes strictly below the vocal melody or inside vocal rests; "
         "do NOT emit vocal_lead notes.\n"

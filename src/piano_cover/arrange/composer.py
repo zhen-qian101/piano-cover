@@ -53,41 +53,52 @@ def detect_vocal_phrases(
     tempo_bpm: float,
     time_signature: str = "4/4",
     min_rest_sec: float = 0.55,
+    beat_times: list[float] | None = None,
 ) -> list[VocalPhrase]:
-    """Group vocal notes into phrases separated by breath rests (`>= min_rest_sec`)."""
+    """Group vocal notes into phrases separated by breath rests with peak_time and breath_gap."""
     if not vocal_notes:
         return []
     beat_sec = 60.0 / max(20.0, tempo_bpm)
-    bar_sec = beat_sec * _beats_per_bar(time_signature)
+    bpb = _beats_per_bar(time_signature)
+    bar_sec = beat_sec * bpb
     ordered = sorted(vocal_notes, key=lambda n: (n.start, n.pitch))
 
-    phrases: list[VocalPhrase] = []
+    def _bar_of(t: float) -> int:
+        if beat_times and len(beat_times) >= 2:
+            for i in range(len(beat_times) - 1):
+                if beat_times[i] <= t < beat_times[i + 1]:
+                    return i // bpb
+            if t >= beat_times[-1]:
+                return (len(beat_times) - 1) // bpb
+        return int(max(0.0, t) / max(0.2, bar_sec))
+
+    groups: list[list[NoteEvent]] = []
     cur = [ordered[0]]
     for n in ordered[1:]:
         if n.start - cur[-1].end >= min_rest_sec:
-            st, en = cur[0].start, max(x.end for x in cur)
-            phrases.append(
-                VocalPhrase(
-                    start=st,
-                    end=en,
-                    bar_start=int(st / max(0.2, bar_sec)),
-                    bar_end=int(en / max(0.2, bar_sec)),
-                    peak_pitch=max(x.pitch for x in cur),
-                )
-            )
+            groups.append(cur)
             cur = [n]
         else:
             cur.append(n)
-    st, en = cur[0].start, max(x.end for x in cur)
-    phrases.append(
-        VocalPhrase(
-            start=st,
-            end=en,
-            bar_start=int(st / max(0.2, bar_sec)),
-            bar_end=int(en / max(0.2, bar_sec)),
-            peak_pitch=max(x.pitch for x in cur),
+    groups.append(cur)
+
+    phrases: list[VocalPhrase] = []
+    for idx, grp in enumerate(groups):
+        st, en = grp[0].start, max(x.end for x in grp)
+        # Actual musical climax: prefer weighted pitch + velocity peak inside the phrase.
+        peak_note = max(grp, key=lambda x: (x.pitch * 1.1 + x.velocity * 0.15, x.start))
+        gap_next = (groups[idx + 1][0].start - en) if idx + 1 < len(groups) else 0.0
+        phrases.append(
+            VocalPhrase(
+                start=st,
+                end=en,
+                bar_start=_bar_of(st),
+                bar_end=_bar_of(en),
+                peak_pitch=max(x.pitch for x in grp),
+                peak_time=peak_note.start,
+                breath_gap_sec=max(0.0, float(gap_next)),
+            )
         )
-    )
     return phrases
 
 
@@ -454,12 +465,15 @@ def compose_vocal_piano_arrangement(
                 )
             )
 
-    # 3. Sparkling harp turnaround fills inside vocal breath rests (>= 1.15 s).
+    # 3. Sparkling harp turnaround fills inside vocal breath rests (>= 0.92 s), unless suppressed.
     rest_fills = 0
     for idx in range(len(vocal_notes) - 1):
         gap_st = vocal_notes[idx].end + 0.08
         gap_en = vocal_notes[idx + 1].start - 0.15
         if gap_en - gap_st < 0.92:
+            continue
+        sec_gap = section_for_time(gap_st)
+        if sec_gap.suppress_rest_fills:
             continue
         ch = _chord_at(chords, gap_st)
         if not ch:
