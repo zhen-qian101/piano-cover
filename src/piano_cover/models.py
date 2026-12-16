@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 PIANO_MIN_MIDI = 21  # A0
 PIANO_MAX_MIDI = 108  # C8
 Hand = Literal["RH", "LH"]
+VoiceRole = Literal["vocal_lead", "rh_harmony", "rh_fill", "lh_bass", "lh_accomp"]
 
 
 class InputType(StrEnum):
@@ -78,6 +79,7 @@ class NoteEvent(BaseModel):
     end: float = Field(..., gt=0.0)
     velocity: int = Field(default=80, ge=1, le=127)
     hand: Hand = "RH"
+    voice: VoiceRole | None = None
 
     @field_validator("pitch", mode="before")
     @classmethod
@@ -115,6 +117,86 @@ class PedalEvent(BaseModel):
     start: float = Field(..., ge=0.0)
     end: float = Field(..., gt=0.0)
     value: int = Field(default=127, ge=0, le=127)
+
+
+class VocalPhrase(BaseModel):
+    """Detected vocal phrase span aligned to bar boundaries."""
+
+    start: float = Field(..., ge=0.0)
+    end: float = Field(..., gt=0.0)
+    bar_start: int = Field(default=0, ge=0)
+    bar_end: int = Field(default=0, ge=0)
+    peak_pitch: int = Field(default=60, ge=PIANO_MIN_MIDI, le=PIANO_MAX_MIDI)
+    lyrics: str = ""
+
+
+class VocalLeadSheet(BaseModel):
+    """Locked clean vocal melody paired with beat grid, chords, and phrases."""
+
+    metadata: SongMetadata = Field(default_factory=SongMetadata)
+    tempo_bpm: float = Field(default=120.0, gt=20.0, le=300.0)
+    time_signature: str = "4/4"
+    key_signature: str = "C"
+    beat_times: list[float] = Field(default_factory=list)
+    vocal_notes: list[NoteEvent] = Field(default_factory=list)
+    chords: list[ChordEvent] = Field(default_factory=list)
+    phrases: list[VocalPhrase] = Field(default_factory=list)
+
+
+class SectionPlan(BaseModel):
+    """Arrangement texture and expressive arc directive for a range of bars."""
+
+    name: str
+    start_bar: int = Field(..., ge=0)
+    end_bar: int = Field(..., ge=0)
+    texture: str
+    dynamic: str = "mp"
+    density: float = Field(default=1.0, ge=0.0, le=2.0)
+    rubato_pct: float = Field(default=0.03, ge=0.0, le=0.12)
+    pedal_depth: int = Field(default=96, ge=0, le=127)
+    rh_harmony: bool = True
+
+
+class BlueprintNote(BaseModel):
+    """Beat-indexed bespoke note (intro, rest-fill, counter-melody, or outro)."""
+
+    bar: int = Field(..., ge=0)
+    beat: float = Field(..., ge=0.0)
+    dur_beats: float = Field(..., gt=0.0)
+    pitch: int = Field(..., ge=PIANO_MIN_MIDI, le=PIANO_MAX_MIDI)
+    velocity: int = Field(default=64, ge=1, le=127)
+    hand: Hand = "RH"
+    voice: VoiceRole = "rh_fill"
+
+    @field_validator("pitch", mode="before")
+    @classmethod
+    def _clamp_bp_pitch(cls, value: int) -> int:
+        return clamp_piano_pitch(int(value))
+
+    @field_validator("velocity", mode="before")
+    @classmethod
+    def _clamp_bp_vel(cls, value: int) -> int:
+        return max(1, min(127, int(value)))
+
+
+class ChordReharm(BaseModel):
+    """Beat-indexed harmonic substitution or slash-bass chord directive."""
+
+    bar: int = Field(..., ge=0)
+    beat: float = Field(default=0.0, ge=0.0)
+    symbol: str
+    root_pc: int = Field(..., ge=0, le=11)
+    quality: str = "maj"
+    bass_pc: int | None = Field(default=None, ge=0, le=11)
+
+
+class ArrangementBlueprint(BaseModel):
+    """Structured symbolic arrangement plan (authored by Gemini 4 Neon or auto-builder)."""
+
+    sections: list[SectionPlan] = Field(default_factory=list)
+    reharmonizations: list[ChordReharm] = Field(default_factory=list)
+    bespoke_notes: list[BlueprintNote] = Field(default_factory=list)
+    style_notes: str = ""
 
 
 class PianoArrangement(BaseModel):

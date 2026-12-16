@@ -68,17 +68,23 @@ ml = [
     "beat-this>=1.0",
     "transkun>=2.0",
     "torchfcpe>=0.0.4",
+    "swift-f0>=0.2",
 ]
 stems = [
     "audio-separator>=0.20",
+    "audioread>=3.0",
     "demucs>=4.0",
 ]
 omr = [
     "homr>=0.4",
     "pypdfium2>=4.30",
 ]
+express = [
+    "pysfizz>=0.1",
+    "faster-whisper>=1.1",
+]
 all = [
-    "piano-cover[spotify,url,ml,stems,omr]",
+    "piano-cover[spotify,url,ml,stems,omr,express]",
 ]
 dev = [
     "pytest>=8.2",

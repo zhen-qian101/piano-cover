@@ -91,7 +91,7 @@ from piano_cover.models import (  # noqa: E402
     SongMetadata,
     clamp_piano_pitch,
 )
-from piano_cover.render.audio import encode_audio, render_midi_to_wav  # noqa: E402
+from piano_cover.render.audio import encode_audio, find_default_sfz, render_midi_to_wav  # noqa: E402
 from piano_cover.render.midi import write_midi  # noqa: E402
 from piano_cover.render.sheet import render_sheet_music  # noqa: E402
 
@@ -1931,7 +1931,15 @@ def _extract_clean_vocal_melody(
         en_rel = max(st_rel + 0.08, to_rel(t_e))
         if idx + 1 < n_mel:
             next_st_rel = to_rel(merged[idx + 1][0])
-            if next_st_rel - en_rel <= 0.12:
+            next_pitch = clamp_piano_pitch(int(round(merged[idx + 1][2])) + best_shift)
+            while next_pitch < 58:
+                next_pitch += 12
+            while next_pitch > 92:
+                next_pitch -= 12
+            if next_pitch == soprano_pitch:
+                # Repeated pitch MUST leave >=25 ms re-attack gap (no truncated ghost re-triggers).
+                en_rel = min(en_rel, max(st_rel + 0.05, next_st_rel - 0.025))
+            elif next_st_rel - en_rel <= 0.12:
                 en_rel = max(en_rel, next_st_rel + 0.028)
 
         melody_notes.append(
@@ -2169,6 +2177,146 @@ def _build_rest_fills(
             else:
                 fill_lh.append(ev.model_copy(update={"hand": "LH"}))
     return fill_rh, fill_lh
+
+
+def _build_locked_vocal_arrangement(
+    full_wav: Path,
+    title: str,
+    artist: str,
+    source_url: str,
+    max_duration_sec: float,
+    work_dir: Path,
+    device: str,
+    blueprint_path: Path | None = None,
+    cleanup_patch_path: Path | None = None,
+    on_stage: Callable[[str], None] | None = None,
+) -> tuple[
+    PianoArrangement,
+    list[NoteEvent],
+    list[NoteEvent],
+    list[NoteEvent],
+    set[tuple[int, int]],
+    set[tuple[int, int]],
+    dict[str, object],
+]:
+    """3-stage RoFormer + SwiftF0/torchfcpe locked-vocal composer + KTH expression."""
+    from piano_cover.arrange.composer import compose_vocal_piano_arrangement, detect_vocal_phrases
+    from piano_cover.arrange.express import apply_kth_expression
+    from piano_cover.audio.chords import estimate_chords
+    from piano_cover.audio.stems import separate_lead_vocal_cascade
+    from piano_cover.audio.transcribe import transcribe_vocal_lead_sheet
+    from piano_cover.models import VocalLeadSheet
+
+    if on_stage:
+        on_stage("Separating bone-dry lead vocal (3-stage RoFormer cascade)…")
+    stems_dir = work_dir / "roformer_stems"
+    stems = separate_lead_vocal_cascade(full_wav, stems_dir, use_karaoke=True, use_dereverb=True)
+    dry_vocal_path = stems.dry_lead_vocals or stems.lead_vocals or stems.vocals
+    inst_path = stems.accompaniment or full_wav
+    if dry_vocal_path is None or not dry_vocal_path.is_file():
+        raise RuntimeError("RoFormer cascade did not produce a lead vocal stem.")
+
+    if on_stage:
+        on_stage("Tracking beats, chords & highlight window…")
+    tempo_bpm, beats, downbeats, bpb = _track_beats_and_meter(inst_path, device)
+    _s_bar, _e_bar, t_slice_start, t_slice_end = _select_highlight_bars(
+        downbeats, dry_vocal_path, full_wav, max_duration_sec
+    )
+
+    dry_slice = work_dir / "roformer_dry_slice.wav"
+    inst_slice = work_dir / "roformer_inst_slice.wav"
+    for src_p, dst_p in ((dry_vocal_path, dry_slice), (inst_path, inst_slice)):
+        wav_data, sr_w = sf.read(str(src_p), dtype="float32", always_2d=True)
+        i0 = max(0, int(round(t_slice_start * sr_w)))
+        i1 = min(len(wav_data), int(round(t_slice_end * sr_w)))
+        sf.write(str(dst_p), wav_data[i0:i1], sr_w, subtype="PCM_16")
+
+    beats_rel = beats[(beats >= t_slice_start - 0.1) & (beats <= t_slice_end + 0.1)] - t_slice_start
+    y_inst, sr_i = librosa.load(str(inst_slice), sr=22050, mono=True)
+    chords = estimate_chords(y_inst, sr_i, beats_rel)
+    key_est = _detect_key_ks(y_inst, sr_i)
+
+    lyrics_words: list[dict[str, object]] = []
+    try:
+        from piano_cover.audio.lyrics import extract_timed_lyrics
+
+        if on_stage:
+            on_stage("Aligning timed lyric syllable anchors…")
+        lyrics_words = extract_timed_lyrics(dry_slice, device=device)
+    except Exception:
+        lyrics_words = []
+
+    if on_stage:
+        on_stage("Transcribing locked vocal melody (SwiftF0 / torchfcpe)…")
+    vocal_notes, vocal_stats = transcribe_vocal_lead_sheet(
+        dry_slice,
+        beat_times=beats_rel,
+        tempo_bpm=tempo_bpm,
+        key_signature=key_est.key_signature,
+        lyrics_words=lyrics_words or None,
+    )
+    if not vocal_notes:
+        raise RuntimeError("Vocal lead transcription produced 0 notes.")
+
+    cleanup_stats: dict[str, object] = {}
+    if cleanup_patch_path and cleanup_patch_path.is_file():
+        from piano_cover.arrange.gemini_composer import (
+            apply_vocal_cleanup_patch,
+            parse_vocal_cleanup_patch,
+        )
+
+        patch = parse_vocal_cleanup_patch(cleanup_patch_path)
+        vocal_notes, cleanup_stats = apply_vocal_cleanup_patch(vocal_notes, patch)
+
+    blueprint = None
+    if blueprint_path and blueprint_path.is_file():
+        from piano_cover.arrange.gemini_composer import parse_arrangement_blueprint
+
+        blueprint = parse_arrangement_blueprint(blueprint_path)
+
+    ts_str = f"{bpb}/4"
+    phrases = detect_vocal_phrases(vocal_notes, tempo_bpm, ts_str)
+    lead_sheet = VocalLeadSheet(
+        metadata=SongMetadata(
+            title=title,
+            artist=artist,
+            source=source_url or str(full_wav),
+            duration_sec=round(max(0.0, t_slice_end - t_slice_start), 2),
+        ),
+        tempo_bpm=round(float(tempo_bpm), 2),
+        time_signature=ts_str,
+        key_signature=key_est.key_signature,
+        beat_times=beats_rel.tolist() if hasattr(beats_rel, "tolist") else list(beats_rel),
+        vocal_notes=vocal_notes,
+        chords=chords,
+        phrases=phrases,
+    )
+
+    if on_stage:
+        on_stage("Composing melody-aware piano arrangement & KTH expression…")
+    raw_arr, comp_stats = compose_vocal_piano_arrangement(
+        lead_sheet,
+        style=ArrangementStyle.BALLAD,
+        difficulty=Difficulty.ADVANCED,
+        blueprint=blueprint,
+    )
+    arr, expr_stats = apply_kth_expression(raw_arr, phrases=phrases, blueprint=blueprint)
+
+    mel_stem = [n for n in arr.rh_notes if n.voice == "vocal_lead"]
+    acc_stem = [*arr.lh_notes, *[n for n in arr.rh_notes if n.voice != "vocal_lead"]]
+    lead_only = list(mel_stem)
+    mel_keys = {(int(round(n.start * 1000)), n.pitch) for n in mel_stem}
+    dbl_keys: set[tuple[int, int]] = set()
+    arr_stats: dict[str, object] = {
+        "vocal_engine": "roformer_locked_composer",
+        "lyrics_anchors": len(lyrics_words),
+        "vocal_stats": vocal_stats,
+        "cleanup_stats": cleanup_stats,
+        "composer_stats": comp_stats,
+        "expression_stats": expr_stats,
+        "vocal_clearance_eq_pct": comp_stats.get("vocal_clearance_3st_pct", 100.0),
+    }
+    return arr, mel_stem, acc_stem, lead_only, mel_keys, dbl_keys, arr_stats
 
 
 def _build_vocal_cover_arrangement(
@@ -3458,17 +3606,40 @@ def _render_bundle(
         master_wav = tmp / f"{track_id}_master.wav"
         if on_stage:
             on_stage("Rendering stereo grand piano audio…")
-        dur_sec, rms_wav, tp_wav_db, backend_label, mix_stats = _render_stems_and_master(
-            melody_notes=melody_stem_notes,
-            accomp_notes=accomp_stem_notes,
-            lead_only_notes=lead_only_notes,
-            pedal_events=arr.pedal_events,
-            tempo_bpm=arr.tempo_bpm,
-            time_signature=arr.time_signature,
-            target_lead_db=target_lead_db,
-            tmp_dir=tmp,
-            wav_out=master_wav,
-        )
+        sfz_path = find_default_sfz()
+        has_vocal_lead = any(n.voice == "vocal_lead" for n in arr.rh_notes)
+        rendered_unified_sfz = False
+        if has_vocal_lead and sfz_path is not None:
+            try:
+                render_midi_to_wav(
+                    midi_path,
+                    master_wav,
+                    soundfont_path=sfz_path,
+                    sample_rate=SAMPLE_RATE,
+                    backend="pysfizz",
+                )
+                wav_check, sr_check = sf.read(str(master_wav), dtype="float32", always_2d=True)
+                dur_sec = len(wav_check) / float(max(1, sr_check))
+                rms_wav = float(np.sqrt(np.mean(wav_check**2)))
+                tp_wav_db = _measure_true_peak_db(wav_check)
+                backend_label = f"pysfizz ({sfz_path.name})"
+                mix_stats = {"mode": "unified_sfz"}
+                rendered_unified_sfz = True
+            except Exception as exc:
+                print(f"[WARN] pysfizz failed ({exc}); falling back to stem master render.")
+
+        if not rendered_unified_sfz:
+            dur_sec, rms_wav, tp_wav_db, backend_label, mix_stats = _render_stems_and_master(
+                melody_notes=melody_stem_notes,
+                accomp_notes=accomp_stem_notes,
+                lead_only_notes=lead_only_notes,
+                pedal_events=arr.pedal_events,
+                tempo_bpm=arr.tempo_bpm,
+                time_signature=arr.time_signature,
+                target_lead_db=target_lead_db,
+                tmp_dir=tmp,
+                wav_out=master_wav,
+            )
         if rms_wav < 0.002:
             raise RuntimeError(f"Master audio appears silent: rms={rms_wav}")
 
@@ -3620,6 +3791,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target maximum duration in seconds (default: 105).",
     )
     parser.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
+    parser.add_argument(
+        "--vocal-engine",
+        default="auto",
+        choices=("auto", "roformer", "demucs"),
+        help="Vocal separation/composition backend for full-band audio fallback.",
+    )
+    parser.add_argument(
+        "--blueprint",
+        default="",
+        help="Optional ArrangementBlueprint JSON path for the locked-vocal composer.",
+    )
+    parser.add_argument(
+        "--cleanup-patch",
+        default="",
+        help="Optional VocalCleanupPatch JSON path for the locked-vocal composer.",
+    )
     return parser
 
 
@@ -3850,44 +4037,92 @@ def main(argv: list[str] | None = None) -> int:
                                 stage_message=msg,
                             )
 
-                        _report_convert_stage("Separating vocal & instrumental stems (Demucs)…")
-                        vocals_wav, bass_wav, backing_wav = _separate_stems_demucs(
-                            full_wav, work_dir, device
+                        used_roformer = False
+                        bp_path = Path(args.blueprint).expanduser() if args.blueprint else None
+                        cp_path = (
+                            Path(args.cleanup_patch).expanduser() if args.cleanup_patch else None
                         )
-                        (
-                            arr,
-                            mel_stem,
-                            acc_stem,
-                            lead_only,
-                            mel_keys,
-                            dbl_keys,
-                            arr_stats,
-                        ) = _build_vocal_cover_arrangement(
-                            full_wav=full_wav,
-                            vocals_wav=vocals_wav,
-                            bass_wav=bass_wav,
-                            backing_wav=backing_wav,
-                            req=req,
-                            title=title,
-                            artist=artist,
-                            source_url=src_url,
-                            composers=composers,
-                            max_duration_sec=args.max_duration,
-                            work_dir=work_dir,
-                            device=device,
-                            on_stage=_report_convert_stage,
-                        )
-                        subtitle = f"{artist} · Vocal-Forward Piano Cover"
-                        description = (
-                            f"Vocal-forward piano cover of {title} ({arr.key_signature}, "
-                            f"{arr.tempo_bpm:.0f} BPM). Extracts the sung lead melody via demucs + "
-                            f"torchfcpe (vel 102–124) above a lush Pop2Piano {arr_stats.get('composer', 'composer1')} "
-                            f"accompaniment (vel 38–68, {arr_stats.get('vocal_clearance_eq_pct', 99)}% "
-                            f"unmasked clearance), rendered as separate EQ/reverb solo-piano stems."
-                        )
-                        style = ArrangementStyle.BALLAD
-                        difficulty = Difficulty.ADVANCED
-                        target_lead_db = TARGET_VOCAL_LEAD_DB_AUDIO
+                        if args.vocal_engine != "demucs":
+                            try:
+                                (
+                                    arr,
+                                    mel_stem,
+                                    acc_stem,
+                                    lead_only,
+                                    mel_keys,
+                                    dbl_keys,
+                                    arr_stats,
+                                ) = _build_locked_vocal_arrangement(
+                                    full_wav=full_wav,
+                                    title=title,
+                                    artist=artist,
+                                    source_url=src_url,
+                                    max_duration_sec=args.max_duration,
+                                    work_dir=work_dir,
+                                    device=device,
+                                    blueprint_path=bp_path,
+                                    cleanup_patch_path=cp_path,
+                                    on_stage=_report_convert_stage,
+                                )
+                                used_roformer = True
+                                subtitle = f"{artist} · Locked-Vocal Piano Cover"
+                                description = (
+                                    f"Vocal-forward piano cover of {title} ({arr.key_signature}, "
+                                    f"{arr.tempo_bpm:.0f} BPM). Isolates a dry lead vocal via 3-stage "
+                                    f"RoFormer cascade + SwiftF0/torchfcpe, composes melody-aware "
+                                    f"accompaniment ({arr_stats.get('vocal_clearance_eq_pct', 100)}% "
+                                    f"3-st clearance), and applies KTH expressive timing/pedaling."
+                                )
+                                style = ArrangementStyle.BALLAD
+                                difficulty = Difficulty.ADVANCED
+                                target_lead_db = TARGET_VOCAL_LEAD_DB_AUDIO
+                            except Exception as exc:
+                                if args.vocal_engine == "roformer":
+                                    raise
+                                print(
+                                    f"[WARN] RoFormer locked-vocal pipeline failed ({exc}); "
+                                    f"falling back to Demucs + Pop2Piano."
+                                )
+
+                        if not used_roformer:
+                            _report_convert_stage("Separating vocal & instrumental stems (Demucs)…")
+                            vocals_wav, bass_wav, backing_wav = _separate_stems_demucs(
+                                full_wav, work_dir, device
+                            )
+                            (
+                                arr,
+                                mel_stem,
+                                acc_stem,
+                                lead_only,
+                                mel_keys,
+                                dbl_keys,
+                                arr_stats,
+                            ) = _build_vocal_cover_arrangement(
+                                full_wav=full_wav,
+                                vocals_wav=vocals_wav,
+                                bass_wav=bass_wav,
+                                backing_wav=backing_wav,
+                                req=req,
+                                title=title,
+                                artist=artist,
+                                source_url=src_url,
+                                composers=composers,
+                                max_duration_sec=args.max_duration,
+                                work_dir=work_dir,
+                                device=device,
+                                on_stage=_report_convert_stage,
+                            )
+                            subtitle = f"{artist} · Vocal-Forward Piano Cover"
+                            description = (
+                                f"Vocal-forward piano cover of {title} ({arr.key_signature}, "
+                                f"{arr.tempo_bpm:.0f} BPM). Extracts the sung lead melody via demucs + "
+                                f"torchfcpe (vel 102–124) above a lush Pop2Piano {arr_stats.get('composer', 'composer1')} "
+                                f"accompaniment (vel 38–68, {arr_stats.get('vocal_clearance_eq_pct', 99)}% "
+                                f"unmasked clearance), rendered as separate EQ/reverb solo-piano stems."
+                            )
+                            style = ArrangementStyle.BALLAD
+                            difficulty = Difficulty.ADVANCED
+                            target_lead_db = TARGET_VOCAL_LEAD_DB_AUDIO
 
             def _report_render_stage(msg: str) -> None:
                 _safe_update_request(

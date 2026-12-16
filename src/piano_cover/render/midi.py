@@ -51,16 +51,16 @@ def write_midi(arrangement: PianoArrangement, output_path: Path) -> Path:
             )
         )
 
-    # CC64 sustain pedal events on LH track (applies across grand piano channel playback).
+    # CC64 sustain pedal events on BOTH tracks (grand piano sustain across RH & LH in SFZ/multi-channel synths).
     for pedal in sorted(arrangement.pedal_events, key=lambda p: p.start):
-        lh_inst.control_changes.append(
-            pretty_midi.ControlChange(number=64, value=int(pedal.value), time=float(pedal.start))
-        )
-        lh_inst.control_changes.append(
-            pretty_midi.ControlChange(
-                number=64, value=0, time=float(max(pedal.start + 0.05, pedal.end))
+        p_end = float(max(pedal.start + 0.05, pedal.end))
+        for inst in (rh_inst, lh_inst):
+            inst.control_changes.append(
+                pretty_midi.ControlChange(
+                    number=64, value=int(pedal.value), time=float(pedal.start)
+                )
             )
-        )
+            inst.control_changes.append(pretty_midi.ControlChange(number=64, value=0, time=p_end))
 
     pm.instruments.append(rh_inst)
     pm.instruments.append(lh_inst)
