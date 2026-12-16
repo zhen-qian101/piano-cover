@@ -2,13 +2,14 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Piano Notes — zhen</title>
     <meta
       name="description"
       content="A full-page concert monograph of solo piano covers, live MIDI keyboard synchronizations, transcriptions, and engraved grand-staff scores."
     />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f7f6f2" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -22,6 +23,11 @@
           var saved = localStorage.getItem("piano-cover-theme");
           if (saved === "dark" || saved === "light") {
             document.documentElement.dataset.theme = saved;
+            var meta = document.querySelector('meta[name="theme-color"]');
+            if (meta) meta.setAttribute("content", saved === "dark" ? "#090909" : "#f7f6f2");
+          } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+            var dm = document.querySelector('meta[name="theme-color"]');
+            if (dm) dm.setAttribute("content", "#090909");
           }
         } catch (_) {}
       })();

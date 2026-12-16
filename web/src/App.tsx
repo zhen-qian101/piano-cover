@@ -64,9 +64,13 @@ export function App() {
   const authUserRef = useRef<AuthUser | null>(authUser);
   authUserRef.current = authUser;
 
-  // Apply monochrome theme class + persist choice.
+  // Apply monochrome theme class + persist choice + sync mobile browser bar color.
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeColorMeta) {
+      themeColorMeta.setAttribute("content", theme === "dark" ? "#090909" : "#f7f6f2");
+    }
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
