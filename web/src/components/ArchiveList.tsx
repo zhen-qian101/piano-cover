@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { formatBpm, formatIndex, formatKey, formatTime } from "../api";
+import { formatBpm, formatIndex, formatKey, formatTime, sanitizeUrl } from "../api";
 import type { Track } from "../types";
 
 interface ArchiveListProps {
@@ -9,6 +9,19 @@ interface ArchiveListProps {
   deletingTrackId: string | null;
   onSelect: (track: Track) => void;
   onDelete: (track: Track) => Promise<boolean>;
+}
+
+function getAvailableFormatLabels(track: Track): string[] {
+  const labels: string[] = [];
+  if (sanitizeUrl(track.audio_url)) labels.push("MP3");
+  if (sanitizeUrl(track.video_url)) labels.push("MP4");
+  if (sanitizeUrl(track.midi_url)) labels.push("MIDI");
+  if (sanitizeUrl(track.pdf_url)) labels.push("PDF");
+  const svgCount = Array.isArray(track.svg_urls)
+    ? track.svg_urls.filter((u) => Boolean(sanitizeUrl(u))).length
+    : 0;
+  if (svgCount > 0) labels.push(`SVG ×${svgCount}`);
+  return labels;
 }
 
 export function ArchiveList({
@@ -31,10 +44,20 @@ export function ArchiveList({
     tracks.length === 1 ? "01 entry" : `${formatIndex(tracks.length - 1)} entries`;
 
   return (
-    <section id="archive" className="archive" aria-label="Archive">
+    <section id="archive" className="archive shell-wide" aria-label="Repertoire archive">
       <div className="archive-head">
-        <h2 className="eyebrow">Archive</h2>
+        <div className="archive-head-left">
+          <h2 className="eyebrow">Repertoire Index</h2>
+          <span className="archive-head-sub">Solo piano monographs &amp; engraved editions</span>
+        </div>
         <span className="archive-count">{countLabel}</span>
+      </div>
+
+      <div className="archive-table-head" aria-hidden="true">
+        <span>No.</span>
+        <span>Work &amp; Program Note</span>
+        <span>Specification</span>
+        <span>Archival Formats</span>
       </div>
 
       <ul className="archive-list">
@@ -43,16 +66,22 @@ export function ArchiveList({
           const isDeletingThis = deletingTrackId === track.id;
           const isConfirmingThis = confirmingId === track.id;
           const note = track.subtitle || track.description;
-          const meta = [
+          const metaParts = [
             formatKey(track.key_signature),
             formatBpm(track.tempo_bpm),
             formatTime(track.duration_sec),
-          ]
-            .filter((part) => part && part !== "—")
-            .join(" · ");
+          ].filter((part) => part && part !== "—");
+          const voiceSummary =
+            Number.isFinite(track.rh_notes) && Number.isFinite(track.lh_notes)
+              ? `RH ${track.rh_notes} · LH ${track.lh_notes}`
+              : "";
+          const formats = getAvailableFormatLabels(track);
 
           return (
-            <li key={track.id} className="archive-item">
+            <li
+              key={track.id}
+              className={`archive-item${isCurrent ? " is-current" : ""}`}
+            >
               <button
                 type="button"
                 className="archive-btn"
@@ -60,11 +89,26 @@ export function ArchiveList({
                 onClick={() => onSelect(track)}
               >
                 <span className="archive-num">{formatIndex(idx)}</span>
+
                 <span className="archive-main">
                   <span className="archive-title">{track.title}</span>
                   {note ? <span className="archive-note">{note}</span> : null}
                 </span>
-                <span className="archive-meta">{meta}</span>
+
+                <span className="archive-spec">
+                  <span className="archive-meta">{metaParts.join(" · ")}</span>
+                  {voiceSummary ? (
+                    <span className="archive-voices">{voiceSummary}</span>
+                  ) : null}
+                </span>
+
+                <span className="archive-formats" aria-hidden="true">
+                  {formats.map((fmt) => (
+                    <span key={fmt} className="format-chip">
+                      {fmt}
+                    </span>
+                  ))}
+                </span>
               </button>
 
               {canDelete ? (

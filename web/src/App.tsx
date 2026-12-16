@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { LazyMotion, MotionConfig, domMax } from "motion/react";
 import {
   ACTIVE_REQUEST_STATUSES,
   ApiError,
@@ -38,6 +40,8 @@ export function App() {
   const [tracksState, setTracksState] = useState<"loading" | "ready" | "error">("loading");
   const [activeTrackId, setActiveTrackId] = useState<string>("");
   const [mode, setMode] = useState<ViewMode>("video");
+  const [focusMode, setFocusMode] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
@@ -69,6 +73,62 @@ export function App() {
       // Private browsing may disallow localStorage.
     }
   }, [theme]);
+
+  const handleToggleTheme = useCallback(() => {
+    const nextTheme: ThemeMode = theme === "dark" ? "light" : "dark";
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    const doc = document as Document & {
+      startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+    };
+    if (!prefersReduced && typeof doc.startViewTransition === "function") {
+      doc.startViewTransition(() => {
+        document.documentElement.dataset.theme = nextTheme;
+        flushSync(() => setTheme(nextTheme));
+      });
+    } else {
+      setTheme(nextTheme);
+    }
+  }, [theme]);
+
+  // Concert-Hall Focus Mode keyboard shortcuts (`F` to toggle, `Esc` to exit).
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (dialogOpen) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+      if (event.code === "Escape" && focusMode) {
+        event.preventDefault();
+        setFocusMode(false);
+        return;
+      }
+
+      if (event.code !== "KeyF") return;
+      // Do not hijack `F` when computer-keyboard piano play mode is explicitly active.
+      if (document.querySelector('[data-piano-qwerty="true"]')) return;
+
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.tagName === "BUTTON" ||
+          target.tagName === "A" ||
+          target.tagName === "VIDEO" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      setFocusMode((prev) => !prev);
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [dialogOpen, focusMode]);
 
   const loadTracks = useCallback(async (options?: { silent?: boolean; selectId?: string }) => {
     const silent = Boolean(options?.silent);
@@ -390,92 +450,113 @@ export function App() {
   };
 
   return (
-    <div id="top" className="page-root">
-      <BlogHeader
-        theme={theme}
-        activeRequestCount={activeRequestCount}
-        onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-        onOpenRequest={() => setDialogOpen(true)}
-      />
+    <LazyMotion features={domMax}>
+      <MotionConfig reducedMotion="user">
+        <div id="top" className={`page-root${focusMode ? " is-focus-mode" : ""}`}>
+          <div className="paper-grain" aria-hidden="true" />
 
-      {authUser && bannerRequest ? (
-        <RequestProgressBanner
-          request={bannerRequest}
-          activeCount={activeRequestCount}
-          isRetrying={retryingId === bannerRequest.id}
-          onOpenDialog={() => setDialogOpen(true)}
-          onListen={(trackId) => void handleListenTrack(trackId)}
-          onRetry={handleRetryRequest}
-          onDismiss={handleDismissBanner}
-        />
-      ) : null}
+          <BlogHeader
+            theme={theme}
+            activeRequestCount={activeRequestCount}
+            trackCount={tracks.length}
+            activeTrackTitle={activeTrack?.title ?? ""}
+            isPlaying={isPlaying}
+            focusMode={focusMode}
+            onToggleTheme={handleToggleTheme}
+            onToggleFocus={() => setFocusMode((v) => !v)}
+            onOpenRequest={() => setDialogOpen(true)}
+          />
 
-      <main className="blog-main shell">
-        {tracksState === "loading" ? (
-          <section className="state-panel">
-            <h1 className="state-title">Loading entries</h1>
-            <p className="state-body">Fetching solo piano arrangements and engraved scores.</p>
-          </section>
-        ) : tracksState === "error" ? (
-          <section className="state-panel">
-            <h1 className="state-title">Archive unavailable</h1>
-            <p className="state-body">
-              Unable to load the catalog right now. Please try again shortly.
-            </p>
-          </section>
-        ) : !activeTrack ? (
-          <section className="state-panel">
-            <h1 className="state-title">No entries yet</h1>
-            <p className="state-body">
-              Arrangements, audio, engraved SVG scores, and video renders will appear here once
-              published.
-            </p>
-          </section>
-        ) : (
-          <>
-            <EntryStage
-              track={activeTrack}
-              index={activeIndex}
-              mode={mode}
-              dialogOpen={dialogOpen}
-              canDelete={canDeleteTracks}
-              isDeleting={deletingTrackId === activeTrack.id}
-              deleteError={deleteError}
-              onModeChange={setMode}
-              onDelete={handleDeleteTrack}
-              stageRef={stageRef}
+          {authUser && bannerRequest ? (
+            <RequestProgressBanner
+              request={bannerRequest}
+              activeCount={activeRequestCount}
+              isRetrying={retryingId === bannerRequest.id}
+              onOpenDialog={() => setDialogOpen(true)}
+              onListen={(trackId) => void handleListenTrack(trackId)}
+              onRetry={handleRetryRequest}
+              onDismiss={handleDismissBanner}
             />
-            <ArchiveList
-              tracks={tracks}
-              activeId={activeTrack.id}
-              canDelete={canDeleteTracks}
-              deletingTrackId={deletingTrackId}
-              onSelect={handleSelectTrack}
-              onDelete={handleDeleteTrack}
-            />
-          </>
-        )}
-      </main>
+          ) : null}
 
-      <BlogFooter />
+          <main className="blog-main">
+            {tracksState === "loading" ? (
+              <section className="state-panel shell-wide">
+                <p className="eyebrow">Catalog</p>
+                <h1 className="state-title">Loading monograph</h1>
+                <p className="state-body">
+                  Fetching solo piano arrangements, MIDI streams, and engraved scores.
+                </p>
+              </section>
+            ) : tracksState === "error" ? (
+              <section className="state-panel shell-wide">
+                <p className="eyebrow">Catalog</p>
+                <h1 className="state-title">Archive unavailable</h1>
+                <p className="state-body">
+                  Unable to load the catalog right now. Please try again shortly.
+                </p>
+              </section>
+            ) : !activeTrack ? (
+              <section className="state-panel shell-wide">
+                <p className="eyebrow">Catalog</p>
+                <h1 className="state-title">No entries yet</h1>
+                <p className="state-body">
+                  Arrangements, audio, engraved SVG scores, and video renders will appear here once
+                  published.
+                </p>
+              </section>
+            ) : (
+              <>
+                <EntryStage
+                  track={activeTrack}
+                  index={activeIndex}
+                  totalTracks={tracks.length}
+                  mode={mode}
+                  theme={theme}
+                  focusMode={focusMode}
+                  dialogOpen={dialogOpen}
+                  canDelete={canDeleteTracks}
+                  isDeleting={deletingTrackId === activeTrack.id}
+                  deleteError={deleteError}
+                  onModeChange={setMode}
+                  onToggleFocus={() => setFocusMode((v) => !v)}
+                  onPlayingChange={setIsPlaying}
+                  onDelete={handleDeleteTrack}
+                  stageRef={stageRef}
+                />
+                <ArchiveList
+                  tracks={tracks}
+                  activeId={activeTrack.id}
+                  canDelete={canDeleteTracks}
+                  deletingTrackId={deletingTrackId}
+                  onSelect={handleSelectTrack}
+                  onDelete={handleDeleteTrack}
+                />
+              </>
+            )}
+          </main>
 
-      <RequestDialog
-        isOpen={dialogOpen}
-        authUser={authUser}
-        authNotice={authNotice}
-        requests={requests}
-        requestsLoaded={requestsLoaded}
-        requestsError={requestsError}
-        onClose={() => setDialogOpen(false)}
-        onAuthSuccess={handleAuthSuccess}
-        onLogoutComplete={handleLogoutComplete}
-        onSessionExpired={handleSessionExpired}
-        onRequestCreated={handleRequestCreated}
-        onRetryRequest={handleRetryRequest}
-        retryingId={retryingId}
-        onListenTrack={handleListenTrack}
-        onAfterOpenCheck={handleAfterOpenCheck}
-      />
-    </div>
+          <BlogFooter />
+
+          <RequestDialog
+            isOpen={dialogOpen}
+            authUser={authUser}
+            authNotice={authNotice}
+            requests={requests}
+            requestsLoaded={requestsLoaded}
+            requestsError={requestsError}
+            onClose={() => setDialogOpen(false)}
+            onAuthSuccess={handleAuthSuccess}
+            onLogoutComplete={handleLogoutComplete}
+            onSessionExpired={handleSessionExpired}
+            onRequestCreated={handleRequestCreated}
+            onRetryRequest={handleRetryRequest}
+            retryingId={retryingId}
+            onListenTrack={handleListenTrack}
+            onAfterOpenCheck={handleAfterOpenCheck}
+          />
+        </div>
+      </MotionConfig>
+    </LazyMotion>
   );
 }

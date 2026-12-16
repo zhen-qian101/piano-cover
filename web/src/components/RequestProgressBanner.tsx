@@ -37,7 +37,7 @@ export function RequestProgressBanner({
 
   return (
     <aside
-      className="progress-banner-wrap shell"
+      className="progress-banner-wrap shell-wide"
       role="status"
       aria-live="polite"
       aria-label="Cover request progress"
