@@ -19,10 +19,12 @@ import math
 
 import numpy as np
 
-from piano_cover.arrange.composer import detect_vocal_phrases
-from piano_cover.arrange.hands import group_onset_clusters
+from piano_cover.arrange.composer import _clamp_rh_span_keeping_vocal, detect_vocal_phrases
+from piano_cover.arrange.hands import enforce_hand_span, group_onset_clusters
+from piano_cover.arrange.textures import select_phrase_textures
 from piano_cover.models import (
     ArrangementBlueprint,
+    ArrangementStyle,
     ChordEvent,
     NoteEvent,
     PedalEvent,
@@ -71,13 +73,12 @@ def _bar_beat_to_sec(
 
 def _bar_of_time(
     t: float,
-    beat_times: list[float] | None,
+    beat_times_arr: np.ndarray | None,
     bar_sec: float,
     bpb: int,
 ) -> int:
-    if beat_times and len(beat_times) >= 2:
-        arr = np.asarray(beat_times, dtype=np.float64)
-        idx = int(np.searchsorted(arr, t, side="right")) - 1
+    if beat_times_arr is not None and beat_times_arr.size >= 2:
+        idx = int(np.searchsorted(beat_times_arr, t, side="right")) - 1
         return max(0, idx // bpb)
     return int(max(0.0, t) / max(0.2, bar_sec))
 
@@ -271,21 +272,36 @@ def apply_kth_expression(
         vocal_raw, arrangement.tempo_bpm, arrangement.time_signature, beat_times=beat_times
     )
 
+    beat_times_arr = (
+        np.asarray(beat_times, dtype=np.float64) if (beat_times and len(beat_times) >= 2) else None
+    )
+    total_end = max(
+        [n.end for n in (*arrangement.rh_notes, *arrangement.lh_notes)]
+        + [c.end for c in arrangement.chords]
+        + [bar_sec * 4]
+    )
+    total_bars = max(1, int(math.ceil(total_end / max(0.2, bar_sec))))
+
     # Per-bar section directives: (dynamic, rubato_pct, pedal_depth, emotion, una_corda).
+    # Automatically derive dramaturgical section arcs when no explicit blueprint is supplied.
+    active_sections = (
+        list(blueprint.sections)
+        if (blueprint and blueprint.sections)
+        else select_phrase_textures(phrase_list, total_bars, ArrangementStyle.BALLAD)
+    )
     sec_by_bar: dict[int, tuple[str, float, int, str, bool]] = {}
-    if blueprint and blueprint.sections:
-        for sec in blueprint.sections:
-            for b in range(sec.start_bar, sec.end_bar + 1):
-                sec_by_bar[b] = (
-                    sec.dynamic,
-                    float(sec.rubato_pct),
-                    int(sec.pedal_depth),
-                    sec.emotion,
-                    bool(sec.una_corda),
-                )
+    for sec in active_sections:
+        for b in range(sec.start_bar, sec.end_bar + 1):
+            sec_by_bar[b] = (
+                sec.dynamic,
+                float(sec.rubato_pct),
+                int(sec.pedal_depth),
+                sec.emotion,
+                bool(sec.una_corda),
+            )
 
     def sec_for_time(t: float) -> tuple[str, float, int, str, bool]:
-        b = _bar_of_time(t, beat_times, bar_sec, bpb)
+        b = _bar_of_time(t, beat_times_arr, bar_sec, bpb)
         return sec_by_bar.get(b, ("mf", 0.024, 98, "tender", False))
 
     # Resolve blueprint expressive markers into seconds.
@@ -297,11 +313,21 @@ def apply_kth_expression(
                 (t_m, mk.kind, float(mk.amount_ms), float(mk.dur_beats) * beat_sec)
             )
 
-    total_end = max(
-        [n.end for n in (*arrangement.rh_notes, *arrangement.lh_notes)]
-        + [c.end for c in arrangement.chords]
-        + [bar_sec * 4]
-    )
+    dyn_markers = [
+        (t_m, kind, amount_ms, dur_s)
+        for t_m, kind, amount_ms, dur_s in marker_events
+        if kind in ("crescendo", "diminuendo") and dur_s > 0.05
+    ]
+
+    def dyn_marker_vel_offset(t: float) -> float:
+        delta = 0.0
+        for t_m, kind, amount_ms, dur_s in dyn_markers:
+            if t_m <= t <= t_m + dur_s:
+                u = (t - t_m) / dur_s
+                mag = max(4.0, min(18.0, amount_ms / 15.0)) if amount_ms > 0.0 else 10.0
+                delta += (mag * u) if kind == "crescendo" else (-mag * u)
+        return delta
+
     tmap = _MonotonicTimeMap(
         total_dur=total_end,
         phrases=phrase_list,
@@ -321,20 +347,22 @@ def apply_kth_expression(
                 return ph
         return None
 
-    # Precompute accompaniment onset times for selective melody lead.
-    accomp_onsets = sorted(
-        [n.start for n in arrangement.lh_notes]
-        + [n.start for n in arrangement.rh_notes if n.voice != "vocal_lead"]
+    # Precompute accompaniment onset times as a NumPy array once for selective melody lead.
+    accomp_onsets_arr = np.asarray(
+        sorted(
+            [n.start for n in arrangement.lh_notes]
+            + [n.start for n in arrangement.rh_notes if n.voice != "vocal_lead"]
+        ),
+        dtype=np.float64,
     )
 
     def has_simultaneous_accomp(t: float, tol: float = 0.038) -> bool:
-        if not accomp_onsets:
+        if accomp_onsets_arr.size == 0:
             return False
-        arr = np.asarray(accomp_onsets, dtype=np.float64)
-        idx = int(np.searchsorted(arr, t))
-        if idx < len(arr) and abs(arr[idx] - t) <= tol:
+        idx = int(np.searchsorted(accomp_onsets_arr, t))
+        if idx < accomp_onsets_arr.size and abs(float(accomp_onsets_arr[idx]) - t) <= tol:
             return True
-        return idx > 0 and abs(arr[idx - 1] - t) <= tol
+        return idx > 0 and abs(float(accomp_onsets_arr[idx - 1]) - t) <= tol
 
     # 1. Express vocal lead: blend real dry_lead RMS velocity, falsetto sensitivity, selective lead.
     vocal_keys = {(int(round(n.start * 1000)), n.pitch) for n in vocal_raw}
@@ -390,6 +418,7 @@ def apply_kth_expression(
             0.50 * float(n.velocity)
             + 0.35 * target_arch
             + 0.15 * (base_c + metric)
+            + dyn_marker_vel_offset(n.start)
             + v_drift_vel[idx]
         )
         # Respect soft pp/p sections while allowing soaring f/ff peaks.
@@ -444,7 +473,20 @@ def apply_kth_expression(
             )
             st_w = tmap(n.start) + i * roll_step
             en_w = max(st_w + 0.05, tmap(n.end))
-            vel = int(round(max(28.0, min(74.0, n.velocity + d_shift + rh_drift[c_idx]))))
+            vel = int(
+                round(
+                    max(
+                        28.0,
+                        min(
+                            74.0,
+                            n.velocity
+                            + d_shift
+                            + 0.6 * dyn_marker_vel_offset(n.start)
+                            + rh_drift[c_idx],
+                        ),
+                    )
+                )
+            )
             expressed_rh.append(n.model_copy(update={"start": st_w, "end": en_w, "velocity": vel}))
 
     # 3. Express LH accompaniment with SELECTIVE chord rolling (wide spans / cadences / peaks).
@@ -478,7 +520,19 @@ def apply_kth_expression(
             )
             bass_boost = 4 if (i == 0 and n.pitch < 48) else 0
             vel = int(
-                round(max(28.0, min(78.0, n.velocity + d_shift + bass_boost + lh_drift[c_idx])))
+                round(
+                    max(
+                        28.0,
+                        min(
+                            78.0,
+                            n.velocity
+                            + d_shift
+                            + bass_boost
+                            + 0.6 * dyn_marker_vel_offset(n.start)
+                            + lh_drift[c_idx],
+                        ),
+                    )
+                )
             )
             expressed_lh.append(
                 n.model_copy(update={"start": st_w, "end": en_w, "velocity": vel, "hand": "LH"})
@@ -501,8 +555,26 @@ def apply_kth_expression(
             out.append(n)
         return out
 
-    expressed_rh = _ensure_no_same_pitch_overlap(_duck_to_vocal(expressed_rh), min_gap_sec=0.025)
-    expressed_lh = _ensure_no_same_pitch_overlap(_duck_to_vocal(expressed_lh), min_gap_sec=0.025)
+    expressed_rh = _duck_to_vocal(expressed_rh)
+    expressed_lh = _duck_to_vocal(expressed_lh)
+    # Re-enforce hand span (preserving vocal_lead) and zero same-pitch overlaps after timing shifts.
+    for _pass in range(3):
+        expressed_rh = _ensure_no_same_pitch_overlap(
+            _clamp_rh_span_keeping_vocal(expressed_rh, max_span=12), min_gap_sec=0.025
+        )
+        expressed_lh = _ensure_no_same_pitch_overlap(
+            enforce_hand_span(expressed_lh, max_span=12, keep_top=False), min_gap_sec=0.025
+        )
+        rh_ok = all(
+            max(n.pitch for n in c) - min(n.pitch for n in c) <= 12
+            for c in group_onset_clusters(expressed_rh)
+        )
+        lh_ok = all(
+            max(n.pitch for n in c) - min(n.pitch for n in c) <= 12
+            for c in group_onset_clusters(expressed_lh)
+        )
+        if rh_ok and lh_ok:
+            break
 
     # 5. True syncopated (legato) CC64 pedaling + flutter dips + mandatory caesura clears + CC67.
     warped_chords = [
@@ -533,15 +605,18 @@ def apply_kth_expression(
         if p_en <= p_st + 0.08:
             continue
 
-        # Mandatory full CC64=0 breath clear across any caesura overlapping this chord.
-        cuts = [tc for tc, _ps in warped_caesuras if p_st + 0.08 < tc < p_en - 0.08]
+        # Mandatory full CC64=0 breath clear across every caesura overlapping this chord.
+        cuts = [(tc, ps) for tc, ps in warped_caesuras if p_st + 0.08 < tc < p_en - 0.08]
         if cuts:
-            tc = cuts[0]
-            pedals.append(PedalEvent(start=p_st, end=max(p_st + 0.06, tc - 0.04), value=depth))
-            # Resume softly after the breath pause if sufficient chord remains.
-            after_t = tc + 0.08
-            if p_en - after_t > 0.16:
-                pedals.append(PedalEvent(start=after_t, end=p_en, value=depth))
+            cur_st = p_st
+            for tc, ps in cuts:
+                seg_en = max(cur_st + 0.06, tc - 0.04)
+                if seg_en > cur_st + 0.06:
+                    pedals.append(PedalEvent(start=cur_st, end=seg_en, value=depth))
+                # Keep damper fully cleared across the entire caesura pause `ps`.
+                cur_st = tc + ps + 0.02
+            if p_en - cur_st > 0.16:
+                pedals.append(PedalEvent(start=cur_st, end=p_en, value=depth))
             continue
 
         # Subtle flutter/half-pedal dip mid-chord on dense chromatic/busy sustained bars.

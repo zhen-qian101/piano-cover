@@ -32,60 +32,74 @@ def enforce_hand_span(
     notes: list[NoteEvent],
     max_span: int = 12,
     keep_top: bool = True,
+    tolerance_sec: float = 0.03,
 ) -> list[NoteEvent]:
     """Ensure every simultaneous onset cluster fits within `max_span` semitones.
 
     Preserves the outer voice: highest note when `keep_top=True` (RH melody),
     or lowest note when `keep_top=False` (LH bass). Interior duplicate pitch
     classes are dropped first; remaining out-of-span notes are folded inward or
-    dropped.
+    dropped. Iterates to convergence so dropping an early cluster anchor cannot
+    merge the remaining notes with a following cluster into a span > `max_span`.
     """
     if not notes:
         return []
-    out: list[NoteEvent] = []
-    for cluster in group_onset_clusters(notes):
-        # Deduplicate identical MIDI pitches within the same cluster, keeping strongest velocity.
-        by_pitch: dict[int, NoteEvent] = {}
-        for note in cluster:
-            prev = by_pitch.get(note.pitch)
-            if prev is None or note.velocity > prev.velocity:
-                by_pitch[note.pitch] = note
-        uniq = sorted(by_pitch.values(), key=lambda n: n.pitch)
 
-        if len(uniq) == 1:
-            out.append(uniq[0].model_copy())
-            continue
+    current = sorted((n.model_copy() for n in notes), key=lambda n: (n.start, n.pitch))
+    for _pass in range(8):
+        out: list[NoteEvent] = []
+        for cluster in group_onset_clusters(current, tolerance_sec=tolerance_sec):
+            # Deduplicate identical MIDI pitches within the same cluster, keeping strongest velocity.
+            by_pitch: dict[int, NoteEvent] = {}
+            for note in cluster:
+                prev = by_pitch.get(note.pitch)
+                if prev is None or note.velocity > prev.velocity:
+                    by_pitch[note.pitch] = note
+            uniq = sorted(by_pitch.values(), key=lambda n: n.pitch)
 
-        if uniq[-1].pitch - uniq[0].pitch <= max_span:
-            out.extend(n.model_copy() for n in uniq)
-            continue
+            if len(uniq) == 1:
+                out.append(uniq[0].model_copy())
+                continue
 
-        anchor = uniq[-1] if keep_top else uniq[0]
-        kept: list[NoteEvent] = [anchor.model_copy()]
-        candidates = reversed(uniq[:-1]) if keep_top else uniq[1:]
-        for cand in candidates:
-            pitch = cand.pitch
-            if keep_top:
-                while anchor.pitch - pitch > max_span and pitch + 12 < anchor.pitch:
-                    pitch += 12
-                if (
-                    anchor.pitch - pitch <= max_span
-                    and pitch != anchor.pitch
-                    and all(k.pitch != pitch for k in kept)
-                ):
-                    kept.append(cand.model_copy(update={"pitch": clamp_piano_pitch(pitch)}))
-            else:
-                while pitch - anchor.pitch > max_span and pitch - 12 > anchor.pitch:
-                    pitch -= 12
-                if (
-                    pitch - anchor.pitch <= max_span
-                    and pitch != anchor.pitch
-                    and all(k.pitch != pitch for k in kept)
-                ):
-                    kept.append(cand.model_copy(update={"pitch": clamp_piano_pitch(pitch)}))
+            if uniq[-1].pitch - uniq[0].pitch <= max_span:
+                out.extend(n.model_copy() for n in uniq)
+                continue
 
-        out.extend(kept)
-    return sorted(out, key=lambda n: (n.start, n.pitch))
+            anchor = uniq[-1] if keep_top else uniq[0]
+            kept: list[NoteEvent] = [anchor.model_copy()]
+            candidates = reversed(uniq[:-1]) if keep_top else uniq[1:]
+            for cand in candidates:
+                pitch = cand.pitch
+                if keep_top:
+                    while anchor.pitch - pitch > max_span and pitch + 12 < anchor.pitch:
+                        pitch += 12
+                    if (
+                        anchor.pitch - pitch <= max_span
+                        and pitch != anchor.pitch
+                        and all(k.pitch != pitch for k in kept)
+                    ):
+                        kept.append(cand.model_copy(update={"pitch": clamp_piano_pitch(pitch)}))
+                else:
+                    while pitch - anchor.pitch > max_span and pitch - 12 > anchor.pitch:
+                        pitch -= 12
+                    if (
+                        pitch - anchor.pitch <= max_span
+                        and pitch != anchor.pitch
+                        and all(k.pitch != pitch for k in kept)
+                    ):
+                        kept.append(cand.model_copy(update={"pitch": clamp_piano_pitch(pitch)}))
+
+            out.extend(kept)
+
+        nxt = sorted(out, key=lambda n: (n.start, n.pitch))
+        all_ok = all(
+            max(n.pitch for n in c) - min(n.pitch for n in c) <= max_span
+            for c in group_onset_clusters(nxt, tolerance_sec=tolerance_sec)
+        )
+        if all_ok or [(n.start, n.pitch) for n in nxt] == [(n.start, n.pitch) for n in current]:
+            return nxt
+        current = nxt
+    return current
 
 
 def split_hands(

@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import gc
+import sys
 from pathlib import Path
 
 import librosa
 import numpy as np
 
 
+def _release_cuda_cache() -> None:
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def detect_beats(
     audio_path_or_array: Path | str | np.ndarray,
     sr: int = 22050,
+    device: str | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Detect `(tempo_bpm, beat_times_sec, downbeat_times_sec)`.
 
@@ -18,24 +28,35 @@ def detect_beats(
     `librosa.beat.beat_track` with safe handling for short or quiet signals.
     """
     # Try neural `beat_this` when given a file path (or array supported by Audio2Beats).
+    tracker = None
     try:
         from beat_this.inference import Audio2Beats, File2Beats
 
+        kwargs: dict[str, object] = {"checkpoint_path": "final0", "dbn": False}
+        if device is not None:
+            kwargs["device"] = device
         if isinstance(audio_path_or_array, (str, Path)):
-            tracker = File2Beats(checkpoint_path="final0", dbn=False)
+            tracker = File2Beats(**kwargs)
             beats, downbeats = tracker(str(audio_path_or_array))
         else:
-            tracker = Audio2Beats(checkpoint_path="final0", dbn=False)
+            tracker = Audio2Beats(**kwargs)
             beats, downbeats = tracker(np.asarray(audio_path_or_array, dtype=np.float32), sr)
         beats = np.asarray(beats, dtype=np.float64)
         downbeats = np.asarray(downbeats, dtype=np.float64)
         if beats.size >= 2:
             diffs = np.diff(beats)
-            median_ibi = float(np.median(diffs[diffs > 0]))
+            pos_diffs = diffs[diffs > 0]
+            median_ibi = float(np.median(pos_diffs)) if pos_diffs.size else 0.5
             tempo_bpm = float(np.clip(60.0 / max(median_ibi, 1e-3), 40.0, 240.0))
+            if downbeats.size == 0:
+                downbeats = beats[::4]
             return tempo_bpm, beats, downbeats
     except Exception:
         pass
+    finally:
+        if tracker is not None:
+            del tracker
+            _release_cuda_cache()
 
     # Default lightweight CPU fallback via librosa.
     if isinstance(audio_path_or_array, (str, Path)):

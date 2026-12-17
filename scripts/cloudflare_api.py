@@ -8,7 +8,9 @@ file (falling back to process environment variables). Always sends an explicit
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
+import math
 import os
 import re
 import time
@@ -68,7 +70,31 @@ ALLOWED_REQUEST_PATCH_KEYS = frozenset(
     }
 )
 ALLOWED_USER_ROLES = frozenset({"user", "admin"})
-TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
+TRANSIENT_HTTP_CODES = frozenset({408, 502, 503, 504, 520, 522, 524})
+REQUEST_PATCH_STRING_LIMITS: dict[str, int] = {
+    "stage_message": 400,
+    "source_kind": 64,
+    "error_message": 1000,
+    "song_title": 200,
+    "artist": 120,
+    "completed_at": 64,
+}
+TRACK_STRING_KEYS = (
+    "id",
+    "title",
+    "subtitle",
+    "style",
+    "difficulty",
+    "key_signature",
+    "time_signature",
+    "audio_url",
+    "video_url",
+    "poster_url",
+    "midi_url",
+    "musicxml_url",
+    "pdf_url",
+    "description",
+)
 
 
 class CloudflareAPIError(RuntimeError):
@@ -165,6 +191,7 @@ def _request(
     require_auth: bool = True,
     timeout: float = 30.0,
     retries: int = 2,
+    retry_on_timeout: bool = True,
     env_path: Path | None = None,
     site_url: str | None = None,
     admin_token: str | None = None,
@@ -207,6 +234,12 @@ def _request(
                 f"{method} {path} failed with HTTP {exc.code}: {detail}",
                 status_code=exc.code,
             ) from None
+        except TimeoutError as exc:
+            if retry_on_timeout and attempt < retries:
+                last_exc = exc
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise CloudflareAPIError(f"{method} {path} timed out after {timeout:.0f}s") from None
         except urllib.error.URLError as exc:
             if attempt < retries:
                 last_exc = exc
@@ -214,12 +247,13 @@ def _request(
                 continue
             reason = _redact(str(exc.reason), token)
             raise CloudflareAPIError(f"{method} {path} network error: {reason}") from None
-        except TimeoutError as exc:
+        except (http.client.HTTPException, OSError) as exc:
             if attempt < retries:
                 last_exc = exc
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            raise CloudflareAPIError(f"{method} {path} timed out after {timeout:.0f}s") from None
+            reason = _redact(str(exc) or exc.__class__.__name__, token)
+            raise CloudflareAPIError(f"{method} {path} connection error: {reason}") from None
 
     detail = _redact(str(last_exc) if last_exc else "unknown error", token)
     raise CloudflareAPIError(f"{method} {path} failed after retries: {detail}")
@@ -251,14 +285,41 @@ def _validate_filename(filename: str) -> str:
 
 
 def validate_track_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
-    """Validate that `manifest` carries the exact 19-key Track schema."""
+    """Validate that `manifest` carries the exact 19-key Track schema matching the Worker."""
     missing = [k for k in REQUIRED_TRACK_KEYS if k not in manifest]
     extra = [k for k in manifest if k not in REQUIRED_TRACK_KEYS]
     if missing or extra:
         raise ValueError(f"Track manifest schema mismatch: missing={missing}, extra={extra}")
+    for key in TRACK_STRING_KEYS:
+        val = manifest[key]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"Track manifest `{key}` must be a non-empty string.")
     _validate_track_id(str(manifest["id"]))
-    if not isinstance(manifest["svg_urls"], list) or not manifest["svg_urls"]:
+    svg_urls = manifest["svg_urls"]
+    if not isinstance(svg_urls, list) or not svg_urls:
         raise ValueError("Track manifest `svg_urls` must be a non-empty list.")
+    if any(not isinstance(item, str) or not item.strip() for item in svg_urls):
+        raise ValueError("Track manifest `svg_urls` entries must be non-empty strings.")
+    tempo = manifest["tempo_bpm"]
+    if (
+        isinstance(tempo, bool)
+        or not isinstance(tempo, (int, float))
+        or not math.isfinite(tempo)
+        or tempo <= 0
+    ):
+        raise ValueError("Track manifest `tempo_bpm` must be a positive finite number.")
+    duration = manifest["duration_sec"]
+    if (
+        isinstance(duration, bool)
+        or not isinstance(duration, (int, float))
+        or not math.isfinite(duration)
+        or duration < 0
+    ):
+        raise ValueError("Track manifest `duration_sec` must be a non-negative finite number.")
+    for count_key in ("rh_notes", "lh_notes"):
+        count_val = manifest[count_key]
+        if isinstance(count_val, bool) or not isinstance(count_val, int) or count_val < 0:
+            raise ValueError(f"Track manifest `{count_key}` must be a non-negative integer.")
     return manifest
 
 
@@ -295,9 +356,36 @@ def get_request(
     site_url: str | None = None,
     admin_token: str | None = None,
 ) -> dict[str, Any] | None:
-    """Look up a request row by `id` from `GET /api/requests`."""
+    """Look up a request row by `id` via `GET /api/admin/requests/:id` (with list fallback)."""
+    cleaned = req_id.strip()
+    if not cleaned:
+        return None
+    rid = urllib.parse.quote(cleaned, safe="")
+    path = f"/api/admin/requests/{rid}"
+    try:
+        status, raw = _request(
+            "GET",
+            path,
+            require_auth=True,
+            timeout=20.0,
+            env_path=env_path,
+            site_url=site_url,
+            admin_token=admin_token,
+        )
+        if status == 200:
+            payload = _parse_json_response("GET", path, raw)
+            if isinstance(payload, dict) and isinstance(payload.get("request"), dict):
+                return payload["request"]
+            return payload if isinstance(payload, dict) else None
+    except CloudflareAPIError as exc:
+        if exc.status_code == 404:
+            return None
+        if exc.status_code != 405:
+            raise
+
+    # Backward-compatible fallback for Workers deployed before GET /api/admin/requests/:id.
     for row in list_requests(env_path=env_path, site_url=site_url, admin_token=admin_token):
-        if row.get("id") == req_id:
+        if row.get("id") == cleaned:
             return row
     return None
 
@@ -319,6 +407,7 @@ def claim_next_request(
         content_type="application/json",
         timeout=20.0,
         retries=1,
+        retry_on_timeout=False,
         env_path=env_path,
         site_url=site_url,
         admin_token=admin_token,
@@ -347,7 +436,17 @@ def update_request(
     invalid = sorted(set(fields) - ALLOWED_REQUEST_PATCH_KEYS)
     if invalid:
         raise ValueError(f"Unsupported request patch fields: {invalid}")
-    body = json.dumps(fields).encode("utf-8")
+    normalized: dict[str, Any] = {}
+    for key, val in fields.items():
+        if isinstance(val, str) and key in REQUEST_PATCH_STRING_LIMITS:
+            limit = REQUEST_PATCH_STRING_LIMITS[key]
+            cleaned_val = val.strip()
+            if len(cleaned_val) > limit:
+                cleaned_val = cleaned_val[: max(1, limit - 1)].rstrip() + "…"
+            normalized[key] = cleaned_val
+        else:
+            normalized[key] = val
+    body = json.dumps(normalized).encode("utf-8")
     path = f"/api/admin/requests/{rid}"
     _status, raw = _request(
         "PATCH",
@@ -382,7 +481,7 @@ def upload_media_file(
     size = file_path.stat().st_size
     if size <= 0:
         raise ValueError(f"Media file is empty: {file_path}")
-    if size >= MAX_UPLOAD_BYTES:
+    if size > MAX_UPLOAD_BYTES:
         raise ValueError(
             f"Media file exceeds 25 MiB limit ({size / (1024 * 1024):.2f} MiB): {file_path}"
         )
@@ -468,6 +567,21 @@ def upload_track_bundle(
             seen.add(name)
             filenames.append(name)
 
+    # Pre-validate all referenced local assets before uploading any object to R2.
+    file_sizes: dict[str, int] = {}
+    for name in filenames:
+        fpath = root / name
+        if not fpath.is_file():
+            raise FileNotFoundError(f"Media file not found: {fpath}")
+        size = fpath.stat().st_size
+        if size <= 0:
+            raise ValueError(f"Media file is empty: {fpath}")
+        if size > MAX_UPLOAD_BYTES:
+            raise ValueError(
+                f"Media file exceeds 25 MiB limit ({size / (1024 * 1024):.2f} MiB): {fpath}"
+            )
+        file_sizes[name] = size
+
     uploaded: list[dict[str, Any]] = []
     total_bytes = 0
     for name in filenames:
@@ -479,8 +593,9 @@ def upload_track_bundle(
             site_url=site_url,
             admin_token=admin_token,
         )
-        total_bytes += fpath.stat().st_size
-        uploaded.append({"filename": name, "size": fpath.stat().st_size, "result": res})
+        size = file_sizes[name]
+        total_bytes += size
+        uploaded.append({"filename": name, "size": size, "result": res})
 
     track_res = upsert_track(
         manifest,

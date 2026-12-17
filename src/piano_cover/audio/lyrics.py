@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
+import os
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_CJK_EDGE_PUNCT = " \t\r\n，。！？、；：,.!?;:·…\"'“”‘’()（）[]【】《》「」『』~"
 
 
 def split_cjk_word_by_energy(
@@ -26,8 +31,9 @@ def split_cjk_word_by_energy(
     if not cleaned:
         return []
 
-    cjk_chars = [ch for ch in cleaned if _CJK_RE.match(ch)]
-    if len(cjk_chars) < 2 or len(cleaned) != len(cjk_chars):
+    stripped_cjk = cleaned.strip(_CJK_EDGE_PUNCT)
+    cjk_chars = [ch for ch in stripped_cjk if _CJK_RE.match(ch)]
+    if len(cjk_chars) < 2 or len(stripped_cjk) != len(cjk_chars):
         return [
             {
                 "word": cleaned,
@@ -84,6 +90,15 @@ def split_cjk_word_by_energy(
     return out
 
 
+def _has_cuda_cublas12() -> bool:
+    """Fast preflight for CTranslate2's CUDA 12 runtime so CUDA 13 hosts skip doomed GPU loads."""
+    try:
+        ctypes.CDLL("libcublas.so.12")
+        return True
+    except OSError:
+        return False
+
+
 def _run_whisper(
     audio_16k: np.ndarray,
     language: str | None,
@@ -95,40 +110,51 @@ def _run_whisper(
     def _try_transcribe(
         dev: str, size: str, compute_type: str
     ) -> list[tuple[str, float, float, float]]:
-        model = WhisperModel(size, device=dev, compute_type=compute_type)
-        # Pass float32 16 kHz ndarray directly to bypass PyAV 19 `metadata_errors` incompatibility.
-        segments, _info = model.transcribe(
-            audio_16k,
-            language=language,
-            word_timestamps=True,
-            vad_filter=True,
-        )
-        tokens: list[tuple[str, float, float, float]] = []
-        for seg in segments:
-            words = getattr(seg, "words", None) or []
-            if words:
-                for w in words:
-                    txt = str(getattr(w, "word", "") or "").strip()
-                    if not txt:
-                        continue
-                    ws = float(getattr(w, "start", seg.start))
-                    we = float(getattr(w, "end", seg.end))
-                    wp = float(getattr(w, "probability", 1.0))
-                    tokens.append((txt, ws, we, wp))
-            else:
-                txt = str(getattr(seg, "text", "") or "").strip()
-                if txt:
-                    tokens.append((txt, float(seg.start), float(seg.end), 0.8))
-        return tokens
+        kwargs: dict[str, object] = {"device": dev, "compute_type": compute_type}
+        if dev == "cpu":
+            kwargs["cpu_threads"] = min(8, max(4, os.cpu_count() or 4))
+        model = WhisperModel(size, **kwargs)
+        try:
+            # Pass float32 16 kHz ndarray directly to bypass PyAV 19 `metadata_errors` incompatibility.
+            segments, _info = model.transcribe(
+                audio_16k,
+                language=language,
+                word_timestamps=True,
+                vad_filter=True,
+            )
+            tokens: list[tuple[str, float, float, float]] = []
+            for seg in segments:
+                words = getattr(seg, "words", None) or []
+                if words:
+                    for w in words:
+                        txt = str(getattr(w, "word", "") or "").strip()
+                        if not txt:
+                            continue
+                        ws = float(getattr(w, "start", seg.start))
+                        we = float(getattr(w, "end", seg.end))
+                        wp = float(getattr(w, "probability", 1.0))
+                        tokens.append((txt, ws, we, wp))
+                else:
+                    txt = str(getattr(seg, "text", "") or "").strip()
+                    if txt:
+                        tokens.append((txt, float(seg.start), float(seg.end), 0.8))
+            return tokens
+        finally:
+            del model
+            gc.collect()
+            if dev == "cuda":
+                torch = sys.modules.get("torch")
+                if torch is not None and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     use_cuda = False
     if device == "cuda":
-        use_cuda = True
+        use_cuda = _has_cuda_cublas12()
     elif device == "auto":
         try:
             import torch
 
-            use_cuda = bool(torch.cuda.is_available())
+            use_cuda = bool(torch.cuda.is_available()) and _has_cuda_cublas12()
         except Exception:
             use_cuda = False
 

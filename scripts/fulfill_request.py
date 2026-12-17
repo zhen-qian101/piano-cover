@@ -36,6 +36,7 @@ Phase 3 — Cloudflare R2 + D1 publishing (skipped on `--dry-run`):
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import html
 import json
@@ -71,12 +72,12 @@ if str(SCRIPT_DIR) not in sys.path:
 import cloudflare_api as cf_api  # noqa: E402
 
 from piano_cover.arrange.arranger import PianoArranger  # noqa: E402
+from piano_cover.arrange.composer import _dedupe_same_pitch_overlaps  # noqa: E402
 from piano_cover.arrange.hands import (  # noqa: E402
     enforce_hand_span,
     group_onset_clusters,
     split_hands,
 )
-from piano_cover.audio.beats import detect_beats  # noqa: E402
 from piano_cover.audio.chords import estimate_chords  # noqa: E402
 from piano_cover.audio.transcribe import transcribe_solo_piano_transkun  # noqa: E402
 from piano_cover.ingest.media import resolve_ffmpeg  # noqa: E402
@@ -96,7 +97,10 @@ from piano_cover.render.audio import encode_audio, find_default_sfz, render_midi
 from piano_cover.render.midi import write_midi  # noqa: E402
 from piano_cover.render.sheet import render_sheet_music  # noqa: E402
 
-SAMPLE_RATE = 44100
+ANALYSIS_SAMPLE_RATE = 44100
+SAMPLE_RATE = 48000
+MP3_BITRATE = "256k"
+DEFAULT_VIDEO_PRESET = "aurora-embers"
 VIDEO_WIDTH = 1280
 VIDEO_HEIGHT = 720
 VIDEO_FPS = 30
@@ -126,14 +130,14 @@ _CJK_TRAD_SRC = (
     "個們來點對過還讓從進發後氣書畫語話頭淚藍紅綠黃雲葉樹鳥魚龍鳳劍戰國邊遠難輕"
     "強萬雙隻節調鍵盤錄號組總結終絕斷續飛躍墜歸離見親問認識記憶歲舊轉輪迴變滅燒"
     "燈燭鏡傷嘆願歡驚懼靜翻奏"
-    "倫傑陽專輯詞質陳張劉楊趙許孫鄭謝韓馮蕭鄧臺灣粵漢戀兒體單動遊戲劇電損簡線藝術"
+    "倫傑陽專輯詞質陳張劉楊趙許孫鄭謝韓馮蕭鄧臺灣粵漢戀兒體單動遊戲劇電損簡線藝術會飯"
 )
 _CJK_SIMP_DST = (
     "钢谱华鸦烟梦风爱听说开门独弹乐纯现场斗苍尘里题视频学编声响时间长无与为这"
     "个们来点对过还让从进发后气书画语话头泪蓝红绿黄云叶树鸟鱼龙凤剑战国边远难轻"
     "强万双只节调键盘录号组总结终绝断续飞跃坠归离见亲问认识记忆岁旧转轮回变灭烧"
     "灯烛镜伤叹愿欢惊惧静翻奏"
-    "伦杰阳专辑词质陈张刘杨赵许孙郑谢韩冯萧邓台湾粤汉恋儿体单动游戏剧电损简线艺术"
+    "伦杰阳专辑词质陈张刘杨赵许孙郑谢韩冯萧邓台湾粤汉恋儿体单动游戏剧电损简线艺术会饭"
 )
 assert len(_CJK_TRAD_SRC) == len(_CJK_SIMP_DST)
 assert len(set(_CJK_TRAD_SRC)) == len(_CJK_TRAD_SRC)
@@ -226,6 +230,10 @@ _SOLO_PIANO_AVOID_MARKERS = (
     "纯享",
     "live",
     "concert",
+    "演唱会",
+    "音乐会",
+    "饭拍",
+    "fancam",
     "reaction",
     "karaoke",
     "backing track",
@@ -265,29 +273,6 @@ _MAJOR_PC_NAMES = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "
 _MINOR_PC_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B"]
 _MAJOR_SCALE_INTERVALS = {0, 2, 4, 5, 7, 9, 11}
 _MINOR_SCALE_INTERVALS = {0, 2, 3, 5, 7, 8, 10}
-_PC_MAP = {
-    "C": 0,
-    "B#": 0,
-    "C#": 1,
-    "DB": 1,
-    "D": 2,
-    "D#": 3,
-    "EB": 3,
-    "E": 4,
-    "FB": 4,
-    "F": 5,
-    "E#": 5,
-    "F#": 6,
-    "GB": 6,
-    "G": 7,
-    "G#": 8,
-    "AB": 8,
-    "A": 9,
-    "A#": 10,
-    "BB": 10,
-    "B": 11,
-    "CB": 11,
-}
 # Krumhansl-Schmuckler key-finding profiles (C tonic)
 _KS_MAJOR = np.array(
     [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
@@ -536,6 +521,14 @@ def _resolve_device(device: str) -> str:
         return "cpu"
 
 
+def _release_gpu_memory() -> None:
+    """Reclaim CPU/CUDA memory between sequential ML models without triggering lazy torch import."""
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
+
+
 def _is_http_url(value: str) -> bool:
     parsed = urllib.parse.urlparse(value.strip())
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
@@ -706,6 +699,12 @@ def _validate_sheet_payload(payload: bytes, ctype: str, suffix: str, url: str) -
     )
     if is_html_resp:
         raise ValueError(f"URL returned HTML instead of sheet music ({suffix}): {url}")
+    if suffix in (".xml", ".musicxml"):
+        stripped_head = head_low.lstrip("\ufeff \t\r\n")
+        if not stripped_head.startswith("<") or not any(
+            tag in head_low for tag in ("<?xml", "<score-partwise", "<score-timewise", "<opus")
+        ):
+            raise ValueError(f"URL did not return valid MusicXML content ({suffix}): {url}")
     if suffix in (".mid", ".midi") and not payload.startswith(b"MThd"):
         raise ValueError(f"URL did not return a valid MIDI header ({suffix}): {url}")
     if suffix == ".mxl" and not payload.startswith(b"PK"):
@@ -768,6 +767,9 @@ def _download_sheet_url(url: str, dest_dir: Path) -> Path:
 def _search_mutopia_sheet(query: str, artist: str, dest_dir: Path) -> tuple[Path, str] | None:
     """Search public-domain Mutopia Project catalog cleanly without authentication."""
     title_hint, artist_hint = _split_query_title_artist(query, artist)
+    # Mutopia hosts Western classical public-domain scores; skip pure CJK pop queries.
+    if _CJK_RUN_RE.search(title_hint) and not re.search(r"[A-Za-z]{2,}", title_hint):
+        return None
     title_tokens = _tokenize(title_hint)
     artist_tokens = _tokenize(artist_hint)
     if not title_tokens:
@@ -1013,6 +1015,9 @@ def _resolve_sheet_input(
             return _download_sheet_url(req.source_url, dest_dir), req.source_url
         except Exception as exc:
             print(f"[INFO] Direct sheet source_url failed ({exc}); falling back.")
+    elif req.source_url and _is_http_url(req.source_url) and not req.sheet_only:
+        # User supplied an explicit media URL (e.g. YouTube); honor it instead of guessing a score.
+        return None
 
     hit = _search_mutopia_sheet(req.query, req.artist, dest_dir)
     if hit is not None:
@@ -1170,6 +1175,37 @@ def _build_default_pedals(
     return pedals
 
 
+def _extract_midi_cc64_pedals(
+    midi_path: Path, shift_sec: float, limit_sec: float, total_end: float
+) -> list[PedalEvent]:
+    """Read real CC64 sustain pedal intervals from a MIDI score if present."""
+    try:
+        pm = pretty_midi.PrettyMIDI(str(midi_path))
+    except Exception:
+        return []
+    pedals: list[PedalEvent] = []
+    for inst in pm.instruments:
+        if inst.is_drum:
+            continue
+        down_t: float | None = None
+        last_v = 120
+        for cc in sorted(inst.control_changes, key=lambda c: c.time):
+            if cc.number != 64:
+                continue
+            raw_t = float(cc.time)
+            if raw_t > limit_sec + 1.5:
+                break
+            t = max(0.0, raw_t + shift_sec)
+            if cc.value >= 64 and down_t is None:
+                down_t, last_v = t, int(cc.value)
+            elif cc.value < 64 and down_t is not None and t > down_t + 0.04:
+                pedals.append(PedalEvent(start=down_t, end=min(total_end, t), value=last_v))
+                down_t = None
+        if down_t is not None and total_end > down_t + 0.08:
+            pedals.append(PedalEvent(start=down_t, end=total_end, value=last_v))
+    return sorted(pedals, key=lambda p: p.start)
+
+
 def _prepare_sheet_arrangement(
     score_path: Path,
     req: RequestSpec,
@@ -1254,8 +1290,8 @@ def _prepare_sheet_arrangement(
     rh_shifted = [
         n.model_copy(
             update={
-                "start": max(0.0, n.start + shift),
-                "end": max(0.08, n.end + shift),
+                "start": (st := max(0.0, n.start + shift)),
+                "end": max(st + 0.04, n.end + shift),
                 "hand": "RH",
             }
         )
@@ -1264,20 +1300,27 @@ def _prepare_sheet_arrangement(
     lh_shifted = [
         n.model_copy(
             update={
-                "start": max(0.0, n.start + shift),
-                "end": max(0.08, n.end + shift),
+                "start": (st := max(0.0, n.start + shift)),
+                "end": max(st + 0.04, n.end + shift),
                 "hand": "LH",
             }
         )
         for n in arr.lh_notes
     ]
     chords_shifted = [
-        c.model_copy(update={"start": max(0.0, c.start + shift), "end": max(0.1, c.end + shift)})
+        c.model_copy(
+            update={
+                "start": (cst := max(0.0, c.start + shift)),
+                "end": max(cst + 0.1, c.end + shift),
+            }
+        )
         for c in arr.chords
+        if c.end + shift > 0.05
     ]
 
-    # Soprano / vocal prominence: top voice in each RH cluster sings at vel 102–124,
-    # inner RH voices and all LH accompaniment rest smoothly at vel 40–68 (bass <= 74).
+    # Soprano / vocal prominence: top voice in each RH cluster sings at cantabile vel 88–114
+    # (preserving score dynamic nuance without hammering fff on Salamander SFZ), while inner RH
+    # and LH accompaniment rest warmly at vel 40–70 (bass <= 76) with explicit voice roles.
     lead_only: list[NoteEvent] = []
     rh_voiced: list[NoteEvent] = []
     beat_sec = 60.0 / max(25.0, arr.tempo_bpm)
@@ -1292,27 +1335,31 @@ def _prepare_sheet_arrangement(
         ordered = sorted(cluster, key=lambda n: n.pitch)
         top = ordered[-1]
         pos_in_bar = (top.start % bar_sec) / max(1e-5, beat_sec)
-        accent = 3.0 if pos_in_bar < 0.14 else (1.5 if abs(pos_in_bar - 2.0) < 0.14 else 0.0)
-        arch = 5.0 * math.sin(math.pi * min(1.0, max(0.0, top.start / max(1.0, total_span))))
+        accent = 3.5 if pos_in_bar < 0.14 else (1.5 if abs(pos_in_bar - 2.0) < 0.14 else 0.0)
+        arch = 6.0 * math.sin(math.pi * min(1.0, max(0.0, top.start / max(1.0, total_span))))
         v_lead = int(
-            round(max(102.0, min(124.0, 108.0 + arch + accent + (top.velocity - 80) * 0.2)))
+            round(max(88.0, min(114.0, 96.0 + arch + accent + (top.velocity - 80) * 0.35)))
         )
-        top_ev = top.model_copy(update={"velocity": v_lead, "hand": "RH"})
+        top_ev = top.model_copy(update={"velocity": v_lead, "hand": "RH", "voice": "vocal_lead"})
         rh_voiced.append(top_ev)
         lead_only.append(top_ev)
         for inner in ordered[:-1]:
-            v_in = int(round(max(40.0, min(64.0, 48.0 + (inner.velocity - 60) * 0.25))))
-            rh_voiced.append(inner.model_copy(update={"velocity": v_in, "hand": "RH"}))
+            v_in = int(round(max(42.0, min(66.0, 50.0 + (inner.velocity - 60) * 0.25))))
+            rh_voiced.append(
+                inner.model_copy(update={"velocity": v_in, "hand": "RH", "voice": "rh_harmony"})
+            )
 
     lh_voiced: list[NoteEvent] = []
     for cluster in group_onset_clusters(lh_shifted, tolerance_sec=0.032):
         ordered = sorted(cluster, key=lambda n: n.pitch)
         for idx, n in enumerate(ordered):
             if idx == 0 and n.pitch < 50:
-                v_lh = int(round(max(48.0, min(74.0, 56.0 + (n.velocity - 60) * 0.25))))
+                v_lh = int(round(max(48.0, min(76.0, 58.0 + (n.velocity - 60) * 0.28))))
+                role = "lh_bass"
             else:
-                v_lh = int(round(max(40.0, min(66.0, 48.0 + (n.velocity - 60) * 0.25))))
-            lh_voiced.append(n.model_copy(update={"velocity": v_lh, "hand": "LH"}))
+                v_lh = int(round(max(40.0, min(68.0, 50.0 + (n.velocity - 60) * 0.25))))
+                role = "lh_accomp"
+            lh_voiced.append(n.model_copy(update={"velocity": v_lh, "hand": "LH", "voice": role}))
 
     # On lead-sheet scores, carve a light vocal window on generated LH accompaniment.
     mask_stats = {"transposed": 0, "dropped": 0, "trimmed": 0}
@@ -1321,14 +1368,20 @@ def _prepare_sheet_arrangement(
             lh_voiced, lead_only, min_gap_semitones=2
         )
 
-    rh_final = enforce_hand_span(
-        sorted(rh_voiced, key=lambda n: (n.start, n.pitch)), max_span=12, keep_top=True
+    rh_final = _dedupe_same_pitch_overlaps(
+        enforce_hand_span(
+            sorted(rh_voiced, key=lambda n: (n.start, n.pitch)), max_span=12, keep_top=True
+        ),
+        min_gap_sec=0.025,
     )
-    lh_final = _pedal_roll_lh_clusters(lh_voiced, max_span=12)
+    lh_final = _dedupe_same_pitch_overlaps(
+        _pedal_roll_lh_clusters(lh_voiced, max_span=12),
+        min_gap_sec=0.025,
+    )
 
     lead_keys = {_note_key(n) for n in lead_only}
-    melody_stem = [n for n in rh_final if _note_key(n) in lead_keys]
-    accomp_stem = [*lh_final, *[n for n in rh_final if _note_key(n) not in lead_keys]]
+    melody_stem = [n for n in rh_final if n.voice == "vocal_lead" or _note_key(n) in lead_keys]
+    accomp_stem = [*lh_final, *[n for n in rh_final if n not in melody_stem]]
     lead_surviving = list(melody_stem)
 
     if not melody_stem:
@@ -1338,8 +1391,16 @@ def _prepare_sheet_arrangement(
         accomp_stem = list(lh_final)
 
     total_end = max((n.end for n in (*rh_final, *lh_final)), default=4.0)
-    pedals = _build_default_pedals(chords_shifted, total_end, arr.tempo_bpm, bpb)
+    midi_pedals = (
+        _extract_midi_cc64_pedals(score_path, shift, limit_sec, total_end)
+        if score_path.suffix.lower() in (".mid", ".midi")
+        else []
+    )
+    pedals = midi_pedals or _build_default_pedals(chords_shifted, total_end, arr.tempo_bpm, bpb)
 
+    assert all(21 <= n.pitch <= 108 for n in (*rh_final, *lh_final)), (
+        "Out-of-range pitch emitted in sheet arrangement!"
+    )
     max_rh_span = max(
         (max(n.pitch for n in c) - min(n.pitch for n in c) for c in group_onset_clusters(rh_final)),
         default=0,
@@ -1347,6 +1408,9 @@ def _prepare_sheet_arrangement(
     max_lh_span = max(
         (max(n.pitch for n in c) - min(n.pitch for n in c) for c in group_onset_clusters(lh_final)),
         default=0,
+    )
+    assert max_rh_span <= 12 and max_lh_span <= 12, (
+        f"Sheet span violated: RH={max_rh_span}, LH={max_lh_span}"
     )
     pct_eq, pct_3st, v_frames = _measure_vocal_clearance(lead_surviving, accomp_stem)
 
@@ -1618,7 +1682,7 @@ def _fetch_solo_piano_cover_ytdlp(
             "-i",
             str(downloaded),
             "-ar",
-            str(SAMPLE_RATE),
+            str(ANALYSIS_SAMPLE_RATE),
             "-ac",
             "2",
             str(wav_out),
@@ -1644,6 +1708,36 @@ def _fetch_solo_piano_cover_ytdlp(
     return wav_out, title_hint, selected_artist, selected_url
 
 
+def _probe_ytdlp_url_metadata(
+    yt_dlp: str,
+    node_bin: str | None,
+    url: str,
+) -> dict[str, Any]:
+    """Probe single-URL video title/channel/duration without downloading."""
+    cmd = [yt_dlp, "--no-playlist", "--dump-json", "--skip-download", "--no-warnings"]
+    if node_bin:
+        cmd.extend(["--js-runtimes", f"node:{node_bin}"])
+    cmd.append(url)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except Exception:
+        return {}
+    if proc.returncode != 0:
+        _check_ytdlp_error_for_blocks(proc.stderr)
+        return {}
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            continue
+    return {}
+
+
 def _fetch_audio_ytdlp(
     req: RequestSpec,
     work_dir: Path,
@@ -1660,9 +1754,24 @@ def _fetch_audio_ytdlp(
     title_hint, artist_hint = _split_query_title_artist(req.query, req.artist)
     allow_instrumental = "instrumental" in req.notes.lower() or "karaoke" in req.notes.lower()
     want_live = any(
-        tok in f"{req.query} {req.notes}".lower() for tok in ("live", "现场", "concert")
+        tok in f"{req.query} {req.notes}".lower()
+        for tok in ("live", "现场", "concert", "演唱会", "音乐会")
     )
-    live_tokens = ("现场", "纯享", "歌手", "live", "concert", "改编", "翻唱", "reaction")
+    live_tokens = (
+        "现场",
+        "现场版",
+        "纯享",
+        "歌手",
+        "live",
+        "concert",
+        "演唱会",
+        "音乐会",
+        "饭拍",
+        "fancam",
+        "改编",
+        "翻唱",
+        "reaction",
+    )
 
     selected_url = ""
     found_title = req.song_title.strip() or title_hint
@@ -1674,7 +1783,16 @@ def _fetch_audio_ytdlp(
     candidates_list: list[tuple[float, str, str, str, str]] = []
 
     if req.source_url and _is_http_url(req.source_url):
-        candidates_list.append((10.0, req.source_url.strip(), found_title, found_artist, ""))
+        direct_url = req.source_url.strip()
+        meta = _probe_ytdlp_url_metadata(yt_dlp, node_bin, direct_url)
+        probed_title = str(meta.get("title") or "").strip() or found_title
+        probed_channel = str(meta.get("channel") or meta.get("uploader") or "").strip()
+        probed_artist = found_artist or (
+            re.sub(r"\s*-\s*Topic$", "", probed_channel, flags=re.I).strip()
+            if probed_channel
+            else ""
+        )
+        candidates_list.append((10.0, direct_url, probed_title, probed_artist, probed_channel))
     else:
         seen_urls: set[str] = set()
         for search_q in _build_yt_search_queries(title_hint, artist_hint):
@@ -1781,7 +1899,7 @@ def _fetch_audio_ytdlp(
             "-i",
             str(downloaded),
             "-ar",
-            str(SAMPLE_RATE),
+            str(ANALYSIS_SAMPLE_RATE),
             "-ac",
             "2",
             str(full_wav),
@@ -1869,7 +1987,7 @@ def _separate_stems_demucs(full_wav: Path, work_dir: Path, device: str) -> tuple
             if vox.exists() and bass.exists():
                 # Build harmonic backing mix from all non-vocal, non-drum stems
                 acc_parts: list[np.ndarray] = []
-                sr_ref = SAMPLE_RATE
+                sr_ref = ANALYSIS_SAMPLE_RATE
                 for part_name in ("bass", "guitar", "piano", "other"):
                     p = sdir / f"{part_name}.wav"
                     if p.exists():
@@ -1893,6 +2011,7 @@ def _track_beats_and_meter(
     full_wav: Path, device: str
 ) -> tuple[float, np.ndarray, np.ndarray, int]:
     """Track beats & downbeats via `beat_this` (fallback `librosa`), plus meter (3/4 or 4/4)."""
+    tracker = None
     try:
         from beat_this.inference import File2Beats
 
@@ -1919,9 +2038,32 @@ def _track_beats_and_meter(
             return bpm, beats_arr, downbeats_arr, bpb
     except Exception as exc:
         print(f"[INFO] beat_this fallback to librosa ({exc}).")
+    finally:
+        if tracker is not None:
+            del tracker
+            _release_gpu_memory()
 
-    bpm, beats_arr, downbeats_arr = detect_beats(full_wav)
-    return float(bpm), beats_arr, downbeats_arr, 4
+    # Direct librosa CPU fallback (avoid double-attempting beat_this).
+    y, sr = librosa.load(str(full_wav), sr=22050, mono=True)
+    duration = len(y) / max(1, sr)
+    tempo_bpm = 120.0
+    beat_times = np.array([], dtype=np.float64)
+    if len(y) >= sr // 2 and float(np.max(np.abs(y))) > 1e-5:
+        try:
+            tempo_est, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
+            tempo_arr = np.atleast_1d(tempo_est)
+            if tempo_arr.size and np.isfinite(tempo_arr[0]) and float(tempo_arr[0]) > 20.0:
+                tempo_bpm = float(np.clip(float(tempo_arr[0]), 40.0, 220.0))
+            beat_times = librosa.frames_to_time(beat_frames, sr=sr).astype(np.float64)
+        except Exception:
+            beat_times = np.array([], dtype=np.float64)
+    if beat_times.size < 2:
+        step = 60.0 / tempo_bpm
+        end_t = max(duration, step * 2.0)
+        beat_times = np.arange(0.0, end_t + step * 0.5, step, dtype=np.float64)
+        if beat_times.size < 2:
+            beat_times = np.array([0.0, step], dtype=np.float64)
+    return float(tempo_bpm), beat_times, beat_times[::4], 4
 
 
 def _select_highlight_bars(
@@ -1944,8 +2086,12 @@ def _select_highlight_bars(
     if (last_db - first_db) <= target_cap:
         return 0, len(downbeats) - 1, first_db, last_db
 
-    y_vox, sr_v = librosa.load(str(vocals_wav), sr=16000, mono=True)
-    y_full, _ = librosa.load(str(full_wav), sr=16000, mono=True)
+    # Read native PCM via libsndfile (~30x faster than librosa.load resampling).
+    v_raw, sr_v = sf.read(str(vocals_wav), dtype="float32", always_2d=True)
+    y_vox = np.mean(v_raw, axis=1)
+    f_raw, sr_f = sf.read(str(full_wav), dtype="float32", always_2d=True)
+    y_full = np.mean(f_raw, axis=1)
+
     n_bars = len(downbeats) - 1
     bar_vox_rms = np.zeros(n_bars, dtype=np.float64)
     bar_full_rms = np.zeros(n_bars, dtype=np.float64)
@@ -1954,32 +2100,37 @@ def _select_highlight_bars(
         i1 = min(len(y_vox), int(downbeats[b + 1] * sr_v))
         if i1 > i0:
             bar_vox_rms[b] = float(np.sqrt(np.mean(y_vox[i0:i1] ** 2)))
-        j1 = min(len(y_full), int(downbeats[b + 1] * sr_v))
-        if j1 > i0:
-            bar_full_rms[b] = float(np.sqrt(np.mean(y_full[i0:j1] ** 2)))
+        j0 = max(0, int(downbeats[b] * sr_f))
+        j1 = min(len(y_full), int(downbeats[b + 1] * sr_f))
+        if j1 > j0:
+            bar_full_rms[b] = float(np.sqrt(np.mean(y_full[j0:j1] ** 2)))
 
-    # Normalize energies
+    # Normalize energies; prioritize genuinely sung vocal sections over loud instrumental outros.
     vn = bar_vox_rms / max(1e-6, float(np.percentile(bar_vox_rms, 95)))
     fn = bar_full_rms / max(1e-6, float(np.percentile(bar_full_rms, 95)))
-    bar_score = 0.62 * np.clip(vn, 0.0, 1.3) + 0.38 * np.clip(fn, 0.0, 1.3)
+    bar_score = 0.72 * np.clip(vn, 0.0, 1.3) + 0.28 * np.clip(fn, 0.0, 1.3)
 
     best_score = -1.0
-    best_pair = (0, min(n_bars, 16))
+    fb_end = min(
+        n_bars, max(1, int(np.searchsorted(downbeats, first_db + target_cap, side="right")) - 1)
+    )
+    best_pair = (0, fb_end)
+    min_span = min(52.0, target_cap * 0.72)
     for s_bar in range(n_bars):
         t0 = float(downbeats[s_bar])
-        # Find furthest end bar within target_cap
         e_bar = int(np.searchsorted(downbeats, t0 + target_cap, side="right")) - 1
         e_bar = min(n_bars, e_bar)
         span_sec = float(downbeats[e_bar]) - t0
-        if span_sec < min(52.0, target_cap * 0.72) or e_bar <= s_bar + 4:
+        if span_sec < min_span or e_bar <= s_bar + 4:
             continue
         seg = bar_score[s_bar:e_bar]
-        # Reward energetic arc, vocal presence, and late-song final chorus climax
         mean_sc = float(np.mean(seg))
         peak_sc = float(np.percentile(seg, 85))
         vox_active = float(np.mean(vn[s_bar:e_bar] > 0.18))
-        arc_bonus = 0.15 if (t0 >= 0.25 * total_dur) else 0.0
-        total_sc = mean_sc + 0.45 * peak_sc + 0.35 * vox_active + arc_bonus
+        # Reward complete windows (~90-100% of target_cap) so short song-end stubs don't win.
+        fill_bonus = 0.35 * min(1.0, span_sec / max(1.0, target_cap * 0.90))
+        arc_bonus = 0.12 if (0.15 * total_dur <= t0 <= 0.65 * total_dur) else 0.0
+        total_sc = mean_sc + 0.40 * peak_sc + 0.60 * vox_active + fill_bonus + arc_bonus
         if total_sc > best_score:
             best_score = total_sc
             best_pair = (s_bar, e_bar)
@@ -2050,6 +2201,7 @@ def _extract_vocal_f0_array(
     hop = 160  # 10 ms hop
     rms_s = librosa.feature.rms(y=y16, frame_length=1024, hop_length=hop)[0]
 
+    model = None
     try:
         import torch
         from torchfcpe import spawn_bundled_infer_model
@@ -2072,6 +2224,10 @@ def _extract_vocal_f0_array(
         return f0_np[:n_min], times[:n_min], rms_s[:n_min].astype(np.float64), y16
     except Exception as exc:
         print(f"[INFO] torchfcpe unavailable ({exc}); falling back to librosa.pyin.")
+    finally:
+        if model is not None:
+            del model
+            _release_gpu_memory()
 
     f0_hz, voiced_flag, voiced_prob = librosa.pyin(
         y16.astype(np.float32),
@@ -2364,9 +2520,8 @@ def _benchmark_pop2piano_composers(
         else beats
     )
 
-    y_full, sr = librosa.load(str(full_wav), sr=44100, mono=True)
     extractor = EssentiaFreePop2PianoExtractor()
-    wav = librosa.resample(y_full, orig_sr=sr, target_sr=extractor.sampling_rate)
+    wav, _sr = librosa.load(str(full_wav), sr=extractor.sampling_rate, mono=True)
     beatsteps = extractor.interpolate_beat_times(beat_times=beat_grid, steps_per_beat=2, n_extend=1)
     s0 = max(0, int(beatsteps[0] * extractor.sampling_rate))
     s1 = min(
@@ -2397,69 +2552,82 @@ def _benchmark_pop2piano_composers(
 
     slice_dur = max(1.0, t_slice_end - t_slice_start)
     best_path: Path | None = None
+    first_path: Path | None = None
     best_comp = composers[0]
     best_score = -1e9
     report: list[dict[str, object]] = []
 
-    for comp in composers:
-        mid_path = out_dir / f"p2p_{comp}.mid"
-        with torch.inference_mode():
-            ids = model.generate(
-                input_features=features["input_features"].to(device),
-                composer=comp,
+    try:
+        input_features_dev = features["input_features"].to(device)
+        for comp in composers:
+            mid_path = out_dir / f"p2p_{comp}.mid"
+            with torch.inference_mode():
+                ids = model.generate(
+                    input_features=input_features_dev,
+                    composer=comp,
+                )
+            decoded = tokenizer.batch_decode(token_ids=ids.cpu(), feature_extractor_output=features)
+            pm: pretty_midi.PrettyMIDI = decoded["pretty_midi_objects"][0]
+            pm.write(str(mid_path))
+            if first_path is None:
+                first_path = mid_path
+
+            notes = [
+                n
+                for inst in pm.instruments
+                if not inst.is_drum
+                for n in inst.notes
+                if t_slice_start <= n.start < t_slice_end
+            ]
+            if not notes:
+                report.append({"composer": comp, "notes": 0, "score": 0.0})
+                continue
+
+            diatonic_fit = sum(1 for n in notes if (n.pitch % 12) in key_est.diatonic_pcs) / float(
+                len(notes)
             )
-        decoded = tokenizer.batch_decode(token_ids=ids.cpu(), feature_extractor_output=features)
-        pm: pretty_midi.PrettyMIDI = decoded["pretty_midi_objects"][0]
-        pm.write(str(mid_path))
+            pc_hist = np.zeros(12, dtype=np.float64)
+            for n in notes:
+                pc_hist[n.pitch % 12] += max(0.05, float(n.end - n.start))
+            chroma_cos = float(np.dot(pc_hist / (np.linalg.norm(pc_hist) or 1.0), ref_chroma))
+            density = len(notes) / slice_dur
+            if 4.5 <= density <= 12.5:
+                dens_sc = 1.0
+            else:
+                dist = min(abs(density - 4.5), abs(density - 12.5))
+                dens_sc = max(0.0, 1.0 - dist / 10.0)
+            bass_notes = [n for n in notes if n.pitch < 52]
+            bass_fit = (
+                sum(1 for n in bass_notes if (n.pitch % 12) in key_est.diatonic_pcs)
+                / float(len(bass_notes))
+                if bass_notes
+                else 0.5
+            )
+            total_sc = 0.40 * diatonic_fit + 0.30 * chroma_cos + 0.15 * bass_fit + 0.15 * dens_sc
+            report.append(
+                {
+                    "composer": comp,
+                    "notes": len(notes),
+                    "nps": round(density, 2),
+                    "key_fit": round(diatonic_fit, 3),
+                    "chroma_cos": round(chroma_cos, 3),
+                    "score": round(total_sc, 4),
+                }
+            )
+            if total_sc > best_score:
+                best_score = total_sc
+                best_path = mid_path
+                best_comp = comp
+    finally:
+        del model
+        _release_gpu_memory()
 
-        notes = [
-            n
-            for inst in pm.instruments
-            if not inst.is_drum
-            for n in inst.notes
-            if t_slice_start <= n.start < t_slice_end
-        ]
-        if not notes:
-            report.append({"composer": comp, "notes": 0, "score": 0.0})
-            continue
-
-        diatonic_fit = sum(1 for n in notes if (n.pitch % 12) in key_est.diatonic_pcs) / float(
-            len(notes)
-        )
-        pc_hist = np.zeros(12, dtype=np.float64)
-        for n in notes:
-            pc_hist[n.pitch % 12] += max(0.05, float(n.end - n.start))
-        chroma_cos = float(np.dot(pc_hist / (np.linalg.norm(pc_hist) or 1.0), ref_chroma))
-        density = len(notes) / slice_dur
-        if 4.5 <= density <= 12.5:
-            dens_sc = 1.0
+    if best_path is None:
+        if first_path is not None and first_path.is_file():
+            best_path = first_path
+            best_comp = composers[0]
         else:
-            dist = min(abs(density - 4.5), abs(density - 12.5))
-            dens_sc = max(0.0, 1.0 - dist / 10.0)
-        bass_notes = [n for n in notes if n.pitch < 52]
-        bass_fit = (
-            sum(1 for n in bass_notes if (n.pitch % 12) in key_est.diatonic_pcs)
-            / float(len(bass_notes))
-            if bass_notes
-            else 0.5
-        )
-        total_sc = 0.40 * diatonic_fit + 0.30 * chroma_cos + 0.15 * bass_fit + 0.15 * dens_sc
-        report.append(
-            {
-                "composer": comp,
-                "notes": len(notes),
-                "nps": round(density, 2),
-                "key_fit": round(diatonic_fit, 3),
-                "chroma_cos": round(chroma_cos, 3),
-                "score": round(total_sc, 4),
-            }
-        )
-        if total_sc > best_score:
-            best_score = total_sc
-            best_path = mid_path
-            best_comp = comp
-
-    assert best_path is not None
+            raise RuntimeError("Pop2Piano produced no valid MIDI across candidate composers.")
     print(f"[INFO] Pop2Piano benchmark winner: {best_comp} ({json.dumps(report)})")
     return best_path, best_comp, report
 
@@ -2565,35 +2733,46 @@ def _build_locked_vocal_arrangement(
     from piano_cover.arrange.composer import compose_vocal_piano_arrangement, detect_vocal_phrases
     from piano_cover.arrange.express import apply_kth_expression
     from piano_cover.audio.chords import estimate_chords
-    from piano_cover.audio.stems import separate_lead_vocal_cascade
+    from piano_cover.audio.stems import refine_lead_vocal_stem, separate_vocals_stage1
     from piano_cover.audio.transcribe import transcribe_vocal_lead_sheet
     from piano_cover.models import VocalLeadSheet
 
     if on_stage:
-        on_stage("Separating bone-dry lead vocal (3-stage RoFormer cascade)…")
+        on_stage("Separating vocals & instrumental (Stage 1 BS-RoFormer)…")
     stems_dir = work_dir / "roformer_stems"
-    stems = separate_lead_vocal_cascade(full_wav, stems_dir, use_karaoke=True, use_dereverb=True)
-    dry_vocal_path = stems.dry_lead_vocals or stems.lead_vocals or stems.vocals
-    inst_path = stems.accompaniment or full_wav
-    if dry_vocal_path is None or not dry_vocal_path.is_file():
-        raise RuntimeError("RoFormer cascade did not produce a lead vocal stem.")
+    stage1_vocals, stage1_inst = separate_vocals_stage1(full_wav, stems_dir)
+    inst_path = stage1_inst or full_wav
+    if not stage1_vocals.is_file():
+        raise RuntimeError("Stage 1 BS-RoFormer did not produce a vocal stem.")
 
     if on_stage:
         on_stage("Tracking beats, chords & highlight window…")
     tempo_bpm, beats, downbeats, bpb = _track_beats_and_meter(inst_path, device)
     _s_bar, _e_bar, t_slice_start, t_slice_end = _select_highlight_bars(
-        downbeats, dry_vocal_path, full_wav, max_duration_sec
+        downbeats, stage1_vocals, full_wav, max_duration_sec
     )
+    slice_dur_sec = max(1.0, t_slice_end - t_slice_start)
 
-    dry_slice = work_dir / "roformer_dry_slice.wav"
+    stage1_voc_slice = work_dir / "roformer_stage1_voc_slice.wav"
     inst_slice = work_dir / "roformer_inst_slice.wav"
-    for src_p, dst_p in ((dry_vocal_path, dry_slice), (inst_path, inst_slice)):
+    for src_p, dst_p in ((stage1_vocals, stage1_voc_slice), (inst_path, inst_slice)):
         wav_data, sr_w = sf.read(str(src_p), dtype="float32", always_2d=True)
         i0 = max(0, int(round(t_slice_start * sr_w)))
         i1 = min(len(wav_data), int(round(t_slice_end * sr_w)))
         sf.write(str(dst_p), wav_data[i0:i1], sr_w, subtype="PCM_16")
 
+    # Run Stage 2 Karaoke + Stage 3 De-Reverb ONLY on the highlight slice (~2.5-4x faster!).
+    if on_stage:
+        on_stage("Tracking highlight window & isolating bone-dry lead vocal…")
+    _lead_slice, dry_slice, _back_slice, _rev_slice = refine_lead_vocal_stem(
+        stage1_voc_slice,
+        stems_dir / "slice_refine",
+        use_karaoke=True,
+        use_dereverb=True,
+    )
+
     beats_rel = beats[(beats >= t_slice_start - 0.1) & (beats <= t_slice_end + 0.1)] - t_slice_start
+    beats_rel_list = beats_rel.tolist() if hasattr(beats_rel, "tolist") else list(beats_rel)
     y_inst, sr_i = librosa.load(str(inst_slice), sr=22050, mono=True)
     chords = estimate_chords(y_inst, sr_i, beats_rel)
     key_est = _detect_key_ks(y_inst, sr_i)
@@ -2617,8 +2796,32 @@ def _build_locked_vocal_arrangement(
         key_signature=key_est.key_signature,
         lyrics_words=lyrics_words or None,
     )
-    if not vocal_notes:
-        raise RuntimeError("Vocal lead transcription produced 0 notes.")
+
+    # Rescue sparse/collapsed live vocals by checking Stage 1 vocals before giving up.
+    if (
+        slice_dur_sec >= 25.0
+        and (len(vocal_notes) < 12 or float(vocal_stats.get("voiced_pct", 0.0)) < 6.0)
+        and dry_slice.resolve() != stage1_voc_slice.resolve()
+    ):
+        alt_notes, alt_stats = transcribe_vocal_lead_sheet(
+            stage1_voc_slice,
+            beat_times=beats_rel,
+            tempo_bpm=tempo_bpm,
+            key_signature=key_est.key_signature,
+            lyrics_words=lyrics_words or None,
+        )
+        if len(alt_notes) > len(vocal_notes) + 4:
+            print(
+                f"[INFO] Stage 1 vocal stem rescued sparse lead ({len(vocal_notes)} -> "
+                f"{len(alt_notes)} notes)."
+            )
+            vocal_notes, vocal_stats = alt_notes, alt_stats
+
+    if not vocal_notes or (slice_dur_sec >= 25.0 and len(vocal_notes) < 8):
+        raise RuntimeError(
+            f"Vocal lead transcription too sparse ({len(vocal_notes)} notes over "
+            f"{slice_dur_sec:.1f}s); track may be instrumental."
+        )
 
     cleanup_stats: dict[str, object] = {}
     if cleanup_patch_path and cleanup_patch_path.is_file():
@@ -2637,7 +2840,7 @@ def _build_locked_vocal_arrangement(
         blueprint = parse_arrangement_blueprint(blueprint_path)
 
     ts_str = f"{bpb}/4"
-    phrases = detect_vocal_phrases(vocal_notes, tempo_bpm, ts_str)
+    phrases = detect_vocal_phrases(vocal_notes, tempo_bpm, ts_str, beat_times=beats_rel_list)
     lead_sheet = VocalLeadSheet(
         metadata=SongMetadata(
             title=title,
@@ -2648,7 +2851,7 @@ def _build_locked_vocal_arrangement(
         tempo_bpm=round(float(tempo_bpm), 2),
         time_signature=ts_str,
         key_signature=key_est.key_signature,
-        beat_times=beats_rel.tolist() if hasattr(beats_rel, "tolist") else list(beats_rel),
+        beat_times=beats_rel_list,
         vocal_notes=vocal_notes,
         chords=chords,
         phrases=phrases,
@@ -2666,7 +2869,7 @@ def _build_locked_vocal_arrangement(
         raw_arr,
         phrases=phrases,
         blueprint=blueprint,
-        beat_times=beats_rel.tolist() if hasattr(beats_rel, "tolist") else list(beats_rel),
+        beat_times=beats_rel_list,
     )
     neural_stats: dict[str, object] = {}
     if neural_express:
@@ -2675,6 +2878,56 @@ def _build_locked_vocal_arrangement(
         if on_stage:
             on_stage("Blending SyMuPe/PianoFlow-base expressive nuances…")
         arr, neural_stats = apply_symupe_pianoflow(arr, device=device)
+
+    # Ensure a clean 0.35 s lead-in before the first attack for audio & video anticipation.
+    first_t = min((n.start for n in (*arr.rh_notes, *arr.lh_notes)), default=0.35)
+    if first_t < 0.35:
+        pad_s = 0.35 - first_t
+        arr = arr.model_copy(
+            update={
+                "rh_notes": [
+                    n.model_copy(update={"start": n.start + pad_s, "end": n.end + pad_s})
+                    for n in arr.rh_notes
+                ],
+                "lh_notes": [
+                    n.model_copy(update={"start": n.start + pad_s, "end": n.end + pad_s})
+                    for n in arr.lh_notes
+                ],
+                "chords": [
+                    c.model_copy(update={"start": c.start + pad_s, "end": c.end + pad_s})
+                    for c in arr.chords
+                ],
+                "pedal_events": [
+                    p.model_copy(update={"start": p.start + pad_s, "end": p.end + pad_s})
+                    for p in arr.pedal_events
+                ],
+                "soft_pedal_events": [
+                    p.model_copy(update={"start": p.start + pad_s, "end": p.end + pad_s})
+                    for p in arr.soft_pedal_events
+                ],
+            }
+        )
+
+    assert all(21 <= n.pitch <= 108 for n in (*arr.rh_notes, *arr.lh_notes)), (
+        "Out-of-range pitch emitted in locked-vocal arrangement!"
+    )
+    max_rh_span = max(
+        (
+            max(n.pitch for n in c) - min(n.pitch for n in c)
+            for c in group_onset_clusters(arr.rh_notes)
+        ),
+        default=0,
+    )
+    max_lh_span = max(
+        (
+            max(n.pitch for n in c) - min(n.pitch for n in c)
+            for c in group_onset_clusters(arr.lh_notes)
+        ),
+        default=0,
+    )
+    assert max_rh_span <= 12 and max_lh_span <= 12, (
+        f"Locked-vocal span violated: RH={max_rh_span}, LH={max_lh_span}"
+    )
 
     mel_stem = [n for n in arr.rh_notes if n.voice == "vocal_lead"]
     acc_stem = [*arr.lh_notes, *[n for n in arr.rh_notes if n.voice != "vocal_lead"]]
@@ -2689,6 +2942,8 @@ def _build_locked_vocal_arrangement(
         "composer_stats": comp_stats,
         "expression_stats": expr_stats,
         "neural_express_stats": neural_stats,
+        "max_rh_span": max_rh_span,
+        "max_lh_span": max_lh_span,
         "vocal_clearance_eq_pct": comp_stats.get("vocal_clearance_3st_pct", 100.0),
     }
     return arr, mel_stem, acc_stem, lead_only, mel_keys, dbl_keys, arr_stats
@@ -2958,17 +3213,47 @@ def _build_vocal_cover_arrangement(
     ]
     lead_only = [n for n in rh if _note_key(n) in melody_keys]
 
-    # If song was purely instrumental (very few vocal notes), gracefully highlight RH top line
+    # If song was purely instrumental (< 8 vocal notes), split Pop2Piano properly across RH & LH
+    # instead of dumping all accompaniment notes into LH and leaving RH with only the coda.
     if len(lead_only) < 8:
+        inst_rh_raw, inst_lh_raw = split_hands(p2p_raw, split_pitch=60, hysteresis=4)
+        inst_rh_voiced: list[NoteEvent] = []
         lead_only = []
         lead_keys_fb: set[tuple[int, int]] = set()
-        for cl in group_onset_clusters(rh, tolerance_sec=0.032):
-            top = max(cl, key=lambda n: n.pitch)
+        for cl in group_onset_clusters(inst_rh_raw, tolerance_sec=0.032):
+            ordered_cl = sorted(cl, key=lambda n: n.pitch)
+            top = ordered_cl[-1].model_copy(
+                update={"velocity": 94, "hand": "RH", "voice": "vocal_lead"}
+            )
+            inst_rh_voiced.append(top)
             lead_only.append(top)
             lead_keys_fb.add(_note_key(top))
+            for inner in ordered_cl[:-1]:
+                inst_rh_voiced.append(
+                    inner.model_copy(update={"velocity": 62, "hand": "RH", "voice": "rh_harmony"})
+                )
+        inst_lh_voiced = [
+            n.model_copy(
+                update={
+                    "velocity": 66 if n.pitch < 48 else 54,
+                    "hand": "LH",
+                    "voice": "lh_bass" if n.pitch < 48 else "lh_accomp",
+                }
+            )
+            for n in inst_lh_raw
+        ]
+        rh = _dedupe_same_pitch_overlaps(
+            enforce_hand_span([*inst_rh_voiced, *coda_rh], max_span=12, keep_top=True),
+            min_gap_sec=0.025,
+        )
+        lh = _dedupe_same_pitch_overlaps(
+            _pedal_roll_lh_clusters([*inst_lh_voiced, *coda_lh], max_span=12),
+            min_gap_sec=0.025,
+        )
         melody_keys = lead_keys_fb
-        melody_stem = list(lead_only)
-        accomp_stem = [*lh, *[n for n in rh if _note_key(n) not in melody_keys]]
+        melody_stem = [n for n in rh if n.voice == "vocal_lead" or _note_key(n) in melody_keys]
+        lead_only = list(melody_stem)
+        accomp_stem = [*lh, *[n for n in rh if n not in melody_stem]]
 
     pedals = _build_default_pedals(chords_rel, coda_t0, tempo_bpm, bpb)
     pedals.append(PedalEvent(start=coda_t0 + 0.02, end=coda_t0 + 4.05, value=120))
@@ -3066,7 +3351,7 @@ def _build_transkun_arrangement(
 
     mono = np.mean(clip, axis=1)
     key_est = _detect_key_ks(mono, sr)
-    bpm, _b, _db = detect_beats(clip_wav)
+    bpm, _b, _db, bpb = _track_beats_and_meter(clip_wav, device)
 
     mid_out = work_dir / "transkun_raw.mid"
     transcribe_solo_piano_transkun(clip_wav, mid_out, device=device)
@@ -3086,10 +3371,18 @@ def _build_transkun_arrangement(
     if not raw_notes:
         raise RuntimeError("transkun produced zero notes.")
     first = min(n.start for n in raw_notes)
-    shift = max(0.0, first - 0.35)
+    # Always align first attack to a clean 0.35 s lead-in (matching sheet & vocal pipelines).
+    delta = 0.35 - first
     shifted = [
-        n.model_copy(update={"start": n.start - shift, "end": n.end - shift}) for n in raw_notes
+        n.model_copy(
+            update={
+                "start": (st := max(0.0, n.start + delta)),
+                "end": max(st + 0.04, n.end + delta),
+            }
+        )
+        for n in raw_notes
     ]
+    last_note_end = max(n.end for n in shifted)
 
     pedals: list[PedalEvent] = []
     for inst in pm.instruments:
@@ -3098,18 +3391,26 @@ def _build_transkun_arrangement(
         for cc in sorted(inst.control_changes, key=lambda c: c.time):
             if cc.number != 64:
                 continue
-            t = max(0.0, float(cc.time) - shift)
+            t = max(0.0, float(cc.time) + delta)
             if cc.value >= 64 and down_t is None:
                 down_t, last_v = t, int(cc.value)
             elif cc.value < 64 and down_t is not None and t > down_t + 0.04:
                 pedals.append(PedalEvent(start=down_t, end=t, value=last_v))
                 down_t = None
+        # Close any trailing pedal still depressed at clip end so the final chord rings warmly.
+        if down_t is not None and last_note_end > down_t + 0.08:
+            pedals.append(PedalEvent(start=down_t, end=last_note_end + 0.15, value=last_v))
+    pedals.sort(key=lambda p: p.start)
 
-    rh, lh = split_hands(shifted, split_pitch=60, hysteresis=4)
-    rh = enforce_hand_span(rh, max_span=12, keep_top=True)
-    lh = enforce_hand_span(lh, max_span=12, keep_top=False)
+    rh_raw, lh_raw = split_hands(shifted, split_pitch=60, hysteresis=4)
+    rh_spanned = _dedupe_same_pitch_overlaps(
+        enforce_hand_span(rh_raw, max_span=12, keep_top=True), min_gap_sec=0.025
+    )
+    lh_spanned = _dedupe_same_pitch_overlaps(
+        enforce_hand_span(lh_raw, max_span=12, keep_top=False), min_gap_sec=0.025
+    )
 
-    total_notes = len(rh) + len(lh)
+    total_notes = len(rh_spanned) + len(lh_spanned)
     density = total_notes / clip_dur
     if total_notes < 60 or density < 1.2:
         raise RuntimeError(
@@ -3117,18 +3418,43 @@ def _build_transkun_arrangement(
             "skipping solo piano result."
         )
 
+    # Tag voice roles while preserving 100% of transkun's native pianist velocities/timings.
     lead_only: list[NoteEvent] = []
     melody_keys: set[tuple[int, int]] = set()
-    for cl in group_onset_clusters(rh, tolerance_sec=0.032):
-        top = max(cl, key=lambda n: n.pitch)
+    rh: list[NoteEvent] = []
+    for cl in group_onset_clusters(rh_spanned, tolerance_sec=0.032):
+        ordered_cl = sorted(cl, key=lambda n: n.pitch)
+        top = ordered_cl[-1].model_copy(update={"hand": "RH", "voice": "vocal_lead"})
+        rh.append(top)
         lead_only.append(top)
         melody_keys.add(_note_key(top))
-    accomp = [*lh, *[n for n in rh if _note_key(n) not in melody_keys]]
+        for inner in ordered_cl[:-1]:
+            rh.append(inner.model_copy(update={"hand": "RH", "voice": "rh_harmony"}))
+    rh.sort(key=lambda n: (n.start, n.pitch))
+
+    lh = [
+        n.model_copy(update={"hand": "LH", "voice": "lh_bass" if n.pitch < 48 else "lh_accomp"})
+        for n in lh_spanned
+    ]
+    accomp = [*lh, *[n for n in rh if n.voice != "vocal_lead"]]
+
+    assert all(21 <= n.pitch <= 108 for n in (*rh, *lh)), "Out-of-range pitch emitted in transkun!"
+    max_rh_span = max(
+        (max(n.pitch for n in c) - min(n.pitch for n in c) for c in group_onset_clusters(rh)),
+        default=0,
+    )
+    max_lh_span = max(
+        (max(n.pitch for n in c) - min(n.pitch for n in c) for c in group_onset_clusters(lh)),
+        default=0,
+    )
+    assert max_rh_span <= 12 and max_lh_span <= 12, (
+        f"Transkun span violated: RH={max_rh_span}, LH={max_lh_span}"
+    )
 
     arr = PianoArrangement(
         metadata=SongMetadata(title=title, artist=f"{artist} (transkun v2)", source=source_url),
         tempo_bpm=round(float(bpm), 1),
-        time_signature="4/4",
+        time_signature=f"{bpb}/4",
         key_signature=key_est.key_signature,
         rh_notes=rh,
         lh_notes=lh,
@@ -3141,6 +3467,8 @@ def _build_transkun_arrangement(
         "lh_notes": len(lh),
         "final_notes": len(rh) + len(lh),
         "pedal_events": len(pedals),
+        "max_rh_span": max_rh_span,
+        "max_lh_span": max_lh_span,
     }
     return arr, lead_only, accomp, lead_only, melody_keys, set(), stats
 
@@ -3952,7 +4280,7 @@ def _render_bundle(
     double_key_set: set[tuple[int, int]],
     target_lead_db: float,
     media_dir: Path,
-    video_preset: str = "obsidian-gold",
+    video_preset: str = DEFAULT_VIDEO_PRESET,
     video_backend: str = "auto",
     on_stage: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
@@ -4019,15 +4347,16 @@ def _render_bundle(
         if rms_wav < 0.002:
             raise RuntimeError(f"Master audio appears silent: rms={rms_wav}")
 
-        encode_audio(master_wav, mp3_path, bitrate="192k")
+        encode_audio(master_wav, mp3_path, bitrate=MP3_BITRATE)
         mp3_rms_db, mp3_pk_db, mp3_tp_db = _measure_encoded_audio_stats(mp3_path)
         if mp3_tp_db > MAX_DECODED_TP_DB:
             trim_db = (MAX_DECODED_TP_DB - 0.15) - mp3_tp_db
+            wav_subtype = sf.info(str(master_wav)).subtype or "PCM_16"
             wav_data, sr = sf.read(str(master_wav), dtype="float32", always_2d=True)
             wav_data *= 10.0 ** (trim_db / 20.0)
-            sf.write(str(master_wav), wav_data, sr, subtype="PCM_16")
+            sf.write(str(master_wav), wav_data, sr, subtype=wav_subtype)
             tp_wav_db += trim_db
-            encode_audio(master_wav, mp3_path, bitrate="192k")
+            encode_audio(master_wav, mp3_path, bitrate=MP3_BITRATE)
             mp3_rms_db, mp3_pk_db, mp3_tp_db = _measure_encoded_audio_stats(mp3_path)
 
         if on_stage:
@@ -4208,7 +4537,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--video-preset",
-        default="obsidian-gold",
+        default=DEFAULT_VIDEO_PRESET,
         choices=("obsidian-gold", "aurora-embers", "nocturne-amber"),
         help="Visual preset for the ModernGL HDR piano video renderer.",
     )
@@ -4325,9 +4654,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 description = (
                     f"Vocal-forward grand piano arrangement built from {origin_label} "
-                    f"({arr_stats['score_kind']} score, soprano melody vel 102–124 above "
-                    f"hushed accompaniment vel 40–68, max_span=12, CC64 sustain pedaling), "
-                    f"rendered as separate EQ/reverb stems with highlighted champagne-gold vocal ribbons."
+                    f"({arr_stats['score_kind']} score, cantabile soprano melody vel 88–114 above "
+                    f"warm accompaniment vel 40–76, max_span=12, CC64 sustain pedaling), "
+                    f"rendered on studio concert grand piano with highlighted melody ribbons."
                 )
                 target_lead_db = TARGET_VOCAL_LEAD_DB_SHEET
                 style = ArrangementStyle.BALLAD
@@ -4432,15 +4761,21 @@ def main(argv: list[str] | None = None) -> int:
                         "channel": found_artist,
                         "score": None,
                     }
-                    matched_display = _truncate_display(
-                        str(source_match.get("title") or found_title), 60
-                    )
-                    title = req.song_title.strip() or found_title
+                    matched_title_raw = str(source_match.get("title") or found_title)
+                    matched_display = _truncate_display(matched_title_raw, 60)
+                    title = req.song_title.strip() or title_hint or _strip_query_noise(found_title)
                     artist = artist_hint or found_artist
 
-                    if _detect_solo_piano_request(req.notes) or _title_looks_like_solo_piano(
-                        found_title
-                    ):
+                    is_solo_piano_audio = (
+                        _detect_solo_piano_request(req.notes)
+                        or _title_looks_like_solo_piano(matched_title_raw)
+                        or _title_looks_like_solo_piano(found_title)
+                        or (
+                            not _detect_full_band_request(req.notes)
+                            and _title_looks_like_solo_piano(req.query)
+                        )
+                    )
+                    if is_solo_piano_audio:
                         source_kind = "solo_piano_transcription"
                         _safe_update_request(
                             req.request_id,

@@ -124,7 +124,7 @@ def extract_audio(
         cmd.extend(["-ac", "1"])
     cmd.append(str(output_wav))
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()[-600:]}")
     return output_wav

@@ -111,7 +111,7 @@ def _is_piano_part(part) -> bool:
     if inst is not None and isinstance(inst, (instrument.Piano, instrument.KeyboardInstrument)):
         return True
     name = (getattr(part, "partName", None) or "").lower()
-    return any(tok in name for tok in ("piano", "klavier", "keyboard"))
+    return any(tok in name for tok in ("piano", "klavier", "keyboard", "right hand", "left hand"))
 
 
 def classify_score(score) -> ScoreKind:
@@ -139,10 +139,16 @@ def classify_score(score) -> ScoreKind:
 
 def _extract_notes_from_part(part, tempo_bpm: float, hand: Literal["RH", "LH"]) -> list[NoteEvent]:
     from music21 import chord as m21_chord
+    from music21 import harmony
     from music21 import note as m21_note
 
+    try:
+        flat_stream = part.stripTies(inPlace=False).flatten()
+    except Exception:
+        flat_stream = part.flatten()
+
     events: list[NoteEvent] = []
-    for elem in part.flatten().notes:
+    for elem in flat_stream.notes:
         q_start = float(elem.offset)
         q_dur = max(0.0625, float(elem.duration.quarterLength))
         start = _quarter_to_seconds(q_start, tempo_bpm)
@@ -162,8 +168,6 @@ def _extract_notes_from_part(part, tempo_bpm: float, hand: Literal["RH", "LH"]) 
             )
         elif isinstance(elem, m21_chord.Chord):
             # Skip ChordSymbol objects because they inherit from Chord in music21.
-            from music21 import harmony
-
             if isinstance(elem, harmony.ChordSymbol):
                 continue
             for p in elem.pitches:
@@ -214,25 +218,27 @@ def _extract_chords(score, tempo_bpm: float, fallback_end: float) -> list[ChordE
     return chords
 
 
+def _format_m21_key(k) -> str:
+    tonic_name = str(k.tonic.name).replace("-", "b")
+    return f"{tonic_name}{'m' if k.mode == 'minor' else ''}"
+
+
 def _extract_key_signature(score) -> str:
     from music21 import key as m21_key
 
     ks_list = list(score.flatten().getElementsByClass(m21_key.Key))
     if ks_list:
-        k = ks_list[0]
-        return f"{k.tonic.name}{'m' if k.mode == 'minor' else ''}"
+        return _format_m21_key(ks_list[0])
 
     ks_sigs = list(score.flatten().getElementsByClass(m21_key.KeySignature))
     if ks_sigs:
         try:
-            k = ks_sigs[0].asKey()
-            return f"{k.tonic.name}{'m' if k.mode == 'minor' else ''}"
+            return _format_m21_key(ks_sigs[0].asKey())
         except Exception:
             pass
 
     try:
-        k = score.analyze("key")
-        return f"{k.tonic.name}{'m' if k.mode == 'minor' else ''}"
+        return _format_m21_key(score.analyze("key"))
     except Exception:
         return "C"
 
@@ -279,8 +285,19 @@ def load_symbolic_score(path: Path) -> ParsedScore:
         rh_notes = [n for n in all_notes if n.pitch >= 60]
         lh_notes = [n.model_copy(update={"hand": "LH"}) for n in all_notes if n.pitch < 60]
     elif kind == "piano" and len(parts) == 2:
-        rh_notes = _extract_notes_from_part(parts[0], tempo_bpm, hand="RH")
-        lh_notes = _extract_notes_from_part(parts[1], tempo_bpm, hand="LH")
+        p0_notes = _extract_notes_from_part(parts[0], tempo_bpm, hand="RH")
+        p1_notes = _extract_notes_from_part(parts[1], tempo_bpm, hand="LH")
+        # Auto-orient if a piano export placed the bass staff before the treble staff.
+        if p0_notes and p1_notes:
+            mean_p0 = sum(n.pitch for n in p0_notes) / float(len(p0_notes))
+            mean_p1 = sum(n.pitch for n in p1_notes) / float(len(p1_notes))
+            if mean_p0 + 5.0 < mean_p1:
+                rh_notes = [n.model_copy(update={"hand": "RH"}) for n in p1_notes]
+                lh_notes = [n.model_copy(update={"hand": "LH"}) for n in p0_notes]
+            else:
+                rh_notes, lh_notes = p0_notes, p1_notes
+        else:
+            rh_notes, lh_notes = p0_notes, p1_notes
         all_notes = sorted([*rh_notes, *lh_notes], key=lambda n: (n.start, n.pitch))
         melody_notes = list(rh_notes)
     else:

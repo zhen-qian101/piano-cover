@@ -64,26 +64,27 @@ def _populate_hand_part(
     notes: list[NoteEvent],
     tempo_bpm: float,
     min_quarter: float = 0.25,
+    bar_quarter: float = 4.0,
 ) -> None:
     from music21 import note as m21_note
-    from music21 import stream as m21_stream
 
     if not notes:
-        part.append(m21_note.Rest(quarterLength=4.0))
-        return
-
-    vocal_notes = [n for n in notes if n.voice == "vocal_lead"]
-    other_notes = [n for n in notes if n.voice != "vocal_lead"]
-    if vocal_notes and other_notes:
-        v1 = m21_stream.Voice(id="1")
-        v2 = m21_stream.Voice(id="2")
-        _populate_voice_notes(v1, vocal_notes, tempo_bpm, min_quarter, stem_direction="up")
-        _populate_voice_notes(v2, other_notes, tempo_bpm, min_quarter, stem_direction="down")
-        part.insert(0.0, v1)
-        part.insert(0.0, v2)
+        part.append(m21_note.Rest(quarterLength=bar_quarter))
         return
 
     _populate_voice_notes(part, notes, tempo_bpm, min_quarter)
+
+
+def _pad_part_measures(part, target_measures: int, meas_q: float) -> None:
+    """Append full-measure rests so RH and LH staves always have identical measure counts."""
+    from music21 import note as m21_note
+    from music21 import stream as m21_stream
+
+    cur = len(list(part.getElementsByClass(m21_stream.Measure)))
+    for m_num in range(cur + 1, target_measures + 1):
+        pad_m = m21_stream.Measure(number=m_num)
+        pad_m.append(m21_note.Rest(quarterLength=meas_q))
+        part.append(pad_m)
 
 
 def _build_two_voice_measures(
@@ -99,6 +100,9 @@ def _build_two_voice_measures(
     from music21 import meter as m21_meter
     from music21 import note as m21_note
     from music21 import stream as m21_stream
+
+    ts_obj = m21_meter.TimeSignature(ts_str)
+    meas_q = float(ts_obj.barDuration.quarterLength)
 
     p1 = m21_stream.Part()
     p2 = m21_stream.Part()
@@ -117,7 +121,7 @@ def _build_two_voice_measures(
 
     m1s = list(p1.getElementsByClass(m21_stream.Measure))
     m2s = list(p2.getElementsByClass(m21_stream.Measure))
-    n_measures = max(len(m1s), len(m2s))
+    n_measures = max(len(m1s), len(m2s), 1)
     measures: list = []
     for idx in range(n_measures):
         meas = m21_stream.Measure(number=idx + 1)
@@ -126,12 +130,18 @@ def _build_two_voice_measures(
                 meas.insert(0.0, el)
         v1 = m21_stream.Voice(id="1")
         v2 = m21_stream.Voice(id="2")
-        if idx < len(m1s):
-            for el in list(m1s[idx].notesAndRests):
+        v1_els = list(m1s[idx].notesAndRests) if idx < len(m1s) else []
+        v2_els = list(m2s[idx].notesAndRests) if idx < len(m2s) else []
+        if v1_els:
+            for el in v1_els:
                 v1.insert(float(el.offset), el)
-        if idx < len(m2s):
-            for el in list(m2s[idx].notesAndRests):
+        else:
+            v1.insert(0.0, m21_note.Rest(quarterLength=meas_q))
+        if v2_els:
+            for el in v2_els:
                 v2.insert(float(el.offset), el)
+        else:
+            v2.insert(0.0, m21_note.Rest(quarterLength=meas_q))
         meas.insert(0.0, v1)
         meas.insert(0.0, v2)
         measures.append(meas)
@@ -149,10 +159,25 @@ def arrangement_to_music21_score(arrangement: PianoArrangement):
     md.composer = arrangement.metadata.artist
     score.metadata = md
 
-    ts_str = arrangement.time_signature or "4/4"
+    raw_ts = (arrangement.time_signature or "4/4").strip()
+    try:
+        ts_obj = meter.TimeSignature(raw_ts)
+        ts_str = raw_ts
+    except Exception:
+        ts_str = "4/4"
+        ts_obj = meter.TimeSignature(ts_str)
+    meas_q = max(0.5, float(ts_obj.barDuration.quarterLength))
+
     ks_str = (arrangement.key_signature or "C").strip()
-    is_minor = ks_str.endswith("m") and not ks_str.lower().endswith("maj")
-    tonic = ks_str[:-1] if is_minor else ks_str
+    is_minor = ks_str.lower().endswith("minor") or (
+        ks_str.endswith("m") and not ks_str.lower().endswith("maj")
+    )
+    if ks_str.lower().endswith(("minor", "major")):
+        tonic = ks_str[:-5].strip()
+    elif is_minor:
+        tonic = ks_str[:-1].strip()
+    else:
+        tonic = ks_str
     try:
         ks_obj = key.Key(tonic, "minor" if is_minor else "major")
     except Exception:
@@ -171,13 +196,13 @@ def arrangement_to_music21_score(arrangement: PianoArrangement):
     lh_part.insert(0.0, clef.BassClef())
     lh_part.insert(0.0, meter.TimeSignature(ts_str))
     lh_part.insert(0.0, key.Key(ks_obj.tonic.name, ks_obj.mode))
-    _populate_hand_part(lh_part, arrangement.lh_notes, arrangement.tempo_bpm)
+    _populate_hand_part(lh_part, arrangement.lh_notes, arrangement.tempo_bpm, bar_quarter=meas_q)
 
     if use_two_voice_rh:
         # Estimate combined duration across both RH voices and LH before building measures.
         q_per_sec = max(20.0, arrangement.tempo_bpm) / 60.0
         rh_max_q = max((n.end * q_per_sec for n in arrangement.rh_notes), default=0.0)
-        max_q = max(rh_max_q, float(lh_part.highestTime), 4.0)
+        max_q = max(rh_max_q, float(lh_part.highestTime), meas_q)
         if float(lh_part.highestTime) < max_q - 1e-6:
             lh_part.insert(
                 float(lh_part.highestTime),
@@ -187,8 +212,6 @@ def arrangement_to_music21_score(arrangement: PianoArrangement):
         lh_part.makeTies(inPlace=True)
         n_lh_meas = len(list(lh_part.getElementsByClass(stream.Measure)))
         # Match measure ceiling cleanly using whole measures.
-        ts_obj = meter.TimeSignature(ts_str)
-        meas_q = float(ts_obj.barDuration.quarterLength)
         rh_header = [
             instrument.Piano(),
             clef.TrebleClef(),
@@ -204,18 +227,19 @@ def arrangement_to_music21_score(arrangement: PianoArrangement):
             rh_part.append(meas)
         n_rh_meas = len(rh_measures)
         if n_lh_meas < n_rh_meas:
-            for m_num in range(n_lh_meas + 1, n_rh_meas + 1):
-                pad_m = stream.Measure(number=m_num)
-                pad_m.append(m21_note.Rest(quarterLength=meas_q))
-                lh_part.append(pad_m)
+            _pad_part_measures(lh_part, n_rh_meas, meas_q)
+        elif n_rh_meas < n_lh_meas:
+            _pad_part_measures(rh_part, n_lh_meas, meas_q)
     else:
         rh_part.insert(0.0, instrument.Piano())
         rh_part.insert(0.0, clef.TrebleClef())
         rh_part.insert(0.0, meter.TimeSignature(ts_str))
         rh_part.insert(0.0, key.Key(ks_obj.tonic.name, ks_obj.mode))
         rh_part.insert(0.0, tempo.MetronomeMark(number=round(float(arrangement.tempo_bpm), 1)))
-        _populate_hand_part(rh_part, arrangement.rh_notes, arrangement.tempo_bpm)
-        max_q = max(float(rh_part.highestTime), float(lh_part.highestTime), 4.0)
+        _populate_hand_part(
+            rh_part, arrangement.rh_notes, arrangement.tempo_bpm, bar_quarter=meas_q
+        )
+        max_q = max(float(rh_part.highestTime), float(lh_part.highestTime), meas_q)
         for part in (rh_part, lh_part):
             if float(part.highestTime) < max_q - 1e-6:
                 part.insert(
@@ -226,6 +250,12 @@ def arrangement_to_music21_score(arrangement: PianoArrangement):
         lh_part.makeMeasures(inPlace=True)
         rh_part.makeTies(inPlace=True)
         lh_part.makeTies(inPlace=True)
+        n_rh_meas = len(list(rh_part.getElementsByClass(stream.Measure)))
+        n_lh_meas = len(list(lh_part.getElementsByClass(stream.Measure)))
+        if n_rh_meas != n_lh_meas:
+            target_m = max(n_rh_meas, n_lh_meas)
+            _pad_part_measures(rh_part, target_m, meas_q)
+            _pad_part_measures(lh_part, target_m, meas_q)
 
     score.insert(0.0, rh_part)
     score.insert(0.0, lh_part)

@@ -45,11 +45,18 @@ def rasterize_pdf(
             page_count = min(page_count, max_pages)
         for idx in range(page_count):
             page = doc[idx]
-            bitmap = page.render(scale=scale)
-            pil_image = bitmap.to_pil()
-            out_path = output_dir / f"{pdf_path.stem}_page_{idx + 1:03d}.png"
-            pil_image.save(out_path)
-            image_paths.append(out_path)
+            bitmap = None
+            try:
+                bitmap = page.render(scale=scale)
+                pil_image = bitmap.to_pil()
+                out_path = output_dir / f"{pdf_path.stem}_page_{idx + 1:03d}.png"
+                pil_image.save(out_path)
+                image_paths.append(out_path)
+            finally:
+                if bitmap is not None and hasattr(bitmap, "close"):
+                    bitmap.close()
+                if hasattr(page, "close"):
+                    page.close()
     finally:
         doc.close()
     return image_paths
@@ -64,7 +71,7 @@ def _run_homr(image_paths: list[Path], output_dir: Path) -> Path:
         )
 
     cmd = [homr_cli, *(str(p) for p in image_paths)]
-    proc = subprocess.run(cmd, cwd=str(output_dir), capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=str(output_dir), capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
         raise RuntimeError(f"homr failed ({proc.returncode}): {proc.stderr.strip()[-600:]}")
 
@@ -99,7 +106,7 @@ def _run_audiveris(input_path: Path, output_dir: Path) -> Path:
         )
 
     cmd = [audiveris_cli, "-batch", "-export", "-output", str(output_dir), str(input_path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
         raise RuntimeError(f"Audiveris failed ({proc.returncode}): {proc.stderr.strip()[-600:]}")
 
@@ -140,11 +147,16 @@ def run_omr(
             )
 
     if chosen == "homr":
-        images = (
-            rasterize_pdf(input_path, output_dir / "pages", max_pages=max_pages)
-            if input_path.suffix.lower() == ".pdf"
-            else [input_path]
-        )
+        if input_path.suffix.lower() == ".pdf":
+            images = rasterize_pdf(input_path, output_dir / "pages", max_pages=max_pages)
+        else:
+            # Stage a local copy inside output_dir so homr never scribbles into the caller's folder.
+            pages_dir = output_dir / "pages"
+            pages_dir.mkdir(parents=True, exist_ok=True)
+            staged = pages_dir / input_path.name
+            if input_path.resolve() != staged.resolve():
+                shutil.copy2(input_path, staged)
+            images = [staged]
         return _run_homr(images, output_dir)
 
     if chosen == "audiveris":

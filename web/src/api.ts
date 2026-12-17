@@ -65,51 +65,71 @@ export function getRequestProgress(req: CoverRequest): RequestProgress {
     return { percent: 10, stepIndex: 0, isActive: true, isFailed: false, isDone: false };
   }
   if (req.status === "claimed") {
-    return { percent: 18, stepIndex: 1, isActive: true, isFailed: false, isDone: false };
+    return { percent: 16, stepIndex: 1, isActive: true, isFailed: false, isDone: false };
   }
   if (req.status === "searching_sheet") {
-    return { percent: 28, stepIndex: 1, isActive: true, isFailed: false, isDone: false };
+    return { percent: 24, stepIndex: 1, isActive: true, isFailed: false, isDone: false };
   }
   if (req.status === "uploading") {
     return { percent: 95, stepIndex: 3, isActive: true, isFailed: false, isDone: false };
   }
 
-  // Refine `converting` percent from the live stage_message milestone.
-  const msg = (req.stage_message ?? "").toLowerCase();
-  let percent = 58;
-  if (msg.includes("sheet") || msg.includes("engrav") || msg.includes("svg") || msg.includes("pdf")) {
-    percent = 91;
-  } else if (msg.includes("video") || msg.includes("mp4")) {
-    percent = 86;
-  } else if (msg.includes("omr") || msg.includes("homr")) {
-    percent = 44;
-  } else if (msg.includes("solo piano")) {
-    if (msg.includes("search") || msg.includes("fetch") || msg.includes("download")) {
-      percent = 42;
-    } else {
-      percent = 68;
-    }
-  } else if (msg.includes("audio") || msg.includes("synth") || msg.includes("piano")) {
-    if (msg.includes("fetch") || msg.includes("download")) {
-      percent = 36;
-    } else if (msg.includes("pop2piano") || msg.includes("transkun") || msg.includes("arrang")) {
-      percent = 72;
-    } else {
-      percent = 80;
-    }
-  } else if (msg.includes("pop2piano") || msg.includes("transkun") || msg.includes("arrang")) {
-    percent = 72;
-  } else if (
-    msg.includes("beat") ||
-    msg.includes("vocal") ||
-    msg.includes("melody") ||
-    msg.includes("f0")
-  ) {
-    percent = 60;
-  } else if (msg.includes("demucs") || msg.includes("separat") || msg.includes("stem")) {
-    percent = 48;
-  } else if (msg.includes("fetch") || msg.includes("download")) {
+  // Map every live `converting` stage_message milestone from fulfill_request.py strictly
+  // monotonically (checked by stage prefix/intent first so song titles with "Sheet"/"Video"
+  // never hijack the bar).
+  const msg = (req.stage_message ?? "").trim().toLowerCase();
+  let percent = 56;
+  if (msg.startsWith("searching for solo piano")) {
+    percent = 30;
+  } else if (msg.startsWith("fetching ") || msg.startsWith("downloading ")) {
     percent = 36;
+  } else if (msg.startsWith("recognizing ") || msg.includes("omr") || msg.includes("homr")) {
+    percent = 40;
+  } else if (
+    msg.startsWith("separating ") ||
+    msg.includes("roformer") ||
+    msg.includes("demucs")
+  ) {
+    percent = 44;
+  } else if (msg.startsWith("tracking ")) {
+    percent = 50;
+  } else if (msg.startsWith("aligning ") || msg.includes("lyric") || msg.includes("syllable")) {
+    percent = 54;
+  } else if (
+    msg.startsWith("transcribing ") ||
+    msg.includes("transkun") ||
+    msg.includes("swiftf0") ||
+    msg.includes("torchfcpe")
+  ) {
+    percent = 58;
+  } else if (
+    msg.startsWith("arranging ") ||
+    msg.startsWith("composing ") ||
+    msg.startsWith("generating ") ||
+    msg.includes("pop2piano")
+  ) {
+    percent = 65;
+  } else if (
+    msg.startsWith("blending ") ||
+    msg.includes("symupe") ||
+    msg.includes("pianoflow") ||
+    msg.includes("expressive")
+  ) {
+    percent = 70;
+  } else if (msg.startsWith("engraving ") || msg.includes("engrav") || msg.includes("svg")) {
+    percent = 74;
+  } else if (
+    msg.startsWith("rendering stereo") ||
+    msg.includes("piano audio") ||
+    msg.includes("synth")
+  ) {
+    percent = 80;
+  } else if (
+    msg.startsWith("rendering glowing") ||
+    msg.includes("piano video") ||
+    msg.includes("mp4")
+  ) {
+    percent = 88;
   }
   return { percent, stepIndex: 2, isActive: true, isFailed: false, isDone: false };
 }
@@ -410,6 +430,130 @@ function isValidPreviewCandidate(value: unknown): value is SearchPreviewCandidat
   );
 }
 
+function selectClientItunesCountry(query: string): "JP" | "KR" | "TW" | "US" {
+  if (/[\u3040-\u30ff]/.test(query)) return "JP";
+  if (/[\uac00-\ud7af]/.test(query)) return "KR";
+  if (/[\u4e00-\u9fff]/.test(query)) return "TW";
+  return "US";
+}
+
+function normPreviewKey(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[\s\-–—_'"’“”.,!?()[\]{}【】（）]/g, "");
+}
+
+function previewTokens(text: string): string[] {
+  const low = text.toLowerCase();
+  const tokens: string[] = [];
+  for (const w of low.match(/[a-z0-9]+/g) ?? []) {
+    if (w.length >= 2) tokens.push(w);
+  }
+  for (const run of low.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g) ?? []) {
+    if (run.length <= 2) {
+      tokens.push(run);
+    } else {
+      for (let i = 0; i < run.length - 1; i += 1) {
+        tokens.push(run.slice(i, i + 2));
+      }
+    }
+  }
+  return Array.from(new Set(tokens));
+}
+
+const CLIENT_KARAOKE_PENALTY_RE =
+  /(?:[+-]?\d+\s*key\b|原曲歌手|karaoke|8-?bit|noteblock|instrumental|backing\s+track|カラオケ|伴奏)/i;
+
+async function fetchClientItunesFallback(cleanQ: string): Promise<SearchPreviewCandidate[]> {
+  const country = selectClientItunesCountry(cleanQ);
+  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&country=${country}&entity=song&limit=5`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 3500);
+  try {
+    const res = await fetch(url, { mode: "cors", signal: controller.signal });
+    if (!res.ok) return [];
+    const data: unknown = await res.json();
+    const results =
+      data && typeof data === "object" && Array.isArray((data as Record<string, unknown>).results)
+        ? ((data as Record<string, unknown>).results as unknown[])
+        : [];
+    const out: SearchPreviewCandidate[] = [];
+    for (const raw of results) {
+      if (!raw || typeof raw !== "object") continue;
+      const rec = raw as Record<string, unknown>;
+      const title = typeof rec.trackName === "string" ? rec.trackName.trim() : "";
+      const artist = typeof rec.artistName === "string" ? rec.artistName.trim() : "";
+      const extUrl = typeof rec.trackViewUrl === "string" ? sanitizeUrl(rec.trackViewUrl) : "";
+      if (!title || !artist || !extUrl) continue;
+      const album = typeof rec.collectionName === "string" ? rec.collectionName.trim() : "";
+      const durMs = typeof rec.trackTimeMillis === "number" ? rec.trackTimeMillis : 0;
+      const trackId = rec.trackId !== undefined ? String(rec.trackId) : `${title}-${artist}`;
+      out.push({
+        id: `itunes:${trackId}`,
+        kind: "song",
+        source: "iTunes",
+        title,
+        artist,
+        subtitle: album || undefined,
+        suggested_query: `${title} — ${artist}`,
+        external_url: extUrl,
+        duration_sec: durMs > 0 ? Math.round(durMs / 1000) : undefined,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function mergePreviewCandidates(
+  cleanQ: string,
+  serverCandidates: SearchPreviewCandidate[],
+  extraSongs: SearchPreviewCandidate[],
+): SearchPreviewCandidate[] {
+  if (extraSongs.length === 0) return serverCandidates;
+  const urlItems = serverCandidates.filter((c) => c.kind === "youtube_url" || c.kind === "sheet_url");
+  const catalogItems = serverCandidates.filter((c) => c.kind === "sheet_catalog");
+  const allSongs = [...extraSongs, ...serverCandidates.filter((c) => c.kind === "song")];
+
+  const qLow = cleanQ.toLowerCase();
+  const qTokens = previewTokens(cleanQ);
+  const seen = new Set<string>();
+  const scored: Array<{ score: number; item: SearchPreviewCandidate }> = [];
+
+  for (const item of allSongs) {
+    const key = `${normPreviewKey(item.title)}::${normPreviewKey(item.artist)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const tLow = item.title.toLowerCase();
+    const hay = `${tLow} ${item.artist.toLowerCase()}`;
+    let score = 0;
+    if (qLow === tLow || qLow.startsWith(`${tLow} `) || qLow.includes(` ${tLow}`)) {
+      score += 4;
+    }
+    if (tLow.length >= 2 && qLow.includes(tLow)) {
+      score += 3;
+    }
+    for (const tok of qTokens) {
+      if (hay.includes(tok)) score += 1;
+    }
+    if (CLIENT_KARAOKE_PENALTY_RE.test(hay)) {
+      score -= 3;
+    }
+    if (item.source === "iTunes") score += 0.2;
+    scored.push({ score, item });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return [...urlItems, ...scored.slice(0, 4).map((s) => s.item), ...catalogItems.slice(0, 2)].slice(
+    0,
+    8,
+  );
+}
+
 export async function previewCoverRequest(payload: {
   query?: string;
   source_url?: string;
@@ -431,9 +575,21 @@ export async function previewCoverRequest(payload: {
   const data: unknown = await response.json();
   const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
   const rawCandidates = Array.isArray(obj?.candidates) ? obj.candidates : [];
+  const serverQuery = typeof obj?.query === "string" ? obj.query : "";
+  let candidates = rawCandidates.filter(isValidPreviewCandidate);
+
+  // Apple's iTunes Search API frequently throttles Cloudflare Workers shared edge IPs,
+  // while explicitly serving Access-Control-Allow-Origin: * for direct browser lookups.
+  if (serverQuery.length >= 2 && !candidates.some((c) => c.source === "iTunes")) {
+    const clientItunes = await fetchClientItunesFallback(serverQuery);
+    if (clientItunes.length > 0) {
+      candidates = mergePreviewCandidates(serverQuery, candidates, clientItunes);
+    }
+  }
+
   return {
-    query: typeof obj?.query === "string" ? obj.query : "",
-    candidates: rawCandidates.filter(isValidPreviewCandidate),
+    query: serverQuery,
+    candidates,
     youtube_search_url:
       typeof obj?.youtube_search_url === "string" ? sanitizeUrl(obj.youtube_search_url) : "",
   };

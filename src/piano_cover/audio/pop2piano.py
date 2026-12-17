@@ -8,6 +8,7 @@ and optional `beat_this` so `sweetcocoa/pop2piano` runs natively on Python 3.12.
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 from typing import Any
 
@@ -255,12 +256,17 @@ def generate_pop2piano_midi(
     tokenizer = Pop2PianoTokenizer.from_pretrained(model_id)
     model = Pop2PianoForConditionalGeneration.from_pretrained(model_id).to(target_device)
     model.eval()
-
-    with torch.inference_mode():
-        token_ids = model.generate(
-            input_features=features["input_features"].to(target_device),
-            composer=resolved_composer,
-        )
+    try:
+        with torch.inference_mode():
+            token_ids = model.generate(
+                input_features=features["input_features"].to(target_device),
+                composer=resolved_composer,
+            )
+    finally:
+        del model
+        gc.collect()
+        if target_device == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     decoded = tokenizer.batch_decode(
         token_ids=token_ids.cpu(),

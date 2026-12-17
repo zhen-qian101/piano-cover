@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 import librosa
+import numpy as np
 import soundfile as sf
 
 from piano_cover.ingest.media import resolve_ffmpeg
@@ -96,6 +98,27 @@ def _extract_new_stem_tag(path: Path, input_stem: str) -> str:
     return name.lower()
 
 
+def _release_separator(sep: object | None) -> None:
+    """Explicitly drop RoFormer model weights and free GPU VRAM between stages."""
+    if sep is not None and hasattr(sep, "model_instance"):
+        with suppress(Exception):
+            sep.model_instance = None
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _wav_rms(path: Path) -> float:
+    try:
+        data, _sr = sf.read(str(path), dtype="float32", always_2d=True)
+        if data.size == 0:
+            return 0.0
+        return float(np.sqrt(np.mean(data**2)))
+    except Exception:
+        return 0.0
+
+
 def _separate_audio_separator(
     audio_path: Path,
     output_dir: Path,
@@ -105,15 +128,19 @@ def _separate_audio_separator(
 
     model_dir = Path(model_file_dir) if model_file_dir else DEFAULT_SEP_MODEL_DIR
     model_dir.mkdir(parents=True, exist_ok=True)
-    with _ensure_ffmpeg_on_path():
-        sep = Separator(
-            output_dir=str(output_dir),
-            output_format="wav",
-            model_file_dir=str(model_dir),
-            use_autocast=True,
-        )
-        sep.load_model(model_filename=VOCAL_ROFORMER_MODEL)
-        files = [output_dir / Path(f).name for f in sep.separate(str(audio_path))]
+    sep = None
+    try:
+        with _ensure_ffmpeg_on_path():
+            sep = Separator(
+                output_dir=str(output_dir),
+                output_format="wav",
+                model_file_dir=str(model_dir),
+                use_autocast=True,
+            )
+            sep.load_model(model_filename=VOCAL_ROFORMER_MODEL)
+            files = [output_dir / Path(f).name for f in sep.separate(str(audio_path))]
+    finally:
+        _release_separator(sep)
     vocals = next(
         (p for p in files if "(vocals)" in _extract_new_stem_tag(p, audio_path.stem)),
         None,
@@ -139,14 +166,12 @@ def _separate_audio_separator(
     )
 
 
-def separate_lead_vocal_cascade(
+def separate_vocals_stage1(
     audio_path: Path,
     output_dir: Path,
-    use_karaoke: bool = True,
-    use_dereverb: bool = True,
     model_file_dir: Path | None = None,
-) -> SeparatedStems:
-    """Run 3-stage RoFormer cascade: BS-RoFormer -> Karaoke (lead) -> De-Reverb (bone-dry)."""
+) -> tuple[Path, Path | None]:
+    """Run Stage 1 BS-RoFormer vocal/instrumental separation and free VRAM immediately."""
     from audio_separator.separator import Separator
 
     audio_path = Path(audio_path)
@@ -157,15 +182,20 @@ def separate_lead_vocal_cascade(
 
     stage1_dir = output_dir / "stage1_vocals"
     stage1_dir.mkdir(parents=True, exist_ok=True)
-    with _ensure_ffmpeg_on_path():
-        sep1 = Separator(
-            output_dir=str(stage1_dir),
-            output_format="wav",
-            model_file_dir=str(model_dir),
-            use_autocast=True,
-        )
-        sep1.load_model(model_filename=VOCAL_ROFORMER_MODEL)
-        s1_files = [stage1_dir / Path(f).name for f in sep1.separate(str(audio_path))]
+    sep1 = None
+    try:
+        with _ensure_ffmpeg_on_path():
+            sep1 = Separator(
+                output_dir=str(stage1_dir),
+                output_format="wav",
+                model_file_dir=str(model_dir),
+                use_autocast=True,
+            )
+            sep1.load_model(model_filename=VOCAL_ROFORMER_MODEL)
+            s1_files = [stage1_dir / Path(f).name for f in sep1.separate(str(audio_path))]
+    finally:
+        _release_separator(sep1)
+
     raw_voc = next(
         (p for p in s1_files if "(vocals)" in _extract_new_stem_tag(p, audio_path.stem)),
         None,
@@ -185,20 +215,43 @@ def separate_lead_vocal_cascade(
     if raw_voc is None or not raw_voc.exists():
         raise RuntimeError(f"Stage 1 BS-RoFormer did not emit a vocals stem: {s1_files}")
 
-    # Copy to clean short names so subsequent stages never inherit long/duplicate `(Vocals)` tags.
+    # Move to clean short names so subsequent stages never inherit duplicate `(Vocals)` tags.
     vocals = output_dir / "stage1_vocals.wav"
-    shutil.copy2(raw_voc, vocals)
+    shutil.move(str(raw_voc), str(vocals))
     instr: Path | None = None
     if raw_inst is not None and raw_inst.exists():
         instr = output_dir / "stage1_instrumental.wav"
-        shutil.copy2(raw_inst, instr)
+        shutil.move(str(raw_inst), str(instr))
+    return vocals, instr
 
+
+def refine_lead_vocal_stem(
+    vocals_wav: Path,
+    output_dir: Path,
+    use_karaoke: bool = True,
+    use_dereverb: bool = True,
+    model_file_dir: Path | None = None,
+) -> tuple[Path, Path, Path | None, Path | None]:
+    """Run Stage 2 Karaoke + Stage 3 De-Reverb on a vocal stem (with energy-collapse guards).
+
+    Returns `(lead_vocals, dry_lead_vocals, backing_vocals, reverb_residual)`.
+    """
+    from audio_separator.separator import Separator
+
+    vocals = Path(vocals_wav)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model_dir = Path(model_file_dir) if model_file_dir else DEFAULT_SEP_MODEL_DIR
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    vocals_rms = _wav_rms(vocals)
     lead_vocals: Path = vocals
     backing_vocals: Path | None = None
     dry_lead_vocals: Path = vocals
     reverb_residual: Path | None = None
 
     if use_karaoke:
+        sep2 = None
         try:
             stage2_dir = output_dir / "stage2_karaoke"
             stage2_dir.mkdir(parents=True, exist_ok=True)
@@ -228,21 +281,32 @@ def separate_lead_vocal_cascade(
                 None,
             )
             if raw_lead is not None and raw_lead.exists():
-                lead_vocals = output_dir / "stage2_lead_vocals.wav"
-                shutil.copy2(raw_lead, lead_vocals)
-                dry_lead_vocals = lead_vocals
-                if raw_back is not None and raw_back.exists():
-                    backing_vocals = output_dir / "stage2_backing_vocals.wav"
-                    shutil.copy2(raw_back, backing_vocals)
+                lead_rms = _wav_rms(raw_lead)
+                if vocals_rms > 1e-4 and lead_rms < 0.15 * vocals_rms:
+                    print(
+                        f"[WARN] Stage 2 Karaoke collapsed vocal RMS ({lead_rms:.5f} vs "
+                        f"{vocals_rms:.5f}); keeping Stage 1 vocals."
+                    )
+                else:
+                    lead_vocals = output_dir / "stage2_lead_vocals.wav"
+                    shutil.move(str(raw_lead), str(lead_vocals))
+                    dry_lead_vocals = lead_vocals
+                    if raw_back is not None and raw_back.exists():
+                        backing_vocals = output_dir / "stage2_backing_vocals.wav"
+                        shutil.move(str(raw_back), str(backing_vocals))
             else:
                 print(
                     f"[WARN] Karaoke RoFormer output ambiguous ({s2_files}); keeping Stage 1 vocals."
                 )
         except Exception as exc:
             print(f"[WARN] Stage 2 Karaoke RoFormer failed ({exc}); keeping Stage 1 vocals.")
+        finally:
+            _release_separator(sep2)
 
     if use_dereverb:
+        sep3 = None
         try:
+            lead_rms = _wav_rms(lead_vocals)
             stage3_dir = output_dir / "stage3_dereverb"
             stage3_dir.mkdir(parents=True, exist_ok=True)
             with _ensure_ffmpeg_on_path():
@@ -274,18 +338,48 @@ def separate_lead_vocal_cascade(
                 None,
             )
             if raw_dry is not None and raw_dry.exists():
-                dry_lead_vocals = output_dir / "stage3_dry_lead.wav"
-                shutil.copy2(raw_dry, dry_lead_vocals)
-                if raw_rev is not None and raw_rev.exists():
-                    reverb_residual = output_dir / "stage3_reverb.wav"
-                    shutil.copy2(raw_rev, reverb_residual)
+                dry_rms = _wav_rms(raw_dry)
+                if lead_rms > 1e-4 and dry_rms < 0.12 * lead_rms:
+                    print(
+                        f"[WARN] Stage 3 De-reverb collapsed vocal RMS ({dry_rms:.5f} vs "
+                        f"{lead_rms:.5f}); keeping Stage 2 lead vocals."
+                    )
+                else:
+                    dry_lead_vocals = output_dir / "stage3_dry_lead.wav"
+                    shutil.move(str(raw_dry), str(dry_lead_vocals))
+                    if raw_rev is not None and raw_rev.exists():
+                        reverb_residual = output_dir / "stage3_reverb.wav"
+                        shutil.move(str(raw_rev), str(reverb_residual))
             else:
                 print(
                     f"[WARN] De-reverb RoFormer output ambiguous ({s3_files}); keeping lead vocals."
                 )
         except Exception as exc:
             print(f"[WARN] Stage 3 De-reverb RoFormer failed ({exc}); keeping lead vocals.")
+        finally:
+            _release_separator(sep3)
 
+    return lead_vocals, dry_lead_vocals, backing_vocals, reverb_residual
+
+
+def separate_lead_vocal_cascade(
+    audio_path: Path,
+    output_dir: Path,
+    use_karaoke: bool = True,
+    use_dereverb: bool = True,
+    model_file_dir: Path | None = None,
+) -> SeparatedStems:
+    """Run 3-stage RoFormer cascade: BS-RoFormer -> Karaoke (lead) -> De-Reverb (bone-dry)."""
+    vocals, instr = separate_vocals_stage1(
+        audio_path=audio_path, output_dir=output_dir, model_file_dir=model_file_dir
+    )
+    lead_vocals, dry_lead_vocals, backing_vocals, reverb_residual = refine_lead_vocal_stem(
+        vocals_wav=vocals,
+        output_dir=output_dir,
+        use_karaoke=use_karaoke,
+        use_dereverb=use_dereverb,
+        model_file_dir=model_file_dir,
+    )
     return SeparatedStems(
         backend="roformer-cascade",
         vocals=vocals,
@@ -303,7 +397,7 @@ def _separate_demucs(audio_path: Path, output_dir: Path) -> SeparatedStems:
     if not demucs_bin:
         raise RuntimeError('Demucs CLI not found. Install with: pip install -e ".[stems]"')
     cmd = [demucs_bin, "-n", "htdemucs_6s", "-o", str(output_dir), str(audio_path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=420)
     if proc.returncode != 0:
         raise RuntimeError(f"demucs failed ({proc.returncode}): {proc.stderr.strip()[-600:]}")
     stem_dir = output_dir / "htdemucs_6s" / audio_path.stem

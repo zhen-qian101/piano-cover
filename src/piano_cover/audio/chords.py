@@ -37,18 +37,15 @@ def _viterbi_decode(emissions: np.ndarray, self_transition_bonus: float = 0.25) 
     back = np.zeros((n_states, n_steps), dtype=np.int64)
     dp[:, 0] = emissions[:, 0]
 
+    state_idx = np.arange(n_states, dtype=np.int64)
     for t in range(1, n_steps):
         prev = dp[:, t - 1]
         best_other_idx = int(np.argmax(prev))
         best_other_val = float(prev[best_other_idx])
-        for s in range(n_states):
-            stay_val = float(prev[s]) + self_transition_bonus
-            if stay_val >= best_other_val:
-                dp[s, t] = stay_val + emissions[s, t]
-                back[s, t] = s
-            else:
-                dp[s, t] = best_other_val + emissions[s, t]
-                back[s, t] = best_other_idx
+        stay_vals = prev + self_transition_bonus
+        choose_stay = stay_vals >= best_other_val
+        dp[:, t] = np.where(choose_stay, stay_vals, best_other_val) + emissions[:, t]
+        back[:, t] = np.where(choose_stay, state_idx, best_other_idx)
 
     path = np.zeros(n_steps, dtype=np.int64)
     path[-1] = int(np.argmax(dp[:, -1]))

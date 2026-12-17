@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import math
 import subprocess
 from pathlib import Path
 
@@ -54,7 +56,7 @@ def render_pianoroll_video(
     mp4_path.parent.mkdir(parents=True, exist_ok=True)
 
     duration = max(1.0, arrangement.total_duration + 0.5)
-    total_frames = int(duration * fps)
+    total_frames = max(2, int(math.ceil(duration * fps)))
     kb_height = int(height * 0.2)
     roll_height = height - kb_height
     key_layout, _ = _build_keyboard_layout(width)
@@ -83,12 +85,15 @@ def render_pianoroll_video(
         "yuv420p",
         "-c:a",
         "aac",
+        "-movflags",
+        "+faststart",
         "-shortest",
         str(mp4_path),
     ]
 
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
+    render_failed = False
     try:
         for frame_idx in range(total_frames):
             t_now = frame_idx / float(fps)
@@ -138,9 +143,18 @@ def render_pianoroll_video(
                 draw.rectangle([x0, roll_height, x1, bk_bottom], fill=fill)
 
             proc.stdin.write(img.tobytes())
+    except Exception:
+        render_failed = True
+        raise
     finally:
-        proc.stdin.close()
+        with contextlib.suppress(Exception):
+            proc.stdin.close()
+        if render_failed:
+            with contextlib.suppress(Exception):
+                proc.terminate()
         stderr = proc.stderr.read().decode(errors="ignore") if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
         rc = proc.wait()
 
     if rc != 0:

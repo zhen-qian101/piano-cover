@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import librosa
 import numpy as np
+from scipy.ndimage import median_filter
 
 from piano_cover.models import NoteEvent, clamp_piano_pitch
 
@@ -86,6 +88,7 @@ def transcribe_melody_from_audio(
         return []
 
     # Try neural torchfcpe when available.
+    model = None
     try:
         import torch
         from torchfcpe import spawn_bundled_infer_model
@@ -95,7 +98,10 @@ def transcribe_melody_from_audio(
         y_16k = librosa.resample(y, orig_sr=sr, target_sr=sr_fcpe) if sr != sr_fcpe else y
         wav = torch.from_numpy(y_16k.astype(np.float32)).unsqueeze(0).unsqueeze(-1).to(device)
         model = spawn_bundled_infer_model(device=device)
-        f0 = model.infer(wav, sr=sr_fcpe, decoder_mode="local_argmax", f0_min=110.0, f0_max=1100.0)
+        with torch.inference_mode():
+            f0 = model.infer(
+                wav, sr=sr_fcpe, decoder_mode="local_argmax", f0_min=110.0, f0_max=1100.0
+            )
         f0_np = f0.squeeze().detach().cpu().numpy().astype(np.float64)
         frame_times = np.linspace(0.0, len(y_16k) / sr_fcpe, len(f0_np))
         voiced = f0_np > 50.0
@@ -104,6 +110,13 @@ def transcribe_melody_from_audio(
             return _soft_quantize(notes, beat_times)
     except Exception:
         pass
+    finally:
+        if model is not None:
+            del model
+            gc.collect()
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
 
     # Lightweight default fallback: librosa.pyin.
     f0_hz, voiced_flag, voiced_prob = librosa.pyin(
@@ -159,7 +172,7 @@ def _safe_same_pitch_gaps(notes: list[NoteEvent], min_gap_sec: float = 0.025) ->
                     )
         last_idx_by_pitch[cur.pitch] = len(out)
         out.append(cur)
-    return out
+    return sorted(out, key=lambda n: (n.start, n.pitch))
 
 
 def _count_octave_glitches(f0_hz: np.ndarray, voiced: np.ndarray) -> int:
@@ -179,10 +192,15 @@ def _count_octave_glitches(f0_hz: np.ndarray, voiced: np.ndarray) -> int:
 def extract_vocal_f0_consensus(
     audio_path: Path,
     hop_sec: float = 0.01,
+    audio_16k: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract octave-stable vocal F0 via SwiftF0 (+ optional torchfcpe consensus; pyin fallback)."""
-    audio_path = Path(audio_path)
-    y, sr = librosa.load(str(audio_path), sr=16000, mono=True)
+    sr = 16000
+    if audio_16k is not None:
+        y = np.asarray(audio_16k, dtype=np.float32)
+    else:
+        audio_path = Path(audio_path)
+        y, sr = librosa.load(str(audio_path), sr=16000, mono=True)
     dur_sec = max(hop_sec, len(y) / float(sr))
     times = np.arange(0.0, dur_sec, hop_sec, dtype=np.float64)
     n_frames = len(times)
@@ -213,21 +231,23 @@ def extract_vocal_f0_consensus(
         swift_conf = None
 
     fcpe_f0_hz: np.ndarray | None = None
+    fcpe_model = None
     try:
         import torch
         from torchfcpe import spawn_bundled_infer_model
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         wav = torch.from_numpy(y.astype(np.float32)).unsqueeze(0).unsqueeze(-1).to(device)
-        model = spawn_bundled_infer_model(device=device)
-        f0_t = model.infer(
-            wav,
-            sr=sr,
-            decoder_mode="local_argmax",
-            threshold=0.015,
-            f0_min=75.0,
-            f0_max=1100.0,
-        )
+        fcpe_model = spawn_bundled_infer_model(device=device)
+        with torch.inference_mode():
+            f0_t = fcpe_model.infer(
+                wav,
+                sr=sr,
+                decoder_mode="local_argmax",
+                threshold=0.015,
+                f0_min=75.0,
+                f0_max=1100.0,
+            )
         f_raw = f0_t.squeeze().detach().cpu().numpy().astype(np.float64)
         f_t = np.linspace(0.0, dur_sec, len(f_raw))
         idx = np.clip(np.searchsorted(f_t, times, side="left"), 0, len(f_raw) - 1)
@@ -238,6 +258,13 @@ def extract_vocal_f0_consensus(
         )
     except Exception:
         fcpe_f0_hz = None
+    finally:
+        if fcpe_model is not None:
+            del fcpe_model
+            gc.collect()
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
 
     if swift_f0_hz is None and fcpe_f0_hz is None:
         hop_len = max(128, int(round(sr * hop_sec)))
@@ -305,6 +332,13 @@ def extract_vocal_f0_consensus(
         elif np.isfinite(sm) and sc >= 0.50:
             out_f0[i] = float(swift_f0_hz[i])
             out_conf[i] = sc * 0.9
+        elif np.isfinite(fm):
+            # Rescue breathy/falsetto frames missed by SwiftF0 when torchfcpe agrees with local pitch.
+            win = valid_ctx[max(0, i - ctx_half) : min(n_frames, i + ctx_half + 1)]
+            win = win[np.isfinite(win)]
+            if (len(win) >= 5 and abs(fm - float(np.median(win))) <= 7.0) or sc >= 0.25:
+                out_f0[i] = float(fcpe_f0_hz[i])
+                out_conf[i] = 0.55
 
     return times, out_f0, out_conf
 
@@ -361,8 +395,9 @@ def transcribe_vocal_lead_sheet(
 ) -> tuple[list[NoteEvent], dict[str, object]]:
     """Transcribe a bone-dry lead vocal WAV into clean `voice='vocal_lead'` `NoteEvent`s."""
     dry_vocal_path = Path(dry_vocal_path)
-    y, sr = librosa.load(str(dry_vocal_path), sr=44100, mono=True)
-    times, f0_hz, conf = extract_vocal_f0_consensus(dry_vocal_path, hop_sec=hop_sec)
+    y, sr = librosa.load(str(dry_vocal_path), sr=16000, mono=True)
+    times, f0_hz, conf = extract_vocal_f0_consensus(dry_vocal_path, hop_sec=hop_sec, audio_16k=y)
+    f0_hz = f0_hz.copy()
     n_frames = len(times)
     if n_frames == 0 or len(y) == 0:
         return [], {
@@ -390,7 +425,8 @@ def transcribe_vocal_lead_sheet(
     octave_glitches_raw = _count_octave_glitches(f0_hz, raw_voiced)
     voiced = raw_voiced & (rms_interp >= rms_floor)
 
-    # Bridge tiny <=30 ms unvoiced dips inside a continuous vowel; drop isolated <=30 ms blips.
+    # Bridge tiny <=30 ms unvoiced dips inside a continuous vowel by interpolating f0_hz
+    # (prevents hz_to_midi(0.0) -> -inf corrupting note segments).
     min_gap_frames = max(2, int(round(0.045 / hop_sec)))
     gap_start: int | None = None
     for i in range(n_frames):
@@ -402,14 +438,32 @@ def transcribe_vocal_lead_sheet(
                 (i - gap_start) < min_gap_frames
                 and gap_start > 0
                 and voiced[gap_start - 1]
+                and f0_hz[gap_start - 1] > 40.0
+                and f0_hz[i] > 40.0
                 and abs(librosa.hz_to_midi(f0_hz[i]) - librosa.hz_to_midi(f0_hz[gap_start - 1]))
                 <= 1.2
             ):
+                n_bridge = i - gap_start
+                f0_hz[gap_start:i] = np.linspace(
+                    f0_hz[gap_start - 1], f0_hz[i], n_bridge + 2, dtype=np.float64
+                )[1:-1]
                 voiced[gap_start:i] = True
             gap_start = None
 
+    voiced = voiced & np.isfinite(f0_hz) & (f0_hz > 40.0)
     midi_curve = np.full(n_frames, np.nan, dtype=np.float64)
     midi_curve[voiced] = librosa.hz_to_midi(f0_hz[voiced])
+
+    # Smooth single-frame F0 spikes inside contiguous voiced runs without blurring real steps.
+    v_idx = np.flatnonzero(voiced)
+    if v_idx.size >= 5:
+        run_s = 0
+        for j in range(1, v_idx.size + 1):
+            if j == v_idx.size or v_idx[j] - v_idx[j - 1] > 1:
+                run = v_idx[run_s:j]
+                if run.size >= 5:
+                    midi_curve[run] = median_filter(midi_curve[run], size=5, mode="nearest")
+                run_s = j
 
     # Collect forced split boundaries: spectral-flux onsets + optional lyric syllable onsets.
     split_indices: set[int] = set()
@@ -543,6 +597,25 @@ def transcribe_vocal_lead_sheet(
                 continue
         merged.append(n)
 
+    # Repair isolated single-note octave spikes where both neighbors agree within 5 semitones.
+    for idx in range(1, len(merged) - 1):
+        prev_n, cur_n, nxt_n = merged[idx - 1], merged[idx], merged[idx + 1]
+        if (
+            cur_n.start - prev_n.end <= 0.35
+            and nxt_n.start - cur_n.end <= 0.35
+            and abs(prev_n.pitch - nxt_n.pitch) <= 5
+        ):
+            nbr_mid = 0.5 * (prev_n.pitch + nxt_n.pitch)
+            diff = cur_n.pitch - nbr_mid
+            if diff >= 10.0:
+                merged[idx] = cur_n.model_copy(
+                    update={"pitch": clamp_piano_pitch(cur_n.pitch - 12)}
+                )
+            elif diff <= -10.0:
+                merged[idx] = cur_n.model_copy(
+                    update={"pitch": clamp_piano_pitch(cur_n.pitch + 12)}
+                )
+
     snapped = _snap_to_beat_grid(merged, beat_times, tempo_bpm, blend=0.4)
     cleaned = _safe_same_pitch_gaps(snapped, min_gap_sec=0.025)
 
@@ -611,7 +684,7 @@ def transcribe_solo_piano_transkun(
         except ImportError:
             pass
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
         raise RuntimeError(f"transkun failed ({proc.returncode}): {proc.stderr.strip()[-600:]}")
     if not output_midi.exists():

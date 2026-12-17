@@ -388,3 +388,165 @@ def test_request_daemon_agy_settings_and_prompt(daemon):
     assert "outputs/requests/req_abc123/sheet.<ext>" in prompt
     assert "/tmp/pc_sheet_" not in prompt
     assert "python -c" in prompt  # explicit shell-hygiene rule warning
+
+
+def test_fulfill_musicxml_validation_live_filters_and_midi_pedals(fulfill, tmp_path) -> None:
+    import pretty_midi
+
+    # MusicXML payload guard rejects non-XML content.
+    with pytest.raises(ValueError, match="valid MusicXML"):
+        fulfill._validate_sheet_payload(
+            b"plain text not xml",
+            "application/xml",
+            ".musicxml",
+            "https://example.com/score.musicxml",
+        )
+    fulfill._validate_sheet_payload(
+        b'<?xml version="1.0"?><score-partwise/>',
+        "application/xml",
+        ".musicxml",
+        "https://example.com/score.musicxml",
+    )
+
+    # Pure CJK query skips Mutopia immediately without network.
+    assert fulfill._search_mutopia_sheet("寒鸦少年", "华晨宇", tmp_path) is None
+
+    # Live concert / fancam candidates are penalized/rejected.
+    live_cand = {
+        "title": "寒鸦少年 华晨宇 演唱会 现场版 fancam",
+        "channel": "Fan Channel",
+        "duration": 260,
+    }
+    assert fulfill._score_solo_piano_candidate(live_cand, "寒鸦少年", "华晨宇") is None
+
+    # Real CC64 sustain pedals are extracted from MIDI scores.
+    pm = pretty_midi.PrettyMIDI()
+    inst = pretty_midi.Instrument(program=0)
+    inst.notes.append(pretty_midi.Note(velocity=90, pitch=60, start=0.0, end=2.0))
+    inst.control_changes.append(pretty_midi.ControlChange(number=64, value=115, time=0.1))
+    inst.control_changes.append(pretty_midi.ControlChange(number=64, value=0, time=1.5))
+    pm.instruments.append(inst)
+    mid_path = tmp_path / "pedaled.mid"
+    pm.write(str(mid_path))
+
+    pedals = fulfill._extract_midi_cc64_pedals(
+        mid_path, shift_sec=0.35, limit_sec=10.0, total_end=3.0
+    )
+    assert len(pedals) == 1
+    assert pedals[0].start == pytest.approx(0.45, abs=1e-2)
+    assert pedals[0].end == pytest.approx(1.85, abs=1e-2)
+    assert pedals[0].value == 115
+
+
+def test_request_daemon_duration_parser_url_helpers_and_hardened_settings(daemon) -> None:
+    assert daemon._parse_duration_seconds("25m") == 1500
+    assert daemon._parse_duration_seconds("1500") == 1500
+    assert daemon._parse_duration_seconds("1h30m") == 5400
+    assert daemon._parse_duration_seconds("not-a-duration", default_sec=900) == 900
+
+    assert daemon._is_youtube_url("https://www.youtube.com/watch?v=abc123")
+    assert daemon._is_youtube_url("https://youtu.be/abc123")
+    assert not daemon._is_youtube_url("https://example.com/song.mid")
+    assert daemon._is_direct_sheet_url("https://example.com/chopin.musicxml")
+    assert not daemon._is_direct_sheet_url("https://www.youtube.com/watch?v=abc123")
+
+    settings = daemon.build_agy_settings()
+    allow = settings["permissions"]["allow"]
+    deny = settings["permissions"]["deny"]
+    assert "command(mkdir)" in allow
+    assert "command(rg)" in allow
+    assert "read_file(.env.*)" in deny
+    assert "read_file(.spotify_cache)" in deny
+
+    yt_prompt = daemon.build_agy_prompt(
+        {
+            "id": "req_yt01",
+            "query": "I Do",
+            "artist": "Jay Chou",
+            "source_url": "https://www.youtube.com/watch?v=TEux52VXPk0",
+            "notes": "",
+            "sheet_only": False,
+        }
+    )
+    assert "--from-audio" in yt_prompt
+
+
+def test_cloudflare_api_manifest_validation_clamping_and_prevalidation(
+    monkeypatch, tmp_path
+) -> None:
+    cf_api = _load_module("cloudflare_api_mod", REPO_ROOT / "scripts" / "cloudflare_api.py")
+
+    valid_manifest = {
+        "id": "test-track-01",
+        "title": "Test Track",
+        "subtitle": "Artist · Sheet",
+        "style": "ballad",
+        "difficulty": "intermediate",
+        "tempo_bpm": 100.0,
+        "key_signature": "Bb",
+        "time_signature": "4/4",
+        "duration_sec": 60.0,
+        "audio_url": "/media/test-track-01/test-track-01.mp3",
+        "video_url": "/media/test-track-01/test-track-01.mp4",
+        "poster_url": "/media/test-track-01/poster.png",
+        "midi_url": "/media/test-track-01/test-track-01.mid",
+        "musicxml_url": "/media/test-track-01/test-track-01.musicxml",
+        "pdf_url": "/media/test-track-01/test-track-01.pdf",
+        "svg_urls": ["/media/test-track-01/test-track-01_page_1.svg"],
+        "rh_notes": 10,
+        "lh_notes": 12,
+        "description": "Offline validation test.",
+    }
+    assert cf_api.validate_track_manifest(valid_manifest) == valid_manifest
+
+    with pytest.raises(ValueError, match="tempo_bpm"):
+        cf_api.validate_track_manifest({**valid_manifest, "tempo_bpm": True})
+    with pytest.raises(ValueError, match="rh_notes"):
+        cf_api.validate_track_manifest({**valid_manifest, "rh_notes": -1})
+    with pytest.raises(ValueError, match="title"):
+        cf_api.validate_track_manifest({**valid_manifest, "title": "   "})
+
+    # update_request clamps long strings cleanly before sending PATCH.
+    sent_bodies: list[dict] = []
+
+    def fake_request(method, path, *, body=None, **_kw):
+        import json
+
+        if method == "PATCH" and body is not None:
+            sent_bodies.append(json.loads(body.decode("utf-8")))
+            return 200, b'{"request": {"id": "req_1"}}'
+        if method == "GET" and path.startswith("/api/admin/requests/"):
+            raise cf_api.CloudflareAPIError("method not allowed", status_code=405)
+        if method == "GET" and path == "/api/requests":
+            return 200, b'{"requests": [{"id": "req_1", "status": "completed"}]}'
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    monkeypatch.setattr(cf_api, "_request", fake_request)
+    cf_api.update_request("req_1", song_title="A" * 260, stage_message="B" * 500)
+    assert len(sent_bodies[0]["song_title"]) == 200
+    assert len(sent_bodies[0]["stage_message"]) == 400
+
+    # get_request falls back to list_requests on 405 (pre-deploy compatibility).
+    row = cf_api.get_request("req_1")
+    assert row is not None and row["status"] == "completed"
+
+    # upload_track_bundle pre-validates empty/missing local files BEFORE uploading anything.
+    uploads_attempted: list[str] = []
+    monkeypatch.setattr(
+        cf_api,
+        "upload_media_file",
+        lambda *_a, **_kw: uploads_attempted.append("called") or {},
+    )
+    (tmp_path / "test-track-01.mp3").write_bytes(b"mp3data")
+    (tmp_path / "test-track-01.mp4").write_bytes(b"")  # empty -> must fail pre-validation
+    for fname in (
+        "poster.png",
+        "test-track-01.mid",
+        "test-track-01.musicxml",
+        "test-track-01.pdf",
+        "test-track-01_page_1.svg",
+    ):
+        (tmp_path / fname).write_bytes(b"ok")
+    with pytest.raises(ValueError, match="empty"):
+        cf_api.upload_track_bundle("test-track-01", tmp_path, valid_manifest)
+    assert uploads_attempted == []

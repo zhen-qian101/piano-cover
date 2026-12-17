@@ -5,6 +5,7 @@ interface RequestProgressBannerProps {
   request: CoverRequest;
   activeCount: number;
   isRetrying: boolean;
+  retryError?: string;
   onOpenDialog: () => void;
   onListen: (trackId: string) => void;
   onRetry: (req: CoverRequest) => Promise<void>;
@@ -15,6 +16,7 @@ export function RequestProgressBanner({
   request,
   activeCount,
   isRetrying,
+  retryError,
   onOpenDialog,
   onListen,
   onRetry,
@@ -29,7 +31,10 @@ export function RequestProgressBanner({
       : "Failed";
 
   const detailText = progress.isFailed
-    ? request.error_message?.trim() || request.stage_message?.trim() || "Conversion failed."
+    ? retryError?.trim() ||
+      request.error_message?.trim() ||
+      request.stage_message?.trim() ||
+      "Conversion failed."
     : request.stage_message?.trim() ||
       (progress.isDone ? "Published and ready to play." : "Waiting for local worker…");
 

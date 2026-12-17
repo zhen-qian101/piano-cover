@@ -662,3 +662,155 @@ def test_gpu_video_offline_geometry_presets_and_audio_features(tmp_path: Path) -
     sub, mid, flux = extract_audio_reactive_features(wav, fps=30, n_frames=30)
     assert sub.shape == mid.shape == flux.shape == (30,)
     assert float(np.max(sub)) > 0.5 and float(np.max(mid)) > 0.5
+
+
+def test_enforce_invariants_preserves_non_colliding_lh_bass_before_vocal() -> None:
+    vocal = [
+        NoteEvent(pitch=72, start=1.0, end=1.8, velocity=98, hand="RH", voice="vocal_lead"),
+    ]
+    rh_fill = [
+        NoteEvent(pitch=64, start=0.2, end=1.1, velocity=55, hand="RH", voice="rh_fill"),
+    ]
+    lh_bass = [
+        # Deep bass C2 (36) starts before vocal pickup and does NOT collide with C5 (72).
+        NoteEvent(pitch=36, start=0.0, end=1.2, velocity=62, hand="LH", voice="lh_bass"),
+    ]
+    rh_out, lh_out, _stats = enforce_vocal_standout_invariants(
+        vocal, rh_fill, lh_bass, min_gap_semitones=3, max_span=12, vel_margin=22
+    )
+    # rh_fill must still be clipped >= 0.14s before vocal entrance (1.0).
+    for f in [n for n in rh_out if n.voice == "rh_fill"]:
+        assert f.end <= 1.0 - 0.14 + 1e-6
+    # Non-colliding LH bass must sustain smoothly across 1.0 instead of being chopped at 0.86.
+    assert len(lh_out) == 1
+    assert lh_out[0].end == pytest.approx(1.2, abs=1e-6)
+
+
+def test_apply_kth_expression_auto_arcs_crescendo_caesura_and_span_invariant() -> None:
+    from piano_cover.arrange.hands import group_onset_clusters
+    from piano_cover.models import ExpressiveMarker
+
+    # Regression test: selective melody lead shifts vocal_lead 76@1.038s earlier toward
+    # rh_harmony 55@1.000s; post-expression RH clusters must STILL satisfy max_span <= 12.
+    arr = PianoArrangement(
+        tempo_bpm=120.0,
+        time_signature="4/4",
+        key_signature="C",
+        rh_notes=[
+            NoteEvent(pitch=55, start=1.000, end=1.5, velocity=55, hand="RH", voice="rh_harmony"),
+            NoteEvent(pitch=76, start=1.038, end=1.8, velocity=95, hand="RH", voice="vocal_lead"),
+            NoteEvent(pitch=74, start=2.000, end=2.5, velocity=90, hand="RH", voice="vocal_lead"),
+            NoteEvent(pitch=72, start=3.000, end=3.6, velocity=92, hand="RH", voice="vocal_lead"),
+        ],
+        lh_notes=[
+            NoteEvent(pitch=48, start=1.038, end=2.0, velocity=60, hand="LH", voice="lh_bass"),
+            NoteEvent(pitch=43, start=2.000, end=3.6, velocity=58, hand="LH", voice="lh_bass"),
+        ],
+        chords=[
+            ChordEvent(start=0.0, end=2.0, root_pc=0, quality="maj", symbol="C"),
+            ChordEvent(start=2.0, end=4.0, root_pc=7, quality="maj", symbol="G"),
+        ],
+    )
+    # 1. With blueprint=None, auto-derived arcs run cleanly and enforce max_span <= 12.
+    expr_auto, _stats = apply_kth_expression(arr, blueprint=None)
+    for cl in group_onset_clusters(expr_auto.rh_notes):
+        assert max(n.pitch for n in cl) - min(n.pitch for n in cl) <= 12
+    for cl in group_onset_clusters(expr_auto.lh_notes):
+        assert max(n.pitch for n in cl) - min(n.pitch for n in cl) <= 12
+
+    # 2. Caesura inside a long chord clears CC64 for the entire breath pause ps, and crescendo lifts vel.
+    bp_cresc = ArrangementBlueprint(
+        sections=[
+            SectionPlan(
+                name="verse",
+                start_bar=0,
+                end_bar=2,
+                texture="ballad_1_5_8_10_arp",
+                dynamic="mp",
+            )
+        ],
+        expressive_markers=[
+            ExpressiveMarker(bar=0, beat=1.5, kind="caesura", amount_ms=220.0, dur_beats=0.5),
+            ExpressiveMarker(bar=1, beat=0.0, kind="crescendo", amount_ms=240.0, dur_beats=4.0),
+        ],
+    )
+    bp_dim = ArrangementBlueprint(
+        sections=[
+            SectionPlan(
+                name="verse",
+                start_bar=0,
+                end_bar=2,
+                texture="ballad_1_5_8_10_arp",
+                dynamic="mp",
+            )
+        ],
+        expressive_markers=[
+            ExpressiveMarker(bar=1, beat=0.0, kind="diminuendo", amount_ms=240.0, dur_beats=4.0),
+        ],
+    )
+    arr_cresc, _ = apply_kth_expression(arr, blueprint=bp_cresc)
+    arr_dim, _ = apply_kth_expression(arr, blueprint=bp_dim)
+    v_cresc = [n for n in arr_cresc.rh_notes if n.voice == "vocal_lead"]
+    v_dim = [n for n in arr_dim.rh_notes if n.voice == "vocal_lead"]
+    assert v_cresc[-1].velocity > v_dim[-1].velocity
+    # Pedal gap across the 220 ms caesura in bar 0 must be >= 0.22 s.
+    bar0_pedals = [p for p in arr_cresc.pedal_events if p.start < 2.0]
+    if len(bar0_pedals) >= 2:
+        assert bar0_pedals[1].start - bar0_pedals[0].end >= 0.22
+
+
+def test_neural_express_pair_same_pitch_events_handles_dropped_and_extra() -> None:
+    from piano_cover.arrange.neural_express import _pair_same_pitch_events
+
+    base = [0.5, 1.5, 2.5, 3.5]
+    # Perf drops 1.5 and adds an extra spurious note at 2.0.
+    perf = [(0.52, 0.9, 88), (2.0, 2.2, 60), (2.48, 2.9, 92), (3.55, 3.9, 90)]
+    pairs = _pair_same_pitch_events(base, perf, max_dt=0.35)
+    assert [idx for idx, _ev in pairs] == [0, 2, 3]
+    assert [ev[0] for _idx, ev in pairs] == [0.52, 2.48, 3.55]
+
+
+def test_transcribe_bridged_f0_gap_no_inf_and_octave_spike_repair(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import warnings
+
+    import piano_cover.audio.transcribe as tr
+
+    sr = 16000
+    dur = 2.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    y = 0.35 * np.sin(2.0 * np.pi * 440.0 * t)
+    wav = tmp_path / "gap_and_spike.wav"
+    sf.write(str(wav), y, sr)
+
+    times = np.arange(0.0, dur, 0.01, dtype=np.float64)
+    f0 = np.full_like(times, 440.0)
+    conf = np.full_like(times, 0.95)
+    # Insert a 2-frame (20 ms) unvoiced 0.0 Hz dip that gets bridged via interpolation.
+    f0[30:32] = 0.0
+    conf[30:32] = 0.0
+    # Insert an isolated single-note octave jump (880 Hz for 160 ms) between 440 Hz neighbors.
+    f0[80:83] = 0.0
+    conf[80:83] = 0.0
+    f0[83:99] = 880.0
+    f0[99:102] = 0.0
+    conf[99:102] = 0.0
+
+    monkeypatch.setattr(tr, "extract_vocal_f0_consensus", lambda *_a, **_kw: (times, f0, conf))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        notes, _stats = transcribe_vocal_lead_sheet(wav, tempo_bpm=120.0, key_signature="A")
+    assert not any("divide by zero" in str(w.message) for w in caught)
+    assert notes
+    # Octave spike at 880 Hz (MIDI 81) must be repaired down to A4 (MIDI 69).
+    assert all(n.pitch == 69 for n in notes)
+
+
+def test_lyrics_cjk_punctuation_strip() -> None:
+    sr = 16000
+    t = np.linspace(0.0, 0.8, int(sr * 0.8), endpoint=False, dtype=np.float32)
+    y = 0.4 * np.sin(2.0 * np.pi * 440.0 * t)
+    parts = split_cjk_word_by_energy("「晚风」，", 0.0, 0.8, y, sr, probability=0.9)
+    assert [p["word"] for p in parts] == ["晚", "风"]

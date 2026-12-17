@@ -126,3 +126,58 @@ def test_arranger_reduces_four_part_score() -> None:
     assert len(arr.all_notes) <= 2
     assert max(n.pitch for n in arr.all_notes) == 79
     assert min(n.pitch for n in arr.all_notes) == 36
+
+
+def test_enforce_hand_span_converges_on_anchor_shift() -> None:
+    from piano_cover.arrange.hands import group_onset_clusters
+
+    # Dropping the earliest note (48@0.000) shifts the cluster anchor to 0.020, merging 76@0.045.
+    # Iterative convergence must ensure every resulting cluster still satisfies span <= 12.
+    notes = [
+        NoteEvent(pitch=48, start=0.000, end=0.5, velocity=80, hand="RH"),
+        NoteEvent(pitch=62, start=0.020, end=0.5, velocity=90, hand="RH"),
+        NoteEvent(pitch=60, start=0.025, end=0.5, velocity=85, hand="RH"),
+        NoteEvent(pitch=76, start=0.045, end=0.5, velocity=95, hand="RH"),
+    ]
+    spanned = enforce_hand_span(notes, max_span=12, keep_top=True)
+    for cl in group_onset_clusters(spanned):
+        assert max(n.pitch for n in cl) - min(n.pitch for n in cl) <= 12
+    assert any(n.pitch == 76 for n in spanned)
+
+
+def test_score_flat_key_normalization_and_inverted_piano_staves(tmp_path) -> None:
+    from music21 import clef, instrument, key, meter, note, stream, tempo
+
+    from piano_cover.ingest.score import load_symbolic_score
+
+    score = stream.Score()
+    # Deliberately place bass staff before treble staff to test auto-orientation.
+    bass = stream.Part(id="LH")
+    bass.partName = "Left Hand"
+    bass.append(instrument.Piano())
+    bass.append(clef.BassClef())
+    bass.append(key.Key("E-", "minor"))
+    bass.append(meter.TimeSignature("4/4"))
+    bass.append(tempo.MetronomeMark(number=92))
+    for p in ("E-2", "B-2", "E-3", "B-2"):
+        bass.append(note.Note(p, quarterLength=1.0))
+
+    treble = stream.Part(id="RH")
+    treble.partName = "Right Hand"
+    treble.append(instrument.Piano())
+    treble.append(clef.TrebleClef())
+    treble.append(key.Key("E-", "minor"))
+    treble.append(meter.TimeSignature("4/4"))
+    for p in ("G-4", "B-4", "E-5", "D-5"):
+        treble.append(note.Note(p, quarterLength=1.0))
+
+    score.append(bass)
+    score.append(treble)
+    xml_path = tmp_path / "inverted_ebm.musicxml"
+    score.write("musicxml", fp=str(xml_path))
+
+    parsed = load_symbolic_score(xml_path)
+    assert parsed.kind == "piano"
+    assert parsed.key_signature == "Ebm"
+    assert parsed.rh_notes and parsed.lh_notes
+    assert min(n.pitch for n in parsed.rh_notes) > max(n.pitch for n in parsed.lh_notes)

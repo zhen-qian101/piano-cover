@@ -19,6 +19,7 @@ const MAX_TRACK_BODY_BYTES = 128 * 1024;
 const MAX_AUTH_BODY_BYTES = 16 * 1024;
 
 const RATE_LIMIT_IP_PER_HOUR = 5;
+const RATE_LIMIT_ADMIN_IP_PER_HOUR = 20;
 const RATE_LIMIT_GLOBAL_QUEUED = 20;
 const AUTH_RATE_LIMIT_PER_15_MIN = 10;
 const STALE_CLAIM_MINUTES = 45;
@@ -184,8 +185,13 @@ const PREVIEW_NOISE_WORDS = [
   "伴奏",
   "附谱",
 ];
-const PREVIEW_CJK_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+const PREVIEW_KANA_RE = /[\u3040-\u30ff]/;
+const PREVIEW_HANGUL_RE = /[\uac00-\ud7af]/;
+const PREVIEW_HAN_RE = /[\u4e00-\u9fff]/;
+const PREVIEW_KARAOKE_PENALTY_RE =
+  /(?:[+-]?\d+\s*key\b|原曲歌手|karaoke|8-?bit|noteblock|instrumental|backing\s+track|カラオケ|伴奏)/i;
 const PREVIEW_USER_AGENT = "piano-cover-worker/1.0";
+const PREVIEW_CACHE_INIT = { cacheTtl: 3600, cacheEverything: true } as const;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -1076,6 +1082,13 @@ function normKey(value: string): string {
     .replace(/[\s\-–—_'"’“”.,!?()[\]{}【】（）]/g, "");
 }
 
+function selectItunesCountry(query: string): "JP" | "KR" | "TW" | "US" {
+  if (PREVIEW_KANA_RE.test(query)) return "JP";
+  if (PREVIEW_HANGUL_RE.test(query)) return "KR";
+  if (PREVIEW_HAN_RE.test(query)) return "TW";
+  return "US";
+}
+
 async function fetchYouTubeOEmbedPreview(sourceUrl: string): Promise<SearchPreviewCandidate[]> {
   let parsed: URL;
   try {
@@ -1088,8 +1101,12 @@ async function fetchYouTubeOEmbedPreview(sourceUrl: string): Promise<SearchPrevi
   const res = await fetch(endpoint, {
     headers: { "User-Agent": PREVIEW_USER_AGENT, Accept: "application/json" },
     signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+    cf: PREVIEW_CACHE_INIT,
   });
   if (!res.ok) {
+    console.warn(
+      JSON.stringify({ message: "preview upstream non-ok", source: "youtube", status: res.status }),
+    );
     await cancelUnusedBody(res);
     return [];
   }
@@ -1144,13 +1161,25 @@ function buildDirectSheetPreview(sourceUrl: string, query: string): SearchPrevie
 }
 
 async function fetchItunesPreview(cleanQ: string): Promise<SearchPreviewCandidate[]> {
-  const country = PREVIEW_CJK_RE.test(cleanQ) ? "TW" : "US";
+  const country = selectItunesCountry(cleanQ);
   const url = `https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&country=${country}&entity=song&limit=5`;
   const res = await fetch(url, {
-    headers: { "User-Agent": PREVIEW_USER_AGENT, Accept: "application/json" },
+    headers: {
+      "User-Agent": PREVIEW_USER_AGENT,
+      Accept: "application/json, text/javascript;q=0.9",
+    },
     signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+    cf: PREVIEW_CACHE_INIT,
   });
   if (!res.ok) {
+    console.warn(
+      JSON.stringify({
+        message: "preview upstream non-ok",
+        source: "itunes",
+        country,
+        status: res.status,
+      }),
+    );
     await cancelUnusedBody(res);
     return [];
   }
@@ -1186,8 +1215,12 @@ async function fetchDeezerPreview(cleanQ: string): Promise<SearchPreviewCandidat
   const res = await fetch(url, {
     headers: { "User-Agent": PREVIEW_USER_AGENT, Accept: "application/json" },
     signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+    cf: PREVIEW_CACHE_INIT,
   });
   if (!res.ok) {
+    console.warn(
+      JSON.stringify({ message: "preview upstream non-ok", source: "deezer", status: res.status }),
+    );
     await cancelUnusedBody(res);
     return [];
   }
@@ -1225,8 +1258,12 @@ async function fetchImslpPreview(cleanQ: string): Promise<SearchPreviewCandidate
   const res = await fetch(url, {
     headers: { "User-Agent": PREVIEW_USER_AGENT, Accept: "application/json" },
     signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
+    cf: PREVIEW_CACHE_INIT,
   });
   if (!res.ok) {
+    console.warn(
+      JSON.stringify({ message: "preview upstream non-ok", source: "imslp", status: res.status }),
+    );
     await cancelUnusedBody(res);
     return [];
   }
@@ -1315,6 +1352,9 @@ function rankSongCandidates(cleanQ: string, songs: SearchPreviewCandidate[]): Se
     for (const tok of qTokens) {
       if (hay.includes(tok)) score += 1;
     }
+    if (PREVIEW_KARAOKE_PENALTY_RE.test(hay)) {
+      score -= 3;
+    }
     if (item.source === "iTunes") score += 0.2;
     deduped.push({ score, item });
   }
@@ -1380,7 +1420,18 @@ async function handlePreviewRequest(request: Request, env: Env): Promise<Respons
   const allSettled = await Promise.allSettled([...urlTasks, ...songTasks, ...catalogTasks]);
   const extract = (idx: number): SearchPreviewCandidate[] => {
     const res = allSettled[idx];
-    return res && res.status === "fulfilled" ? res.value : [];
+    if (!res) return [];
+    if (res.status === "rejected") {
+      console.warn(
+        JSON.stringify({
+          message: "preview upstream failed",
+          task_index: idx,
+          error: res.reason instanceof Error ? res.reason.message : String(res.reason),
+        }),
+      );
+      return [];
+    }
+    return res.value;
   };
 
   let cursor = 0;
@@ -1511,9 +1562,12 @@ async function handleCreateRequest(request: Request, env: Env): Promise<Response
     }>(),
   ]);
 
-  if ((ipCount?.cnt ?? 0) >= RATE_LIMIT_IP_PER_HOUR) {
+  const isAdminActor = actor.kind === "admin-token" || actor.user?.role === "admin";
+  const ipHourlyLimit = isAdminActor ? RATE_LIMIT_ADMIN_IP_PER_HOUR : RATE_LIMIT_IP_PER_HOUR;
+
+  if ((ipCount?.cnt ?? 0) >= ipHourlyLimit) {
     return jsonResponse(
-      { error: "Rate limit exceeded (max 5 requests per hour). Please try again later." },
+      { error: `Rate limit exceeded (max ${ipHourlyLimit} requests per hour). Please try again later.` },
       429,
     );
   }
@@ -1549,6 +1603,8 @@ async function handleAdminClaimRequest(env: Env): Promise<Response> {
     `UPDATE requests
      SET status = 'claimed',
          stage_message = 'Claimed by worker',
+         error_message = NULL,
+         completed_at = NULL,
          started_at = ?,
          updated_at = ?
      WHERE id = (
@@ -1567,6 +1623,21 @@ async function handleAdminClaimRequest(env: Env): Promise<Response> {
     return emptyNoStore(204);
   }
   return jsonResponse({ request: claimed }, 200);
+}
+
+async function handleAdminGetRequest(env: Env, reqId: string): Promise<Response> {
+  if (!REQUEST_ID_RE.test(reqId)) {
+    return jsonResponse({ error: "Invalid request id" }, 400);
+  }
+  const row = await env.DB.prepare(
+    `SELECT ${REQUEST_PUBLIC_COLUMNS} FROM requests WHERE id = ? LIMIT 1`,
+  )
+    .bind(reqId)
+    .first<RequestRow>();
+  if (!row) {
+    return jsonResponse({ error: "Request not found" }, 404);
+  }
+  return jsonResponse({ request: row }, 200);
 }
 
 async function handleAdminPatchRequest(request: Request, env: Env, reqId: string): Promise<Response> {
@@ -1681,12 +1752,15 @@ async function handleAdminPutMedia(
   const declaredLenHeader = request.headers.get("Content-Length");
   const declaredLen = declaredLenHeader ? Number.parseInt(declaredLenHeader, 10) : NaN;
 
+  if (Number.isFinite(declaredLen) && declaredLen <= 0) {
+    return jsonResponse({ error: "Empty upload body" }, 400);
+  }
   if (Number.isFinite(declaredLen) && declaredLen > MAX_UPLOAD_BYTES) {
     return jsonResponse({ error: "File exceeds 25 MiB limit" }, 413);
   }
 
   let stored: R2Object | null;
-  if (Number.isFinite(declaredLen) && declaredLen >= 0) {
+  if (Number.isFinite(declaredLen) && declaredLen > 0) {
     // Known Content-Length allows direct zero-buffer streaming into R2.
     stored = await env.MEDIA_BUCKET.put(key, request.body, {
       httpMetadata: {
@@ -1699,6 +1773,9 @@ async function handleAdminPutMedia(
     const bytes = await readBoundedBytes(request, MAX_UPLOAD_BYTES);
     if (bytes === "too_large") {
       return jsonResponse({ error: "File exceeds 25 MiB limit" }, 413);
+    }
+    if (bytes.byteLength === 0) {
+      return jsonResponse({ error: "Empty upload body" }, 400);
     }
     stored = await env.MEDIA_BUCKET.put(key, bytes, {
       httpMetadata: {
@@ -1953,9 +2030,10 @@ async function routeApi(request: Request, env: Env, ctx: ExecutionContext, url: 
     if (adminRequestMatch) {
       const reqId = safeDecodeSegment(adminRequestMatch[1]);
       if (!reqId) return jsonResponse({ error: "Invalid request id" }, 400);
+      if (method === "GET") return handleAdminGetRequest(env, reqId);
       if (method === "PATCH") return handleAdminPatchRequest(request, env, reqId);
       if (method === "DELETE") return handleAdminDeleteRequest(env, reqId);
-      return methodNotAllowed("PATCH, DELETE");
+      return methodNotAllowed("GET, PATCH, DELETE");
     }
 
     const adminMediaMatch = /^\/api\/admin\/media\/([^/]+)\/([^/]+)$/.exec(pathname);

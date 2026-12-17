@@ -36,6 +36,7 @@ interface RequestDialogProps {
   onRequestCreated: (created: CoverRequest | null) => void;
   onRetryRequest: (req: CoverRequest) => Promise<void>;
   retryingId: string | null;
+  retryError?: string;
   onListenTrack: (trackId: string) => Promise<boolean>;
   onAfterOpenCheck: () => void;
 }
@@ -67,6 +68,7 @@ export function RequestDialog({
   onRequestCreated,
   onRetryRequest,
   retryingId,
+  retryError,
   onListenTrack,
   onAfterOpenCheck,
 }: RequestDialogProps) {
@@ -79,6 +81,7 @@ export function RequestDialog({
   const isOpenRef = useRef(isOpen);
   isOpenRef.current = isOpen;
   const programmaticCloseRef = useRef(false);
+  const previewGenRef = useRef(0);
 
   // Login form state
   const [username, setUsername] = useState("");
@@ -160,6 +163,13 @@ export function RequestDialog({
       setAuthStatus({ text: authNotice, tone: "error" });
     }
   }, [authNotice]);
+
+  // Surface retry failures clearly in the dialog status bar.
+  useEffect(() => {
+    if (retryError) {
+      setFormStatus({ text: retryError, tone: "error" });
+    }
+  }, [retryError]);
 
   const handleNativeClose = () => {
     const dialog = dialogRef.current;
@@ -281,6 +291,8 @@ export function RequestDialog({
       setUrlErr("");
       setFormStatus({ text: "", tone: "neutral" });
       setAuthStatus({ text: "", tone: "neutral" });
+      previewGenRef.current += 1;
+      setIsPreviewing(false);
       setPreviewResult(null);
       setPreviewError("");
       setSelectedPreviewId(null);
@@ -333,6 +345,8 @@ export function RequestDialog({
       setNotes("");
       setSourceUrl("");
       setSheetOnly(false);
+      previewGenRef.current += 1;
+      setIsPreviewing(false);
       setPreviewResult(null);
       setPreviewError("");
       setSelectedPreviewId(null);
@@ -407,14 +421,18 @@ export function RequestDialog({
     setUrlErr("");
     setPreviewError("");
     setSelectedPreviewId(null);
+    const gen = previewGenRef.current + 1;
+    previewGenRef.current = gen;
     setIsPreviewing(true);
     try {
       const res = await previewCoverRequest({
         ...(q ? { query: q } : {}),
         ...(s ? { source_url: s } : {}),
       });
+      if (gen !== previewGenRef.current) return;
       setPreviewResult(res);
     } catch (err) {
+      if (gen !== previewGenRef.current) return;
       setPreviewResult(null);
       if (err instanceof ApiError && err.status === 401) {
         onSessionExpired("Your session expired. Sign in to preview matches.");
@@ -424,7 +442,9 @@ export function RequestDialog({
         setPreviewError("Network error while previewing matches.");
       }
     } finally {
-      setIsPreviewing(false);
+      if (gen === previewGenRef.current) {
+        setIsPreviewing(false);
+      }
     }
   };
 
@@ -524,7 +544,7 @@ export function RequestDialog({
                   autoCapitalize="none"
                   spellCheck={false}
                   aria-invalid={usernameErr ? "true" : undefined}
-                  aria-describedby="login-username-error"
+                  aria-describedby={usernameErr ? "login-username-error" : undefined}
                   value={username}
                   onChange={(e) => {
                     setUsername(e.target.value);
@@ -553,7 +573,7 @@ export function RequestDialog({
                   required
                   autoComplete="current-password"
                   aria-invalid={passwordErr ? "true" : undefined}
-                  aria-describedby="login-password-error"
+                  aria-describedby={passwordErr ? "login-password-error" : undefined}
                   value={password}
                   onChange={(e) => {
                     setPassword(e.target.value);
@@ -619,7 +639,7 @@ export function RequestDialog({
                     autoComplete="off"
                     placeholder="River Flows in You — Yiruma"
                     aria-invalid={queryErr ? "true" : undefined}
-                    aria-describedby="request-query-error"
+                    aria-describedby={queryErr ? "request-query-error" : undefined}
                     value={query}
                     onChange={(e) => {
                       setQuery(e.target.value);
@@ -659,7 +679,10 @@ export function RequestDialog({
                           type="button"
                           className="preview-dismiss-btn"
                           onClick={() => {
+                            previewGenRef.current += 1;
+                            setIsPreviewing(false);
                             setPreviewResult(null);
+                            setPreviewError("");
                             setSelectedPreviewId(null);
                           }}
                         >
@@ -759,7 +782,7 @@ export function RequestDialog({
                   className="field-textarea"
                   placeholder="Rich ballad, standout vocal"
                   aria-invalid={notesErr ? "true" : undefined}
-                  aria-describedby="request-notes-error"
+                  aria-describedby={notesErr ? "request-notes-error" : undefined}
                   value={notes}
                   onChange={(e) => {
                     setNotes(e.target.value);
@@ -789,7 +812,7 @@ export function RequestDialog({
                   autoComplete="off"
                   placeholder="https://..."
                   aria-invalid={urlErr ? "true" : undefined}
-                  aria-describedby="request-url-error"
+                  aria-describedby={urlErr ? "request-url-error" : undefined}
                   value={sourceUrl}
                   onChange={(e) => {
                     setSourceUrl(e.target.value);
@@ -856,7 +879,9 @@ export function RequestDialog({
                     const sourceLabel = formatSourceKind(req.source_kind);
                     const relTime = formatRelativeTime(req.updated_at || req.created_at);
                     const details: string[] = [];
-                    if (req.stage_message?.trim() && req.status !== "failed") {
+                    if (req.status === "completed" && !req.track_id) {
+                      details.push("Entry removed");
+                    } else if (req.stage_message?.trim() && req.status !== "failed") {
                       details.push(req.stage_message.trim());
                     }
                     if (req.sheet_only) details.push("Sheet only");

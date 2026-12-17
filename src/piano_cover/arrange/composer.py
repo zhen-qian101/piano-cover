@@ -197,27 +197,47 @@ def _dedupe_same_pitch_overlaps(
     return sorted(out, key=lambda n: (n.start, n.pitch))
 
 
-def _clamp_rh_span_keeping_vocal(rh_notes: list[NoteEvent], max_span: int = 12) -> list[NoteEvent]:
-    """Enforce `max_span` on RH clusters while ALWAYS preserving `vocal_lead` notes."""
-    out: list[NoteEvent] = []
-    for cluster in group_onset_clusters(rh_notes, tolerance_sec=0.032):
-        vocals = [n for n in cluster if n.voice == "vocal_lead"]
-        others = [n for n in cluster if n.voice != "vocal_lead"]
-        if not others:
-            out.extend(vocals)
-            continue
-        if vocals:
-            top_v = max(n.pitch for n in vocals)
-            kept = list(vocals)
-            for o in sorted(others, key=lambda n: n.pitch, reverse=True):
-                if abs(top_v - o.pitch) <= max_span and min(
-                    n.pitch for n in (*kept, o)
-                ) + max_span >= max(n.pitch for n in (*kept, o)):
-                    kept.append(o)
-            out.extend(kept)
-        else:
-            out.extend(enforce_hand_span(cluster, max_span=max_span, keep_top=True))
-    return sorted(out, key=lambda n: (n.start, n.pitch))
+def _clamp_rh_span_keeping_vocal(
+    rh_notes: list[NoteEvent],
+    max_span: int = 12,
+    tolerance_sec: float = 0.03,
+) -> list[NoteEvent]:
+    """Enforce `max_span` on RH clusters to convergence while ALWAYS preserving `vocal_lead`."""
+    if not rh_notes:
+        return []
+    current = sorted(rh_notes, key=lambda n: (n.start, n.pitch))
+    for _pass in range(8):
+        out: list[NoteEvent] = []
+        for cluster in group_onset_clusters(current, tolerance_sec=tolerance_sec):
+            vocals = [n for n in cluster if n.voice == "vocal_lead"]
+            others = [n for n in cluster if n.voice != "vocal_lead"]
+            if not others:
+                out.extend(vocals)
+                continue
+            if vocals:
+                top_v = max(n.pitch for n in vocals)
+                kept = list(vocals)
+                for o in sorted(others, key=lambda n: n.pitch, reverse=True):
+                    if abs(top_v - o.pitch) <= max_span and min(
+                        n.pitch for n in (*kept, o)
+                    ) + max_span >= max(n.pitch for n in (*kept, o)):
+                        kept.append(o)
+                out.extend(kept)
+            else:
+                out.extend(
+                    enforce_hand_span(
+                        cluster, max_span=max_span, keep_top=True, tolerance_sec=tolerance_sec
+                    )
+                )
+        nxt = sorted(out, key=lambda n: (n.start, n.pitch))
+        all_ok = all(
+            max(n.pitch for n in c) - min(n.pitch for n in c) <= max_span
+            for c in group_onset_clusters(nxt, tolerance_sec=tolerance_sec)
+        )
+        if all_ok or [(n.start, n.pitch) for n in nxt] == [(n.start, n.pitch) for n in current]:
+            return nxt
+        current = nxt
+    return current
 
 
 def enforce_vocal_standout_invariants(
@@ -243,17 +263,19 @@ def enforce_vocal_standout_invariants(
         for n in sorted(items, key=lambda x: (x.start, x.pitch)):
             pitch = clamp_piano_pitch(n.pitch)
             st, en = n.start, max(n.start + 0.05, n.end)
-            # Clip fills cleanly before next vocal entrance.
+            # Clip fills (and any pitch-colliding accomp notes) cleanly before next vocal entrance.
             entering = [v for v in locked_vocal if st + 0.05 < v.start < en + 0.03]
             if (
                 entering
                 and _active_vocal_pitch_floor(locked_vocal, st, st + 0.04, pad=0.015) is None
             ):
-                en = max(st + 0.04, min(v.start for v in entering) - 0.14)
-                if en <= st + 0.05:
-                    dropped += 1
-                    continue
-                trimmed += 1
+                entering_floor = min(v.pitch for v in entering)
+                if n.voice == "rh_fill" or pitch > entering_floor - min_gap_semitones:
+                    en = max(st + 0.04, min(v.start for v in entering) - 0.14)
+                    if en <= st + 0.05:
+                        dropped += 1
+                        continue
+                    trimmed += 1
 
             v_floor = _active_vocal_pitch_floor(locked_vocal, st, en, pad=0.025)
             if v_floor is not None:
@@ -361,7 +383,9 @@ def compose_vocal_piano_arrangement(
     if vocal_notes:
         pitches_sorted = sorted(n.pitch for n in vocal_notes)
         median_pitch = pitches_sorted[len(pitches_sorted) // 2]
-        if median_pitch < 64 and max(pitches_sorted) + 12 <= 96:
+        p95_idx = min(len(pitches_sorted) - 1, int(0.95 * (len(pitches_sorted) - 1)))
+        p95_pitch = pitches_sorted[p95_idx]
+        if median_pitch < 64 and p95_pitch + 12 <= 96:
             octave_shift_st = 12
             vocal_notes = [
                 n.model_copy(update={"pitch": clamp_piano_pitch(n.pitch + 12)}) for n in vocal_notes
@@ -372,7 +396,12 @@ def compose_vocal_piano_arrangement(
             for p in lead_sheet.phrases
         ]
         if lead_sheet.phrases
-        else detect_vocal_phrases(vocal_notes, lead_sheet.tempo_bpm, lead_sheet.time_signature)
+        else detect_vocal_phrases(
+            vocal_notes,
+            lead_sheet.tempo_bpm,
+            lead_sheet.time_signature,
+            beat_times=lead_sheet.beat_times or None,
+        )
     )
 
     total_end = max(
@@ -493,16 +522,18 @@ def compose_vocal_piano_arrangement(
             fst = gap_st + k * step
             fen = min(gap_en, fst + max(0.22, step * 2.1))
             if fen > fst + 0.06:
-                rh_accomp.append(
-                    NoteEvent(
-                        pitch=clamp_piano_pitch(fp),
-                        start=fst,
-                        end=fen,
-                        velocity=max(36, min(60, 44 + k * 3)),
-                        hand="RH" if fp >= 58 else "LH",
-                        voice="rh_fill",
-                    )
+                fill_ev = NoteEvent(
+                    pitch=clamp_piano_pitch(fp),
+                    start=fst,
+                    end=fen,
+                    velocity=max(36, min(60, 44 + k * 3)),
+                    hand="RH" if fp >= 58 else "LH",
+                    voice="rh_fill",
                 )
+                if fp >= 58:
+                    rh_accomp.append(fill_ev)
+                else:
+                    lh_notes.append(fill_ev)
                 rest_fills += 1
 
     # 4. Inject beat-indexed bespoke notes from blueprint (Gemini 4 Neon intros/fills/counter-melodies).

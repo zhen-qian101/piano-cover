@@ -6,13 +6,43 @@ Strictly lazy-imported: importing `piano_cover` or running offline tests never r
 
 from __future__ import annotations
 
+import gc
 import tempfile
 from collections import defaultdict
 from pathlib import Path
 
+from piano_cover.arrange.composer import _clamp_rh_span_keeping_vocal
 from piano_cover.arrange.express import _ensure_no_same_pitch_overlap
+from piano_cover.arrange.hands import enforce_hand_span, group_onset_clusters
 from piano_cover.models import NoteEvent, PianoArrangement
 from piano_cover.render.midi import write_midi
+
+
+def _pair_same_pitch_events(
+    base_starts: list[float],
+    perf_events: list[tuple[float, float, int]],
+    max_dt: float = 0.35,
+) -> list[tuple[int, tuple[float, float, int]]]:
+    """Match sorted base notes to sorted performed notes 1-to-1 within `max_dt`."""
+    if not base_starts or not perf_events:
+        return []
+    if len(base_starts) == len(perf_events) and all(
+        abs(p[0] - b) <= max_dt for b, p in zip(base_starts, perf_events, strict=True)
+    ):
+        return list(enumerate(perf_events))
+    pairs: list[tuple[int, tuple[float, float, int]]] = []
+    p_idx = 0
+    n_perf = len(perf_events)
+    for b_idx, b_st in enumerate(base_starts):
+        while p_idx + 1 < n_perf and (
+            perf_events[p_idx + 1][0] <= b_st
+            or abs(perf_events[p_idx + 1][0] - b_st) < abs(perf_events[p_idx][0] - b_st)
+        ):
+            p_idx += 1
+        if p_idx < n_perf and abs(perf_events[p_idx][0] - b_st) <= max_dt:
+            pairs.append((b_idx, perf_events[p_idx]))
+            p_idx += 1
+    return pairs
 
 
 def _match_and_blend_notes(
@@ -36,9 +66,9 @@ def _match_and_blend_notes(
     for pitch, idxs in base_by_pitch.items():
         idxs_sorted = sorted(idxs, key=lambda i: base_notes[i].start)
         p_list = by_pitch.get(pitch, [])
-        if len(p_list) != len(idxs_sorted):
-            continue
-        for i, (pst, pen, pvel) in zip(idxs_sorted, p_list, strict=True):
+        pairs = _pair_same_pitch_events([base_notes[i].start for i in idxs_sorted], p_list)
+        for local_idx, (pst, pen, pvel) in pairs:
+            i = idxs_sorted[local_idx]
             bn = base_notes[i]
             # Clamp neural timing shift to ±120 ms so pop vocal groove never drifts wildly.
             d_st = max(-0.12, min(0.12, pst - bn.start))
@@ -74,6 +104,7 @@ def apply_symupe_pianoflow(
         return arrangement, {"applied": False, "reason": f"symupe unavailable: {exc}"}
 
     dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+    generator = None
     try:
         with tempfile.TemporaryDirectory(prefix="pc_symupe_") as td:
             in_mid = Path(td) / "score_in.mid"
@@ -97,6 +128,12 @@ def apply_symupe_pianoflow(
             pm = pretty_midi.PrettyMIDI(str(out_mid))
     except Exception as exc:
         return arrangement, {"applied": False, "reason": f"PianoFlow inference failed: {exc}"}
+    finally:
+        if generator is not None:
+            del generator
+        gc.collect()
+        if dev_str == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     all_perf = [
         (int(n.pitch), float(n.start), float(n.end), int(n.velocity))
@@ -123,9 +160,9 @@ def apply_symupe_pianoflow(
     for pitch, idxs in by_pitch_base.items():
         idxs_sorted = sorted(idxs, key=lambda i: combined[i].start)
         p_list = by_pitch_perf.get(pitch, [])
-        if len(p_list) != len(idxs_sorted):
-            continue
-        for i, (pst, pen, pvel) in zip(idxs_sorted, p_list, strict=True):
+        pairs = _pair_same_pitch_events([combined[i].start for i in idxs_sorted], p_list)
+        for local_idx, (pst, pen, pvel) in pairs:
+            i = idxs_sorted[local_idx]
             bn = combined[i]
             is_vocal = bn.voice == "vocal_lead"
             a = alpha_vocal if is_vocal else alpha_accomp
@@ -154,8 +191,25 @@ def apply_symupe_pianoflow(
             if ov and n.velocity > max(26, min(ov) - 20):
                 pool[i] = n.model_copy(update={"velocity": max(26, min(ov) - 20)})
 
-    rh_clean = _ensure_no_same_pitch_overlap(rh_out, min_gap_sec=0.025)
-    lh_clean = _ensure_no_same_pitch_overlap(lh_out, min_gap_sec=0.025)
+    rh_clean = rh_out
+    lh_clean = lh_out
+    for _pass in range(3):
+        rh_clean = _ensure_no_same_pitch_overlap(
+            _clamp_rh_span_keeping_vocal(rh_clean, max_span=12), min_gap_sec=0.025
+        )
+        lh_clean = _ensure_no_same_pitch_overlap(
+            enforce_hand_span(lh_clean, max_span=12, keep_top=False), min_gap_sec=0.025
+        )
+        rh_ok = all(
+            max(n.pitch for n in c) - min(n.pitch for n in c) <= 12
+            for c in group_onset_clusters(rh_clean)
+        )
+        lh_ok = all(
+            max(n.pitch for n in c) - min(n.pitch for n in c) <= 12
+            for c in group_onset_clusters(lh_clean)
+        )
+        if rh_ok and lh_ok:
+            break
 
     out_arr = arrangement.model_copy(update={"rh_notes": rh_clean, "lh_notes": lh_clean})
     return out_arr, {

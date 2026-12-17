@@ -17,9 +17,12 @@ Strictly lazy-imports `moderngl` so offline tests / CPU environments never fail.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
+import queue
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -213,9 +216,14 @@ def extract_audio_reactive_features(
         mid_sig = sosfilt(bp, mono)
 
         hop = max(1, int(round(sr / float(fps))))
+        n_full = min(n_frames, len(mono) // hop)
         sub_env = np.zeros(n_frames, dtype=np.float32)
         mid_env = np.zeros(n_frames, dtype=np.float32)
-        for i in range(n_frames):
+        if n_full > 0:
+            end_s = n_full * hop
+            sub_env[:n_full] = np.sqrt(np.mean(sub_sig[:end_s].reshape(n_full, hop) ** 2, axis=1))
+            mid_env[:n_full] = np.sqrt(np.mean(mid_sig[:end_s].reshape(n_full, hop) ** 2, axis=1))
+        for i in range(n_full, n_frames):
             s0 = i * hop
             s1 = min(len(mono), s0 + hop)
             if s1 > s0:
@@ -360,8 +368,41 @@ def _build_hud_rgba(
     return np.asarray(img, dtype=np.uint8)
 
 
-def _probe_video_encoder(ffmpeg_bin: str) -> list[str]:
+def _compute_video_bitrate_budget(
+    duration_sec: float,
+    max_mp4_bytes: int,
+) -> tuple[int, int, int, int, int]:
+    """Return `(audio_kbps, target_video_kbps, max_video_kbps, crf_x264, cq_nvenc)`."""
+    dur = max(1.0, float(duration_sec))
+    audio_kbps = 192 if dur <= 160.0 else (160 if dur <= 240.0 else 128)
+    if max_mp4_bytes <= 0:
+        return audio_kbps, 1200, 1500, 21, 23
+
+    target_bytes = int(min(22 * 1024 * 1024, max_mp4_bytes * 0.94))
+    avail_total_kbps = (target_bytes * 8.0 / 1000.0) / dur * 0.95
+    max_video_kbps = max(400, min(1550, int(avail_total_kbps - audio_kbps)))
+    target_video_kbps = max(350, min(1250, int(max_video_kbps * 0.88)))
+    if max_video_kbps >= 1200:
+        crf_x264, cq_nvenc = 21, 23
+    elif max_video_kbps >= 850:
+        crf_x264, cq_nvenc = 23, 25
+    else:
+        crf_x264, cq_nvenc = 25, 27
+    return audio_kbps, target_video_kbps, max_video_kbps, crf_x264, cq_nvenc
+
+
+def _probe_video_encoder(
+    ffmpeg_bin: str,
+    *,
+    fps: int = 60,
+    target_video_kbps: int = 1200,
+    max_video_kbps: int = 1400,
+    crf: int = 21,
+    cq: int = 23,
+) -> list[str]:
     """Use `h264_nvenc` if driver/API matches; otherwise fall back cleanly to tuned `libx264`."""
+    gop = str(max(30, int(fps) * 2))
+    buf_kbps = max_video_kbps * 2
     try:
         probe = subprocess.run(
             [
@@ -391,13 +432,15 @@ def _probe_video_encoder(ffmpeg_bin: str) -> list[str]:
                 "-rc",
                 "vbr",
                 "-cq",
-                "23",
+                str(cq),
                 "-b:v",
-                "1200k",
+                f"{target_video_kbps}k",
                 "-maxrate",
-                "1800k",
+                f"{max_video_kbps}k",
                 "-bufsize",
-                "3600k",
+                f"{buf_kbps}k",
+                "-g",
+                gop,
                 "-pix_fmt",
                 "yuv420p",
             ]
@@ -407,18 +450,114 @@ def _probe_video_encoder(ffmpeg_bin: str) -> list[str]:
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        "veryfast",
         "-crf",
-        "21",
+        str(crf),
         "-maxrate",
-        "1400k",
+        f"{max_video_kbps}k",
         "-bufsize",
-        "2800k",
+        f"{buf_kbps}k",
+        "-g",
+        gop,
         "-x264-params",
         "aq-mode=3:aq-strength=1.1:deblock=-1,-1",
         "-pix_fmt",
         "yuv420p",
     ]
+
+
+def _enforce_mp4_size_cap(
+    ffmpeg_bin: str,
+    mp4_path: Path,
+    max_mp4_bytes: int,
+    fps: int,
+    encoder_used: str,
+    base_crf: int,
+    base_cq: int,
+    base_maxrate_kbps: int,
+) -> int:
+    """Re-encode video stream with stepped-up CRF/CQ if dense tracks exceed `max_mp4_bytes`."""
+    if max_mp4_bytes <= 0 or not mp4_path.is_file():
+        return 0
+    passes = 0
+    target_bytes = int(min(22 * 1024 * 1024, max_mp4_bytes * 0.94))
+    cur_maxrate = base_maxrate_kbps
+    gop = str(max(30, int(fps) * 2))
+
+    for attempt in range(1, 4):
+        cur_size = mp4_path.stat().st_size
+        if cur_size <= max_mp4_bytes:
+            break
+        ratio = max(0.45, min(0.90, (target_bytes / float(cur_size)) * 0.90))
+        cur_maxrate = max(320, int(cur_maxrate * ratio))
+        cur_target = max(280, int(cur_maxrate * 0.85))
+        step = attempt * 3
+        tmp_mp4 = mp4_path.with_name(f".{mp4_path.stem}.reenc{attempt}.mp4")
+        if encoder_used == "h264_nvenc":
+            v_args = [
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p5",
+                "-rc",
+                "vbr",
+                "-cq",
+                str(min(40, base_cq + step)),
+                "-b:v",
+                f"{cur_target}k",
+                "-maxrate",
+                f"{cur_maxrate}k",
+                "-bufsize",
+                f"{cur_maxrate * 2}k",
+                "-g",
+                gop,
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        else:
+            v_args = [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                str(min(36, base_crf + step)),
+                "-maxrate",
+                f"{cur_maxrate}k",
+                "-bufsize",
+                f"{cur_maxrate * 2}k",
+                "-g",
+                gop,
+                "-x264-params",
+                "aq-mode=3:aq-strength=1.0:deblock=-1,-1",
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(mp4_path),
+            *v_args,
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(tmp_mp4),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if proc.returncode != 0 or not tmp_mp4.is_file():
+                raise RuntimeError(
+                    f"CRF fallback pass {attempt} failed ({proc.returncode}): "
+                    f"{proc.stderr.strip()[-400:]}"
+                )
+            os.replace(tmp_mp4, mp4_path)
+            passes += 1
+        finally:
+            if tmp_mp4.exists():
+                tmp_mp4.unlink(missing_ok=True)
+    return passes
 
 
 # ---------------- GLSL 330 Core Shaders ----------------
@@ -801,23 +940,25 @@ float triDither(vec2 px) {
 }
 
 void main() {
-    vec3 hdr = texture(u_scene, v_uv).rgb + texture(u_bloom, v_uv).rgb * u_bloom_intensity;
+    // Flip Y on GPU so fbo_out row 0 is the top of the frame (zero CPU vertical flip).
+    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    vec3 hdr = texture(u_scene, uv).rgb + texture(u_bloom, uv).rgb * u_bloom_intensity;
 
     // Luminous razor-thin LED hit line separating fallboard reflection & keys.
-    float hit_line = exp(-pow((v_uv.y - u_hit_y) * u_res.y * 0.65, 2.0));
+    float hit_line = exp(-pow((uv.y - u_hit_y) * u_res.y * 0.65, 2.0));
     hdr += mix(u_accent, vec3(1.0), 0.30) * hit_line * (0.14 + 0.28 * u_pedal);
 
     // Subtle bottom timeline progress bar (1.5px razor edge).
-    if (v_uv.y < 0.0032) {
-        vec3 bar_col = (v_uv.x <= u_progress) ? u_accent * 0.9 : vec3(0.06);
+    if (uv.y < 0.0032) {
+        vec3 bar_col = (uv.x <= u_progress) ? u_accent * 0.9 : vec3(0.06);
         hdr = mix(hdr, bar_col, 0.92);
     }
 
     vec3 mapped = pow(acesFilm(hdr), vec3(1.0 / 2.2));
-    // Composite baked Pillow editorial HUD (flip Y because PIL origin is top-left).
-    vec4 hud = texture(u_hud, vec2(v_uv.x, 1.0 - v_uv.y));
+    // Composite baked Pillow editorial HUD (PIL origin is top-left -> sample at v_uv directly).
+    vec4 hud = texture(u_hud, v_uv);
     float ha = hud.a * u_hud_alpha;
-    vec3 final_rgb = mix(mapped, hud.rgb, ha) + triDither(v_uv * u_res);
+    vec3 final_rgb = mix(mapped, hud.rgb, ha) + triDither(uv * u_res);
     f_color = vec4(clamp(final_rgb, 0.0, 1.0), 1.0);
 }
 """
@@ -836,6 +977,7 @@ def render_gpu_piano_video(
     height: int = 1080,
     fps: int = 60,
     lookahead_sec: float = 3.2,
+    max_mp4_bytes: int = 23 * 1024 * 1024,
 ) -> dict[str, object]:
     """Render a 1080p60 HDR glowing falling-notes piano video via headless `ModernGL` EGL."""
     # Ensure NVIDIA EGL ICD is chosen ahead of Mesa renderD128 on headless workstations.
@@ -856,10 +998,15 @@ def render_gpu_piano_video(
 
     info = sf.info(str(wav_path))
     duration_sec = max(1.0, float(info.duration))
-    n_frames = max(2, int(round(duration_sec * fps)))
+    n_frames = max(2, int(math.ceil(duration_sec * fps)))
 
     ctx = moderngl.create_standalone_context(backend="egl")
     gl_renderer = str(ctx.info.get("GL_RENDERER", "unknown"))
+    gl_resources: list[object] = []
+
+    def _track(obj):
+        gl_resources.append(obj)
+        return obj
 
     try:
         # Layout constants in normalized [0, 1] bottom-left OpenGL coordinates.
@@ -876,7 +1023,7 @@ def render_gpu_piano_video(
         all_notes = sorted(
             [*arrangement.rh_notes, *arrangement.lh_notes], key=lambda n: (n.start, n.pitch)
         )
-        # Precompute static arrays for ultra-fast per-frame slicing.
+        # Precompute static arrays for ultra-fast vectorized per-frame slicing.
         n_total = len(all_notes)
         n_start = np.array([n.start for n in all_notes], dtype=np.float32)
         n_end = np.array([n.end for n in all_notes], dtype=np.float32)
@@ -916,70 +1063,81 @@ def render_gpu_piano_video(
             meta_line,
             preset,
         )
-        hud_tex = ctx.texture((width, height), 4, hud_rgba.tobytes())
+        hud_tex = _track(ctx.texture((width, height), 4, hud_rgba.tobytes()))
         hud_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
 
         # Compile GLSL programs.
-        quad_vbo = ctx.buffer(
-            np.array([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype="f4").tobytes()
+        quad_vbo = _track(
+            ctx.buffer(np.array([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype="f4").tobytes())
         )
-        prog_bg = ctx.program(vertex_shader=_QUAD_VERT, fragment_shader=_BG_FRAG)
-        prog_note = ctx.program(vertex_shader=_NOTE_VERT, fragment_shader=_NOTE_FRAG)
-        prog_beam = ctx.program(vertex_shader=_NOTE_VERT, fragment_shader=_BEAM_FRAG)
-        prog_part = ctx.program(vertex_shader=_PARTICLE_VERT, fragment_shader=_PARTICLE_FRAG)
-        prog_down = ctx.program(vertex_shader=_QUAD_VERT, fragment_shader=_KAWASE_DOWN_FRAG)
-        prog_up = ctx.program(vertex_shader=_QUAD_VERT, fragment_shader=_KAWASE_UP_FRAG)
-        prog_key = ctx.program(vertex_shader=_KEY_VERT, fragment_shader=_KEY_FRAG)
-        prog_comp = ctx.program(vertex_shader=_QUAD_VERT, fragment_shader=_COMP_FRAG)
+        prog_bg = _track(ctx.program(vertex_shader=_QUAD_VERT, fragment_shader=_BG_FRAG))
+        prog_note = _track(ctx.program(vertex_shader=_NOTE_VERT, fragment_shader=_NOTE_FRAG))
+        prog_beam = _track(ctx.program(vertex_shader=_NOTE_VERT, fragment_shader=_BEAM_FRAG))
+        prog_part = _track(
+            ctx.program(vertex_shader=_PARTICLE_VERT, fragment_shader=_PARTICLE_FRAG)
+        )
+        prog_down = _track(ctx.program(vertex_shader=_QUAD_VERT, fragment_shader=_KAWASE_DOWN_FRAG))
+        prog_up = _track(ctx.program(vertex_shader=_QUAD_VERT, fragment_shader=_KAWASE_UP_FRAG))
+        prog_key = _track(ctx.program(vertex_shader=_KEY_VERT, fragment_shader=_KEY_FRAG))
+        prog_comp = _track(ctx.program(vertex_shader=_QUAD_VERT, fragment_shader=_COMP_FRAG))
 
-        vao_bg = ctx.simple_vertex_array(prog_bg, quad_vbo, "in_pos")
-        vao_down = ctx.simple_vertex_array(prog_down, quad_vbo, "in_pos")
-        vao_up = ctx.simple_vertex_array(prog_up, quad_vbo, "in_pos")
-        vao_comp = ctx.simple_vertex_array(prog_comp, quad_vbo, "in_pos")
+        vao_bg = _track(ctx.simple_vertex_array(prog_bg, quad_vbo, "in_pos"))
+        vao_down = _track(ctx.simple_vertex_array(prog_down, quad_vbo, "in_pos"))
+        vao_up = _track(ctx.simple_vertex_array(prog_up, quad_vbo, "in_pos"))
+        vao_comp = _track(ctx.simple_vertex_array(prog_comp, quad_vbo, "in_pos"))
 
-        # Instance buffers (pre-allocated generous capacities).
+        # Instance buffers (dedicated beam buffer avoids re-uploading note_data twice per frame).
         max_notes_vis = 1024
-        note_inst_buf = ctx.buffer(reserve=max_notes_vis * 12 * 4, dynamic=True)
-        vao_note = ctx.vertex_array(
-            prog_note,
-            [
-                (quad_vbo, "2f", "in_pos"),
-                (note_inst_buf, "4f 4f 4f /i", "in_rect", "in_col_hdr", "in_meta"),
-            ],
+        note_inst_buf = _track(ctx.buffer(reserve=max_notes_vis * 12 * 4, dynamic=True))
+        beam_inst_buf = _track(ctx.buffer(reserve=max_notes_vis * 12 * 4, dynamic=True))
+        vao_note = _track(
+            ctx.vertex_array(
+                prog_note,
+                [
+                    (quad_vbo, "2f", "in_pos"),
+                    (note_inst_buf, "4f 4f 4f /i", "in_rect", "in_col_hdr", "in_meta"),
+                ],
+            )
         )
-        vao_beam = ctx.vertex_array(
-            prog_beam,
-            [
-                (quad_vbo, "2f", "in_pos"),
-                (note_inst_buf, "4f 4f 4f /i", "in_rect", "in_col_hdr", "in_meta"),
-            ],
+        vao_beam = _track(
+            ctx.vertex_array(
+                prog_beam,
+                [
+                    (quad_vbo, "2f", "in_pos"),
+                    (beam_inst_buf, "4f 4f 4f /i", "in_rect", "in_col_hdr", "in_meta"),
+                ],
+            )
         )
 
         max_particles = 2800
-        part_inst_buf = ctx.buffer(reserve=max_particles * 8 * 4, dynamic=True)
-        vao_part = ctx.vertex_array(
-            prog_part,
-            [
-                (quad_vbo, "2f", "in_pos"),
-                (part_inst_buf, "4f 4f /i", "in_pxy_sz_life", "in_col_hdr"),
-            ],
+        part_inst_buf = _track(ctx.buffer(reserve=max_particles * 8 * 4, dynamic=True))
+        vao_part = _track(
+            ctx.vertex_array(
+                prog_part,
+                [
+                    (quad_vbo, "2f", "in_pos"),
+                    (part_inst_buf, "4f 4f /i", "in_pxy_sz_life", "in_col_hdr"),
+                ],
+            )
         )
 
-        key_inst_buf = ctx.buffer(reserve=88 * 12 * 4, dynamic=True)
-        vao_key = ctx.vertex_array(
-            prog_key,
-            [
-                (quad_vbo, "2f", "in_pos"),
-                (key_inst_buf, "4f 4f 4f /i", "in_rect", "in_spill_hdr", "in_meta"),
-            ],
+        key_inst_buf = _track(ctx.buffer(reserve=88 * 12 * 4, dynamic=True))
+        vao_key = _track(
+            ctx.vertex_array(
+                prog_key,
+                [
+                    (quad_vbo, "2f", "in_pos"),
+                    (key_inst_buf, "4f 4f 4f /i", "in_rect", "in_spill_hdr", "in_meta"),
+                ],
+            )
         )
 
         # HDR scene FBO + 4-level Dual Kawase bloom pyramid (RGBA16F) + final RGBA8 output FBO.
-        scene_tex = ctx.texture((width, height), 4, dtype="f2")
+        scene_tex = _track(ctx.texture((width, height), 4, dtype="f2"))
         scene_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
         scene_tex.repeat_x = False
         scene_tex.repeat_y = False
-        fbo_scene = ctx.framebuffer(color_attachments=[scene_tex])
+        fbo_scene = _track(ctx.framebuffer(color_attachments=[scene_tex]))
 
         bloom_sizes = [
             (max(2, width // (2**lvl)), max(2, height // (2**lvl))) for lvl in range(1, 5)
@@ -987,15 +1145,15 @@ def render_gpu_piano_video(
         bloom_texs = []
         bloom_fbos = []
         for bw, bh in bloom_sizes:
-            bt = ctx.texture((bw, bh), 4, dtype="f2")
+            bt = _track(ctx.texture((bw, bh), 4, dtype="f2"))
             bt.filter = (moderngl.LINEAR, moderngl.LINEAR)
             bt.repeat_x = False
             bt.repeat_y = False
             bloom_texs.append(bt)
-            bloom_fbos.append(ctx.framebuffer(color_attachments=[bt]))
+            bloom_fbos.append(_track(ctx.framebuffer(color_attachments=[bt])))
 
-        out_tex = ctx.texture((width, height), 4, dtype="f1")
-        fbo_out = ctx.framebuffer(color_attachments=[out_tex])
+        out_tex = _track(ctx.texture((width, height), 4, dtype="f1"))
+        fbo_out = _track(ctx.framebuffer(color_attachments=[out_tex]))
 
         # Static shader uniforms.
         prog_bg["u_bg_top"].value = preset.bg_top
@@ -1041,26 +1199,28 @@ def render_gpu_piano_video(
             cx: float, rgb: np.ndarray, hdr_g: float, vel_n: float, count: int
         ) -> None:
             nonlocal p_cursor
-            for _ in range(count):
-                idx = p_cursor % max_particles
-                p_cursor += 1
-                p_pos[idx, 0] = cx + float(rng.uniform(-0.008, 0.008))
-                p_pos[idx, 1] = hit_y + float(rng.uniform(-0.004, 0.008))
-                angle = float(rng.uniform(0.28 * math.pi, 0.72 * math.pi))
-                spd = float(rng.uniform(0.055, 0.24)) * (0.65 + 0.75 * vel_n)
-                p_vel[idx, 0] = math.cos(angle) * spd * 0.65
-                p_vel[idx, 1] = math.sin(angle) * spd
-                ml = float(rng.uniform(0.38, 1.15))
-                p_max_life[idx] = ml
-                p_life[idx] = ml
-                p_size[idx] = float(rng.uniform(0.0045, 0.0155)) * (0.8 + 0.45 * vel_n)
-                p_col[idx] = rgb
-                p_hdr[idx] = hdr_g * float(rng.uniform(0.75, 1.35))
+            idxs = (np.arange(count) + p_cursor) % max_particles
+            p_cursor += count
+            p_pos[idxs, 0] = cx + rng.uniform(-0.008, 0.008, size=count).astype(np.float32)
+            p_pos[idxs, 1] = hit_y + rng.uniform(-0.004, 0.008, size=count).astype(np.float32)
+            angles = rng.uniform(0.28 * math.pi, 0.72 * math.pi, size=count).astype(np.float32)
+            spds = rng.uniform(0.055, 0.24, size=count).astype(np.float32) * (0.65 + 0.75 * vel_n)
+            p_vel[idxs, 0] = np.cos(angles) * spds * 0.65
+            p_vel[idxs, 1] = np.sin(angles) * spds
+            mls = rng.uniform(0.38, 1.15, size=count).astype(np.float32)
+            p_max_life[idxs] = mls
+            p_life[idxs] = mls
+            p_size[idxs] = rng.uniform(0.0045, 0.0155, size=count).astype(np.float32) * (
+                0.8 + 0.45 * vel_n
+            )
+            p_col[idxs] = rgb
+            p_hdr[idxs] = hdr_g * rng.uniform(0.75, 1.35, size=count).astype(np.float32)
 
-        # Precompute static ordered white/black key lists (white first, black on top).
+        # Precompute static ordered white/black key lists + (88, 88) LED spill weight matrix.
         white_midis = [m for m in range(21, 109) if m % 12 not in BLACK_CLASSES]
         black_midis = [m for m in range(21, 109) if m % 12 in BLACK_CLASSES]
         ordered_midis = white_midis + black_midis
+        ordered_midis_arr = np.array(ordered_midis, dtype=np.int32)
         key_arr_static = np.zeros((88, 12), dtype=np.float32)
         for ki, m in enumerate(ordered_midis):
             kr = key_rects[m]
@@ -1070,8 +1230,28 @@ def render_gpu_piano_video(
             key_arr_static[ki, 3] = kb_h - 0.002
             key_arr_static[ki, 8] = 1.0 if kr.is_black else 0.0
 
-        # Launch single-pass FFmpeg encoder.
-        enc_args = _probe_video_encoder(ffmpeg_bin)
+        # Spill matrix maps MIDI pitch [21..108] glow -> ordered key index [0..87] (dists <= 4).
+        midi_grid = np.arange(21, 109, dtype=np.int32)
+        dist_mat = np.abs(ordered_midis_arr[:, None] - midi_grid[None, :])
+        spill_weight_mat = np.where(
+            dist_mat <= 4,
+            1.0 / (1.0 + 0.65 * dist_mat.astype(np.float32)),
+            0.0,
+        ).astype(np.float32)
+        key_data = key_arr_static.copy()
+
+        # Duration-aware bitrate budget targeting <= 22 MiB (strictly below Cloudflare R2 25 MiB).
+        audio_kbps, target_v_kbps, max_v_kbps, base_crf, base_cq = _compute_video_bitrate_budget(
+            duration_sec, max_mp4_bytes
+        )
+        enc_args = _probe_video_encoder(
+            ffmpeg_bin,
+            fps=fps,
+            target_video_kbps=target_v_kbps,
+            max_video_kbps=max_v_kbps,
+            crf=base_crf,
+            cq=base_cq,
+        )
         encoder_used = enc_args[enc_args.index("-c:v") + 1]
         cmd = [
             ffmpeg_bin,
@@ -1081,7 +1261,7 @@ def render_gpu_piano_video(
             "-vcodec",
             "rawvideo",
             "-pix_fmt",
-            "rgba",
+            "rgb24",
             "-s",
             f"{width}x{height}",
             "-r",
@@ -1094,7 +1274,7 @@ def render_gpu_piano_video(
             "-c:a",
             "aac",
             "-b:a",
-            "192k",
+            f"{audio_kbps}k",
             "-shortest",
             "-movflags",
             "+faststart",
@@ -1103,15 +1283,44 @@ def render_gpu_piano_video(
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         assert proc.stdin is not None
 
+        # Zero-copy reusable RGB24 buffer pool + async pipe writer overlapping GPU & libx264.
+        frame_bytes_len = width * height * 3
+        free_bufs: queue.Queue[bytearray] = queue.Queue()
+        write_q: queue.Queue[bytearray | None] = queue.Queue()
+        for _ in range(4):
+            free_bufs.put(bytearray(frame_bytes_len))
+        writer_err: list[BaseException] = []
+
+        def _pipe_writer() -> None:
+            try:
+                assert proc.stdin is not None
+                while True:
+                    buf = write_q.get()
+                    if buf is None:
+                        break
+                    proc.stdin.write(buf)
+                    free_bufs.put(buf)
+            except BaseException as exc:
+                writer_err.append(exc)
+                # Unblock main loop if waiting on free_bufs.
+                free_bufs.put(bytearray(frame_bytes_len))
+
+        writer_thread = threading.Thread(target=_pipe_writer, daemon=True)
+        writer_thread.start()
+
         dt = 1.0 / float(fps)
         triggered = np.zeros(n_total, dtype=bool)
         key_afterglow = np.zeros(109, dtype=np.float32)
         key_glow_col = np.zeros((109, 3), dtype=np.float32)
         key_vel_mem = np.zeros(109, dtype=np.float32)
         poster_saved = False
+        render_failed = False
 
         try:
             for f_idx in range(n_frames):
+                if writer_err:
+                    raise RuntimeError(f"FFmpeg stdin writer failed: {writer_err[0]}")
+
                 t = f_idx * dt
                 sub_v = float(sub_rms[f_idx])
                 mid_v = float(mid_rms[f_idx])
@@ -1127,11 +1336,13 @@ def render_gpu_piano_video(
                 # Update key state & spawn velocity-triggered sparks on note-on.
                 decay_k = float(0.84 + 0.08 * ped_v)
                 key_afterglow *= decay_k
-                active_now = np.zeros(109, dtype=bool)
-                for i in vis_idx:
-                    if n_start[i] <= t <= n_end[i]:
+                if len(vis_idx) > 0:
+                    v_start = n_start[vis_idx]
+                    v_end = n_end[vis_idx]
+                    act_mask = (v_start <= t) & (t <= v_end)
+                    act_vis = vis_idx[act_mask]
+                    for i in act_vis:
                         p = int(n_pitch[i])
-                        active_now[p] = True
                         key_afterglow[p] = 1.0
                         key_glow_col[p] = n_col[i]
                         key_vel_mem[p] = max(key_vel_mem[p] * 0.7, float(n_vel[i]))
@@ -1158,41 +1369,42 @@ def render_gpu_piano_video(
                     p_vel[alive, 1] = p_vel[alive, 1] * 0.978 + 0.032 * dt
                     p_pos[alive] += p_vel[alive] * dt
 
-                # Build instance arrays for falling notes & vertical flare beams.
+                # Build vectorized instance arrays for falling notes & vertical flare beams.
                 n_vis = len(vis_idx)
-                note_data = np.zeros((n_vis, 12), dtype=np.float32)
-                beam_rows: list[np.ndarray] = []
-                for k, i in enumerate(vis_idx):
-                    pad = 0.0007
-                    y0 = hit_y + max(0.0, (float(n_start[i]) - t) / lookahead_sec) * note_span_y
-                    y1 = (
-                        hit_y
-                        + min(lookahead_sec, float(n_end[i]) - t) / lookahead_sec * note_span_y
-                    )
-                    if y1 - y0 < 0.005:
-                        y1 = y0 + 0.005
-                    act = 1.0 if (n_start[i] <= t <= n_end[i]) else 0.0
-                    note_data[k, 0] = float(n_x0[i]) + pad
-                    note_data[k, 1] = y0
-                    note_data[k, 2] = float(n_x1[i]) - pad
-                    note_data[k, 3] = y1
-                    note_data[k, 4:7] = n_col[i]
-                    note_data[k, 7] = n_hdr[i]
-                    note_data[k, 8] = act
-                    note_data[k, 9] = n_vel[i]
-                    note_data[k, 10] = n_is_black[i]
-                    note_data[k, 11] = preset.beam_strength * float(n_spark[i])
-                    if act > 0.5 and (n_spark[i] >= 0.45 or n_vel[i] >= 0.72):
-                        bx0 = float(n_cx[i]) - 0.014
-                        bx1 = float(n_cx[i]) + 0.014
-                        brow = note_data[k].copy()
-                        brow[0], brow[1], brow[2], brow[3] = (
-                            bx0,
-                            hit_y,
-                            bx1,
-                            hit_y + 0.30 + 0.24 * float(n_vel[i]),
-                        )
-                        beam_rows.append(brow)
+                note_data: np.ndarray | None = None
+                beam_np: np.ndarray | None = None
+                if n_vis > 0:
+                    pad = np.float32(0.0007)
+                    v_start = n_start[vis_idx]
+                    v_end = n_end[vis_idx]
+                    v_vel = n_vel[vis_idx]
+                    v_spark = n_spark[vis_idx]
+                    y0 = hit_y + np.maximum(0.0, (v_start - t) / lookahead_sec) * note_span_y
+                    y1 = hit_y + np.minimum(lookahead_sec, v_end - t) / lookahead_sec * note_span_y
+                    y1 = np.maximum(y1, y0 + 0.005)
+                    act_f = ((v_start <= t) & (t <= v_end)).astype(np.float32)
+
+                    note_data = np.empty((n_vis, 12), dtype=np.float32)
+                    note_data[:, 0] = n_x0[vis_idx] + pad
+                    note_data[:, 1] = y0
+                    note_data[:, 2] = n_x1[vis_idx] - pad
+                    note_data[:, 3] = y1
+                    note_data[:, 4:7] = n_col[vis_idx]
+                    note_data[:, 7] = n_hdr[vis_idx]
+                    note_data[:, 8] = act_f
+                    note_data[:, 9] = v_vel
+                    note_data[:, 10] = n_is_black[vis_idx]
+                    note_data[:, 11] = preset.beam_strength * v_spark
+
+                    beam_sel = (act_f > 0.5) & ((v_spark >= 0.45) | (v_vel >= 0.72))
+                    if np.any(beam_sel):
+                        beam_np = note_data[beam_sel].copy()
+                        b_cx = n_cx[vis_idx[beam_sel]]
+                        b_vel = v_vel[beam_sel]
+                        beam_np[:, 0] = b_cx - 0.014
+                        beam_np[:, 1] = hit_y
+                        beam_np[:, 2] = b_cx + 0.014
+                        beam_np[:, 3] = hit_y + 0.30 + 0.24 * b_vel
 
                 # --- PASS 1: HDR Scene Background ---
                 fbo_scene.use()
@@ -1204,19 +1416,17 @@ def render_gpu_piano_video(
                 vao_bg.render(moderngl.TRIANGLE_STRIP)
 
                 ctx.enable(moderngl.BLEND)
-                if n_vis > 0:
-                    note_inst_buf.write(note_data.tobytes())
+                if note_data is not None:
+                    note_inst_buf.write(note_data)
                     # --- PASS 2A: Mirrored Fallboard Reflection ---
                     ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE)
                     prog_note["u_reflect"].value = 1.0
                     vao_note.render(moderngl.TRIANGLE_STRIP, instances=n_vis)
 
                     # --- PASS 2B: Active Vertical Impact Flare Beams ---
-                    if beam_rows:
-                        beam_np = np.stack(beam_rows, axis=0)
-                        note_inst_buf.write(beam_np.tobytes())
-                        vao_beam.render(moderngl.TRIANGLE_STRIP, instances=len(beam_rows))
-                        note_inst_buf.write(note_data.tobytes())
+                    if beam_np is not None:
+                        beam_inst_buf.write(beam_np)
+                        vao_beam.render(moderngl.TRIANGLE_STRIP, instances=len(beam_np))
 
                     # --- PASS 2C: SDF Bevelled Neon-Glass Note Capsules ---
                     ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
@@ -1226,13 +1436,13 @@ def render_gpu_piano_video(
                 # --- PASS 3: Additive GPU Ember/Spark Particles ---
                 alive_idx = np.flatnonzero(p_life > 0.0)
                 if len(alive_idx) > 0:
-                    part_data = np.zeros((len(alive_idx), 8), dtype=np.float32)
+                    part_data = np.empty((len(alive_idx), 8), dtype=np.float32)
                     part_data[:, 0:2] = p_pos[alive_idx]
                     part_data[:, 2] = p_size[alive_idx]
                     part_data[:, 3] = np.clip(p_life[alive_idx] / p_max_life[alive_idx], 0.0, 1.0)
                     part_data[:, 4:7] = p_col[alive_idx]
                     part_data[:, 7] = p_hdr[alive_idx]
-                    part_inst_buf.write(part_data.tobytes())
+                    part_inst_buf.write(part_data)
                     ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE)
                     vao_part.render(moderngl.TRIANGLE_STRIP, instances=len(alive_idx))
 
@@ -1257,29 +1467,24 @@ def render_gpu_piano_video(
                     prog_up["u_offset"].value = preset.bloom_spread * 1.15
                     vao_up.render(moderngl.TRIANGLE_STRIP)
 
-                # --- PASS 5: Sculpted 3D 88-Key Keyboard + ±2.5-Key Additive LED Spill ---
+                # --- PASS 5: Sculpted 3D 88-Key Keyboard + Vectorized ±4-Key LED Spill ---
                 fbo_scene.use()
-                key_data = key_arr_static.copy()
-                # Compute inverse-distance additive LED spill from glowing keys.
-                glow_pitches = np.flatnonzero(key_afterglow > 0.04)
-                for ki, m in enumerate(ordered_midis):
-                    act_val = float(key_afterglow[m])
-                    spill_rgb = key_glow_col[m] * act_val
-                    spill_amt = 0.0
-                    if len(glow_pitches) > 0:
-                        dists = np.abs(glow_pitches - m)
-                        near = glow_pitches[dists <= 4]
-                        if len(near) > 0:
-                            w = key_afterglow[near] / (1.0 + 0.65 * np.abs(near - m))
-                            tot_w = float(np.sum(w))
-                            if act_val < 0.05 and tot_w > 0.0:
-                                spill_rgb = np.sum(key_glow_col[near] * w[:, None], axis=0) / tot_w
-                            spill_amt = min(1.0, tot_w * 0.65)
-                    key_data[ki, 4:7] = spill_rgb
-                    key_data[ki, 7] = act_val
-                    key_data[ki, 9] = float(key_vel_mem[m])
-                    key_data[ki, 10] = spill_amt
-                key_inst_buf.write(key_data.tobytes())
+                glow_88 = key_afterglow[21:109]
+                glow_active = np.where(glow_88 > 0.04, glow_88, 0.0)
+                tot_w = spill_weight_mat @ glow_active
+                weighted_rgb = spill_weight_mat @ (key_glow_col[21:109] * glow_active[:, None])
+                act_ord = key_afterglow[ordered_midis_arr]
+                direct_rgb = key_glow_col[ordered_midis_arr] * act_ord[:, None]
+                use_spill = (act_ord < 0.05) & (tot_w > 0.0)
+                key_data[:, 4:7] = np.where(
+                    use_spill[:, None],
+                    weighted_rgb / np.maximum(tot_w[:, None], 1e-6),
+                    direct_rgb,
+                )
+                key_data[:, 7] = act_ord
+                key_data[:, 9] = key_vel_mem[ordered_midis_arr]
+                key_data[:, 10] = np.minimum(1.0, tot_w * 0.65)
+                key_inst_buf.write(key_data)
                 vao_key.render(moderngl.TRIANGLE_STRIP, instances=88)
 
                 # --- PASS 6: ACES Filmic Tonemap + Blue-Noise Dither + Editorial HUD ---
@@ -1287,41 +1492,74 @@ def render_gpu_piano_video(
                 scene_tex.use(0)
                 bloom_texs[0].use(1)
                 hud_tex.use(2)
-                # Keep full HUD opacity on intro (0–3.5s), outro (last 3.5s), and poster; else subtle 42%.
-                is_poster = f_idx == poster_frame
-                if is_poster or t <= 3.2 or t >= duration_sec - 3.2:
+                # Keep smooth HUD fade in video stream (never flash full opacity on poster_frame!).
+                if t <= 3.2 or t >= duration_sec - 3.2:
                     hud_alpha = 1.0
                 elif t <= 4.5:
                     hud_alpha = 1.0 - 0.58 * ((t - 3.2) / 1.3)
                 else:
                     hud_alpha = 0.42
                 prog_comp["u_hud_alpha"].value = hud_alpha
-                prog_comp["u_progress"].value = t / duration_sec
+                prog_comp["u_progress"].value = min(1.0, t / duration_sec)
                 prog_comp["u_pedal"].value = ped_v
                 vao_comp.render(moderngl.TRIANGLE_STRIP)
 
-                raw_bytes = fbo_out.read(components=4, alignment=1)
-                # OpenGL origin is bottom-left; flip rows cleanly for FFmpeg & Pillow.
-                frame_rgba = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((height, width, 4))[
-                    ::-1
-                ]
-                proc.stdin.write(np.ascontiguousarray(frame_rgba).tobytes())
+                out_buf = free_bufs.get()
+                fbo_out.read_into(out_buf, components=3, alignment=1)
+                write_q.put(out_buf)
 
-                if is_poster and not poster_saved:
+                # Capture crisp full-opacity poster separately without flashing the video stream.
+                if (
+                    f_idx == poster_frame
+                    and not poster_saved
+                    and (poster_path is not None or preview_frame_path is not None)
+                ):
                     poster_saved = True
-                    img_post = Image.fromarray(frame_rgba[:, :, :3], "RGB")
+                    prog_comp["u_hud_alpha"].value = 1.0
+                    vao_comp.render(moderngl.TRIANGLE_STRIP)
+                    poster_buf = bytearray(frame_bytes_len)
+                    fbo_out.read_into(poster_buf, components=3, alignment=1)
+                    img_post = Image.frombuffer(
+                        "RGB", (width, height), poster_buf, "raw", "RGB", 0, 1
+                    ).copy()
                     if poster_path is not None:
                         Path(poster_path).parent.mkdir(parents=True, exist_ok=True)
                         img_post.save(str(poster_path), optimize=True)
                     if preview_frame_path is not None:
                         Path(preview_frame_path).parent.mkdir(parents=True, exist_ok=True)
                         img_post.save(str(preview_frame_path), optimize=True)
+        except Exception:
+            render_failed = True
+            raise
         finally:
-            proc.stdin.close()
-        stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-        rc = proc.wait()
+            write_q.put(None)
+            writer_thread.join(timeout=30.0)
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+            if render_failed:
+                with contextlib.suppress(Exception):
+                    proc.terminate()
+            stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
+            if proc.stderr:
+                proc.stderr.close()
+            rc = proc.wait()
+
+        if writer_err:
+            raise RuntimeError(f"FFmpeg video writer failed: {writer_err[0]} ({stderr_out[-400:]})")
         if rc != 0:
             raise RuntimeError(f"FFmpeg video encode failed ({rc}): {stderr_out[-600:]}")
+
+        # Automatic CRF step-up fallback if a dense track still exceeds Cloudflare R2 safe cap.
+        crf_fallback_passes = _enforce_mp4_size_cap(
+            ffmpeg_bin=ffmpeg_bin,
+            mp4_path=mp4_path,
+            max_mp4_bytes=max_mp4_bytes,
+            fps=fps,
+            encoder_used=encoder_used,
+            base_crf=base_crf,
+            base_cq=base_cq,
+            base_maxrate_kbps=max_v_kbps,
+        )
 
         return {
             "backend": f"moderngl-egl ({gl_renderer})",
@@ -1334,6 +1572,10 @@ def render_gpu_piano_video(
             "duration_sec": round(duration_sec, 2),
             "mp4_bytes": mp4_path.stat().st_size,
             "poster_frame": poster_frame,
+            "crf_fallback_passes": crf_fallback_passes,
         }
     finally:
+        for res in reversed(gl_resources):
+            with contextlib.suppress(Exception):
+                res.release()  # type: ignore[attr-defined]
         ctx.release()

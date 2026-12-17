@@ -51,6 +51,7 @@ export function App() {
   const [requestsError, setRequestsError] = useState(false);
   const [dismissedBannerKey, setDismissedBannerKey] = useState("");
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState("");
   const [deletingTrackId, setDeletingTrackId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState("");
 
@@ -59,6 +60,8 @@ export function App() {
   const requestsInFlightRef = useRef(false);
   const hasSeenInitialRequestsRef = useRef(false);
   const previousStatusesRef = useRef<Map<string, RequestStatus>>(new Map());
+  const tracksRef = useRef<Track[]>(tracks);
+  tracksRef.current = tracks;
   const activeTrackIdRef = useRef(activeTrackId);
   activeTrackIdRef.current = activeTrackId;
   const authUserRef = useRef<AuthUser | null>(authUser);
@@ -176,6 +179,7 @@ export function App() {
     setRequests([]);
     setRequestsLoaded(false);
     setRequestsError(false);
+    setRetryError("");
     setDeleteError("");
     hasSeenInitialRequestsRef.current = false;
     previousStatusesRef.current.clear();
@@ -191,6 +195,15 @@ export function App() {
         for (const req of next) {
           const prev = previousStatusesRef.current.get(req.id);
           if (req.status === "completed" && prev && ACTIVE_REQUEST_STATUSES.has(prev)) {
+            shouldRefreshTracks = true;
+            break;
+          }
+          if (
+            req.status === "completed" &&
+            !prev &&
+            req.track_id &&
+            !tracksRef.current.some((t) => t.id === req.track_id)
+          ) {
             shouldRefreshTracks = true;
             break;
           }
@@ -266,10 +279,16 @@ export function App() {
 
   const bannerRequest = useMemo(() => {
     if (!authUser || requests.length === 0) return null;
-    const active = requests.find((r) => ACTIVE_REQUEST_STATUSES.has(r.status));
-    if (active) return active;
+    // Prefer an actively in-flight request over a newly queued one so live progress stays visible.
+    const inFlight = requests.find(
+      (r) => ACTIVE_REQUEST_STATUSES.has(r.status) && r.status !== "queued",
+    );
+    if (inFlight) return inFlight;
+    const queued = requests.find((r) => r.status === "queued");
+    if (queued) return queued;
 
     const latest = requests[0];
+    if (latest.status === "completed" && !latest.track_id) return null;
     const key = `${latest.id}:${latest.updated_at || latest.created_at}`;
     if (dismissedBannerKey === key) return null;
     const ts = Date.parse(latest.updated_at || latest.created_at);
@@ -369,6 +388,7 @@ export function App() {
   };
 
   const handleAfterOpenCheck = useCallback(() => {
+    setRetryError("");
     void checkAuth();
     if (authUserRef.current) {
       void pollRequests();
@@ -398,6 +418,7 @@ export function App() {
   };
 
   const handleRequestCreated = (created: CoverRequest | null) => {
+    setRetryError("");
     if (created) {
       setRequests((prev) => [created, ...prev.filter((r) => r.id !== created.id)]);
       previousStatusesRef.current.set(created.id, created.status);
@@ -412,6 +433,7 @@ export function App() {
   const handleRetryRequest = async (req: CoverRequest) => {
     if (retryingId) return;
     setRetryingId(req.id);
+    setRetryError("");
     try {
       const payload: {
         query: string;
@@ -431,6 +453,10 @@ export function App() {
         authGenRef.current += 1;
         authUserRef.current = null;
         clearAuthAndQueue("Your session expired. Sign in to retry.");
+      } else if (err instanceof ApiError) {
+        setRetryError(err.message || `Unable to retry request (HTTP ${err.status}).`);
+      } else {
+        setRetryError("Network error while retrying request. Please try again.");
       }
     } finally {
       setRetryingId(null);
@@ -438,6 +464,7 @@ export function App() {
   };
 
   const handleDismissBanner = (req: CoverRequest) => {
+    setRetryError("");
     setDismissedBannerKey(`${req.id}:${req.updated_at || req.created_at}`);
   };
 
@@ -476,6 +503,7 @@ export function App() {
               request={bannerRequest}
               activeCount={activeRequestCount}
               isRetrying={retryingId === bannerRequest.id}
+              retryError={retryError}
               onOpenDialog={() => setDialogOpen(true)}
               onListen={(trackId) => void handleListenTrack(trackId)}
               onRetry={handleRetryRequest}
@@ -556,6 +584,7 @@ export function App() {
             onRequestCreated={handleRequestCreated}
             onRetryRequest={handleRetryRequest}
             retryingId={retryingId}
+            retryError={retryError}
             onListenTrack={handleListenTrack}
             onAfterOpenCheck={handleAfterOpenCheck}
           />

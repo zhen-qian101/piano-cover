@@ -52,7 +52,7 @@ def _parse_key(key_signature: str) -> tuple[int, bool]:
     ks = (key_signature or "C").strip()
     is_minor = ks.endswith("m") and not ks.lower().endswith("maj")
     tonic = ks[:-1] if is_minor else ks
-    tonic = tonic.replace("major", "").replace("minor", "").strip().upper()
+    tonic = tonic.replace("major", "").replace("minor", "").replace("-", "B").strip().upper()
     return _KEY_TO_PC.get(tonic, 0), is_minor
 
 
