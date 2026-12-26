@@ -1,0 +1,7 @@
+MIT License — WebXR Generic Hand Assets
+
+Files: left.glb, right.glb
+Source: https://www.npmjs.com/package/@webxr-input-profiles/assets (v1.0)
+Upstream: https://github.com/immersive-web/webxr-input-profiles
+Copyright (c) Immersive Web Working Group / W3C contributors
+License: MIT License (https://opensource.org/licenses/MIT)

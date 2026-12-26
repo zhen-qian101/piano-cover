@@ -67,45 +67,49 @@ function makeFingerSpec(
   };
 }
 
+/** World units per meter for the MIT-licensed WebXR generic-hand SkinnedMesh GLBs. */
+export const WEBXR_HAND_SCALE = 45.0;
+
 /**
- * Single source of truth for slender anatomical 3-phalanx human pianist hands
- * and the non-stretching kinematics planner. Indices 0..4 stay strictly
- * left->right (low->high pitch) on both hands: RH = [thumb..pinky], LH = [pinky..thumb].
+ * Single source of truth matched exactly to the real MIT-licensed WebXR
+ * `left.glb` / `right.glb` SkinnedMesh bone lengths at `WEBXR_HAND_SCALE = 45.0`.
+ * Indices 0..4 stay strictly left->right (low->high pitch) on both hands:
+ * RH = [thumb..pinky], LH = [pinky..thumb].
+ * Thumb uses 3 real segments: CMC (`knuckle`) -> MCP (`pip`) -> IP (`dip`) -> tip.
  */
 export const FINGER_SPECS_BY_HAND: Record<
   HandSide,
   readonly [FingerGeomSpec, FingerGeomSpec, FingerGeomSpec, FingerGeomSpec, FingerGeomSpec]
 > = {
   RH: [
-    makeFingerSpec(-1.38, -0.22, -0.28, 1.72, 1.48, 0.0, 3.0, 0.285, true), // thumb
-    makeFingerSpec(-0.74, -0.02, -1.16, 1.66, 1.14, 0.88, 3.42, 0.24, false), // index
-    makeFingerSpec(0.0, 0.02, -1.28, 1.78, 1.24, 0.92, 3.66, 0.245, false), // middle
-    makeFingerSpec(0.74, -0.02, -1.18, 1.68, 1.15, 0.88, 3.45, 0.235, false), // ring
-    makeFingerSpec(1.44, -0.08, -0.94, 1.46, 1.0, 0.8, 3.04, 0.205, false), // pinky
+    makeFingerSpec(-1.26, -0.35, 1.12, 1.463, 1.521, 0.669, 3.38, 0.24, true), // thumb
+    makeFingerSpec(-1.06, -0.08, -1.18, 2.041, 1.094, 0.521, 3.4, 0.2, false), // index
+    makeFingerSpec(0.0, 0.05, -1.32, 2.11, 1.24, 0.549, 3.62, 0.21, false), // middle
+    makeFingerSpec(0.79, -0.06, -1.01, 1.929, 1.196, 0.537, 3.4, 0.195, false), // ring
+    makeFingerSpec(1.58, -0.24, -0.53, 1.556, 0.914, 0.536, 2.82, 0.175, false), // pinky
   ],
   LH: [
-    makeFingerSpec(-1.44, -0.08, -0.94, 1.46, 1.0, 0.8, 3.04, 0.205, false), // pinky
-    makeFingerSpec(-0.74, -0.02, -1.18, 1.68, 1.15, 0.88, 3.45, 0.235, false), // ring
-    makeFingerSpec(0.0, 0.02, -1.28, 1.78, 1.24, 0.92, 3.66, 0.245, false), // middle
-    makeFingerSpec(0.74, -0.02, -1.16, 1.66, 1.14, 0.88, 3.42, 0.24, false), // index
-    makeFingerSpec(1.38, -0.22, -0.28, 1.72, 1.48, 0.0, 3.0, 0.285, true), // thumb
+    makeFingerSpec(-1.58, -0.24, -0.53, 1.556, 0.914, 0.536, 2.82, 0.175, false), // pinky
+    makeFingerSpec(-0.79, -0.06, -1.01, 1.929, 1.196, 0.537, 3.4, 0.195, false), // ring
+    makeFingerSpec(0.0, 0.05, -1.32, 2.11, 1.24, 0.549, 3.62, 0.21, false), // middle
+    makeFingerSpec(1.06, -0.08, -1.18, 2.041, 1.094, 0.521, 3.4, 0.2, false), // index
+    makeFingerSpec(1.26, -0.35, 1.12, 1.463, 1.521, 0.669, 3.38, 0.24, true), // thumb
   ],
 };
 
 export const KNUCKLE_OFFSETS: readonly [number, number, number, number, number] = [
-  -1.44,
-  -0.74,
+  -1.58,
+  -0.79,
   0.0,
-  0.74,
-  1.44,
+  0.79,
+  1.58,
 ];
 export const MAX_FINGER_LATERAL = 1.76; // white-key units from own knuckle
-export const MAX_FINGER_REACH_WORLD = 3.66; // largest per-finger maxReach (middle finger)
+export const MAX_FINGER_REACH_WORLD = 3.62; // largest per-finger maxReach (middle finger)
 
 /**
- * Shared distal phalanx orientation & DIP joint position helper for 3-phalanx
- * human fingers. Keeps the distal bone steeper (`~76-82 deg`) when pressing so
- * the fleshy pad strikes flush, and relaxed (`~44 deg`) when hovering.
+ * Shared distal phalanx orientation & DIP/IP joint position helper for ALL 5
+ * WebXR SkinnedMesh human digits (including the 3-segment thumb `meta->prox->dist->tip`).
  */
 export function computeDistalAndDip(
   tipCenter: Vec3,
@@ -114,26 +118,25 @@ export function computeDistalAndDip(
   pressBlend: number,
   strikeImpulse: number,
 ): { dip: Vec3; dir: Vec3 } {
-  if (spec.isThumb || spec.len3 <= 0) {
-    return { dip: { ...tipCenter }, dir: { x: 0, y: -1, z: 0 } };
-  }
   const pb = clamp(pressBlend, 0, 1);
   const imp = clamp(strikeImpulse, 0, 1);
-  // Natural pianistic attack pitch from horizontal: relaxed ~20 deg (0.35 rad) -> pressing ~52 deg (0.91 rad)
-  const pitchDownRad = lerp(0.35, 0.91, pb) + imp * 0.08;
+  // Gentler inward pitch for opposable thumb (`~24 deg -> ~42 deg`), firmer for fingers (`~20 -> ~52 deg`)
+  const pitchDownRad = spec.isThumb
+    ? lerp(0.42, 0.73, pb) + imp * 0.06
+    : lerp(0.35, 0.91, pb) + imp * 0.08;
   const horizLen = Math.cos(pitchDownRad);
   const vy = -Math.sin(pitchDownRad);
 
-  // Aim horizontal component forward from knuckle toward tip
   const hx = tipCenter.x - knuckle.x;
   const hz = tipCenter.z - knuckle.z;
   const hNorm = Math.hypot(hx, hz);
-  const ux = hNorm > 1e-4 ? (hx / hNorm) * 0.18 * horizLen : 0;
+  const latFactor = spec.isThumb ? 0.55 : 0.22;
+  const ux = hNorm > 1e-4 ? (hx / hNorm) * latFactor * horizLen : 0;
   const uz = hNorm > 1e-4 ? (hz / hNorm) * horizLen : -horizLen;
 
   const dNorm = Math.hypot(ux, vy, uz) || 1;
   const dir: Vec3 = { x: ux / dNorm, y: vy / dNorm, z: uz / dNorm };
-  const dipY = Math.min(knuckle.y - 0.1, tipCenter.y - dir.y * spec.len3);
+  const dipY = Math.min(knuckle.y - (spec.isThumb ? 0.04 : 0.08), tipCenter.y - dir.y * spec.len3);
   return {
     dip: {
       x: tipCenter.x - dir.x * spec.len3,
@@ -1204,13 +1207,11 @@ export class PianistAnimator {
         );
         const tipDist = Math.hypot(a.tip.x - k.x, a.tip.y - k.y, a.tip.z - k.z);
         if (tipDist > spec.maxReach) return false;
-        if (!spec.isThumb) {
-          const rTip = spec.radius * 0.72;
-          const tipCenter: Vec3 = { x: a.tip.x, y: a.tip.y + rTip * 0.72, z: a.tip.z };
-          const { dip } = computeDistalAndDip(tipCenter, k, spec, 1.0, state.strikeImpulses[a.f]);
-          const dipDist = Math.hypot(dip.x - k.x, dip.y - k.y, dip.z - k.z);
-          if (dipDist > (spec.len1 + spec.len2) * 0.96) return false;
-        }
+        const rTip = spec.radius * 0.68;
+        const tipCenter: Vec3 = { x: a.tip.x, y: a.tip.y + rTip * 0.68, z: a.tip.z };
+        const { dip } = computeDistalAndDip(tipCenter, k, spec, 1.0, state.strikeImpulses[a.f]);
+        const dipDist = Math.hypot(dip.x - k.x, dip.y - k.y, dip.z - k.z);
+        if (dipDist > (spec.len1 + spec.len2) * 0.96) return false;
         return true;
       };
 
@@ -1286,12 +1287,12 @@ export class PianistAnimator {
 
         const splay = spec.isThumb
           ? side === "RH"
-            ? -0.28
-            : 0.28
+            ? -0.45
+            : 0.45
           : spec.knuckleX * 0.14;
         const restX = k.x + splay;
         const restY = clamp(state.palmY - 0.92, 0.94, 1.3);
-        const restZ = clamp(k.z - (spec.isThumb ? 1.55 : 2.15), -0.35, 2.25);
+        const restZ = clamp(k.z - (spec.isThumb ? 2.55 : 2.15), -0.35, 2.25);
         let targetLift = 0.25;
         let targetPressBlend = 0.0;
 
@@ -1345,29 +1346,27 @@ export class PianistAnimator {
           tipState.z = lerp(tipState.z, desired.z, springRate);
         }
 
-        // Guarantee trailing/hovering digits never exceed rigid MCP->tip OR MCP->DIP reach
+        // Guarantee trailing/hovering digits never exceed rigid MCP->tip OR MCP->DIP (incl. thumb CMC->IP) reach
         clampReach(tipState, k.x, k.y, k.z, spec.maxReach * 0.93);
         const nextBlend = lerp(
           state.pressBlends[f],
           targetPressBlend,
           Math.max(fingerRate, 0.65),
         );
-        if (!spec.isThumb) {
-          const rTip = spec.radius * 0.68;
-          const maxDipR = (spec.len1 + spec.len2) * 0.93;
-          for (let it = 0; it < 3; it++) {
-            const tipCenter: Vec3 = { x: tipState.x, y: tipState.y + rTip * 0.72, z: tipState.z };
-            const { dip } = computeDistalAndDip(tipCenter, k, spec, nextBlend, 0);
-            const dx = dip.x - k.x;
-            const dy = dip.y - k.y;
-            const dz = dip.z - k.z;
-            const d = Math.hypot(dx, dy, dz);
-            if (d <= maxDipR || d < 1e-4) break;
-            const pull = (d - maxDipR) / d;
-            tipState.x -= dx * pull;
-            tipState.y -= dy * pull;
-            tipState.z -= dz * pull;
-          }
+        const rTip = spec.radius * 0.68;
+        const maxDipR = (spec.len1 + spec.len2) * 0.93;
+        for (let it = 0; it < 3; it++) {
+          const tipCenter: Vec3 = { x: tipState.x, y: tipState.y + rTip * 0.68, z: tipState.z };
+          const { dip } = computeDistalAndDip(tipCenter, k, spec, nextBlend, 0);
+          const dx = dip.x - k.x;
+          const dy = dip.y - k.y;
+          const dz = dip.z - k.z;
+          const d = Math.hypot(dx, dy, dz);
+          if (d <= maxDipR || d < 1e-4) break;
+          const pull = (d - maxDipR) / d;
+          tipState.x -= dx * pull;
+          tipState.y -= dy * pull;
+          tipState.z -= dz * pull;
         }
         state.fingerLifts[f] = lerp(state.fingerLifts[f], targetLift, fingerRate);
         state.pressBlends[f] = nextBlend;
