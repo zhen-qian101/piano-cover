@@ -5,10 +5,16 @@
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
 
-/stage/hands/*
+/stage/character/*
+  Cache-Control: public, max-age=86400
+
+/stage/hands_2d/*
   Cache-Control: public, max-age=86400
 
 /stage/backdrops/*
+  Cache-Control: public, max-age=86400
+
+/stage/piano/*
   Cache-Control: public, max-age=86400
 
 /media/tracks.json

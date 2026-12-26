@@ -1,11 +1,12 @@
 /**
- * Five lush painterly Nano Banana illustrated backdrops mapped onto a curved
- * 3D panoramic cyclorama behind the real 3D grand piano & shadow-receiving
- * stage floor, paired with subtle ambient 3D particles & tuned lighting.
+ * Five hand-drawn wax-crayon Nano Banana illustrated room plates & matte storybook
+ * lighting configs tuned for the 4 curated static camera angles
+ * (`Stage`, `Hands`, `Overhead`, `Side`).
  *
- * Textures are served from `/stage/backdrops/{id}.webp` (1440×810).
- * Both the `Stage` (-X) and `Side` (+X) hemispheres use un-mirrored UVs so
- * text ("ON AIR", "CAFÉ NOCTURNE") always reads cleanly left-to-right.
+ * With 360° orbiting removed, the 3D curved cylinder cyclorama is replaced by
+ * crisp distortion-free 2D background compositing (`raccoonPainterlyLayer.ts`),
+ * while Three.js renders the matte wax-crayon 88-key grand piano and soft
+ * grounded shadows on an invisible `ShadowMaterial` catcher.
  */
 
 import * as THREE from "three";
@@ -32,10 +33,6 @@ export const BACKDROP_STORAGE_KEY = "piano-cover-backdrop";
 const FLOOR_Y = -21.2;
 
 export interface LightingConfig {
-  bg: number;
-  fogColor: number;
-  fogNear: number;
-  fogFar: number;
   ambient: number;
   hemiSky: number;
   hemiGround: number;
@@ -61,467 +58,269 @@ export interface LightingConfig {
   ringOpacity: number;
   exposure: number;
   envIntensity: number;
+  floorBase: string;
+  floorA: string;
+  floorB: string;
+  floorSeam: string;
+  particleColor: string;
+  shadowOpacity: number;
 }
 
-function makeRng(seed: number): () => number {
-  let s = seed >>> 0;
-  return () => {
-    s = (s * 1664525 + 1013904223) >>> 0;
-    return s / 4294967296;
-  };
+export interface StaticBackdropMeta {
+  /** Horizontal focal crop anchor [0..1] for Stage (`-X` looking right). */
+  stageFocusX: number;
+  /** Vertical focal crop anchor [0..1] for Stage. */
+  stageFocusY: number;
+  /** Horizontal focal crop anchor [0..1] for Side (kept un-mirrored so signage reads LTR!). */
+  sideFocusX: number;
+  /** Vertical focal crop anchor [0..1] for Side. */
+  sideFocusY: number;
+  /** Dark-theme tint alpha over the painting. */
+  darkVeil: number;
+  /** Light-theme lift alpha over the painting. */
+  lightVeil: number;
+  /** Warm spotlight cone tint (RGB comma tuple). */
+  spotRgb: string;
+  /** Particle color hex. */
+  particleHex: string;
 }
 
-function makeWoodFloorTexture(
-  baseHex: string,
-  plankHexA: string,
-  plankHexB: string,
-  seamHex: string,
-  seed: number,
-): THREE.CanvasTexture {
-  const size = 512;
-  const c = document.createElement("canvas");
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext("2d")!;
-  const rng = makeRng(seed);
+export const STATIC_BACKDROP_META: Record<BackdropId, StaticBackdropMeta> = {
+  concert: {
+    stageFocusX: 0.46,
+    stageFocusY: 0.44,
+    sideFocusX: 0.54,
+    sideFocusY: 0.44,
+    darkVeil: 0.16,
+    lightVeil: 0.05,
+    spotRgb: "255, 228, 172",
+    particleHex: "#ffe4a4",
+  },
+  living_room: {
+    stageFocusX: 0.46,
+    stageFocusY: 0.46,
+    sideFocusX: 0.56,
+    sideFocusY: 0.46,
+    darkVeil: 0.18,
+    lightVeil: 0.03,
+    spotRgb: "255, 222, 162",
+    particleHex: "#ffdc9c",
+  },
+  rooftop: {
+    stageFocusX: 0.5,
+    stageFocusY: 0.36,
+    sideFocusX: 0.46,
+    sideFocusY: 0.36,
+    darkVeil: 0.14,
+    lightVeil: 0.07,
+    spotRgb: "212, 226, 255",
+    particleHex: "#fff2c2",
+  },
+  studio: {
+    stageFocusX: 0.38,
+    stageFocusY: 0.42,
+    sideFocusX: 0.44,
+    sideFocusY: 0.42,
+    darkVeil: 0.18,
+    lightVeil: 0.04,
+    spotRgb: "255, 218, 158",
+    particleHex: "#ffd694",
+  },
+  cafe: {
+    stageFocusX: 0.48,
+    stageFocusY: 0.42,
+    sideFocusX: 0.54,
+    sideFocusY: 0.42,
+    darkVeil: 0.2,
+    lightVeil: 0.05,
+    spotRgb: "255, 212, 148",
+    particleHex: "#ffd08a",
+  },
+};
 
-  ctx.fillStyle = baseHex;
-  ctx.fillRect(0, 0, size, size);
-
-  const rows = 12;
-  const rowH = size / rows;
-  for (let r = 0; r < rows; r++) {
-    const y = r * rowH;
-    const cols = 3;
-    const offset = (r % 2) * (size / (cols * 2));
-    for (let k = -1; k <= cols; k++) {
-      const x = k * (size / cols) + offset;
-      const w = size / cols;
-      ctx.fillStyle = rng() > 0.5 ? plankHexA : plankHexB;
-      ctx.globalAlpha = 0.44 + rng() * 0.44;
-      ctx.fillRect(x, y, w - 1.5, rowH - 1.5);
-    }
-    ctx.globalAlpha = 0.5;
-    ctx.fillStyle = seamHex;
-    ctx.fillRect(0, y, size, 1.4);
-  }
-  ctx.globalAlpha = 1;
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(8, 8);
-  return tex;
-}
-
-function makeFloorVignetteTexture(): THREE.CanvasTexture {
-  const size = 256;
-  const c = document.createElement("canvas");
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext("2d")!;
-  const g = ctx.createRadialGradient(size / 2, size / 2, size * 0.24, size / 2, size / 2, size * 0.5);
-  g.addColorStop(0, "rgba(0,0,0,0)");
-  g.addColorStop(0.68, "rgba(0,0,0,0.22)");
-  g.addColorStop(1, "rgba(0,0,0,0.62)");
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, size, size);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-function makeSoftGlowDotTexture(coreRgba: string, edgeRgba: string): THREE.CanvasTexture {
-  const size = 64;
-  const c = document.createElement("canvas");
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext("2d")!;
-  const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
-  g.addColorStop(0, coreRgba);
-  g.addColorStop(0.38, coreRgba);
-  g.addColorStop(1, edgeRgba);
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, size, size);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-/**
- * Create a curved half-cylinder backdrop panel centered at `centerTheta`
- * viewed from inside (`BackSide`), with U flipped so left-to-right painting
- * orientation & signage never mirror!
- */
-function createBackdropArcGeometry(
-  radius: number,
-  height: number,
-  thetaStart: number,
-  thetaLength: number,
-): THREE.BufferGeometry {
-  const geo = new THREE.CylinderGeometry(radius, radius, height, 48, 1, true, thetaStart, thetaLength);
-  const uv = geo.attributes.uv;
-  for (let i = 0; i < uv.count; i++) {
-    uv.setX(i, 1.0 - uv.getX(i));
-  }
-  uv.needsUpdate = true;
-  return geo;
-}
-
-interface EnvBundle {
-  id: BackdropId;
-  group: THREE.Group;
-  cyMat: THREE.MeshBasicMaterial;
-  floorMat: THREE.MeshStandardMaterial;
-  particles: THREE.Points | null;
-  particleMat: THREE.PointsMaterial | null;
-  update: (t: number, energy: number, reducedMotion: boolean) => void;
-  applyTheme: (theme: ThemeMode) => void;
-}
+const FLOOR_PALETTES: Record<
+  BackdropId,
+  { base: string; a: string; b: string; seam: string }
+> = {
+  concert: { base: "#3b2519", a: "#4f3222", b: "#311e14", seam: "#180d08" },
+  living_room: { base: "#8f6948", a: "#a47a55", b: "#815d3e", seam: "#4e3622" },
+  rooftop: { base: "#2a303b", a: "#343b48", b: "#232833", seam: "#151821" },
+  studio: { base: "#6c533c", a: "#7c5f46", b: "#5e4733", seam: "#38291d" },
+  cafe: { base: "#4c3524", a: "#5c402c", b: "#422d1e", seam: "#20150e" },
+};
 
 export class RaccoonEnvironmentManager {
-  private readonly root: THREE.Group;
-  private readonly bundles: Record<BackdropId, EnvBundle>;
-  private readonly disposables: Array<{ dispose: () => void }> = [];
-  private readonly loader = new THREE.TextureLoader();
+  private readonly shadowCatcher: THREE.Mesh;
+  private readonly shadowMat: THREE.ShadowMaterial;
   private activeId: BackdropId = "concert";
   private theme: ThemeMode = "dark";
-  private loadedCount = 0;
+  private angle: CameraAngle = "stage";
 
   constructor(scene: THREE.Scene) {
-    this.root = new THREE.Group();
-    scene.add(this.root);
-
-    this.bundles = {
-      concert: this.buildSceneBundle("concert", 101, "#3b2519", "#4f3222", "#311e14", "#180d08", 0xffe0a0, 0x4b1a22),
-      living_room: this.buildSceneBundle("living_room", 202, "#8f6948", "#a47a55", "#815d3e", "#4e3622", 0xffd594, 0x8e6b4a),
-      rooftop: this.buildSceneBundle("rooftop", 303, "#2a303b", "#343b48", "#232833", "#151821", 0xfef2d0, 0x222834),
-      studio: this.buildSceneBundle("studio", 404, "#6c533c", "#7c5f46", "#5e4733", "#38291d", 0xffcf88, 0x564332),
-      cafe: this.buildSceneBundle("cafe", 505, "#4c3524", "#5c402c", "#422d1e", "#20150e", 0xffca7a, 0x3b281c),
-    };
-
-    for (const id of Object.keys(this.bundles) as BackdropId[]) {
-      const b = this.bundles[id];
-      b.group.visible = id === this.activeId;
-      this.root.add(b.group);
-    }
-    this.applyThemeAll();
-  }
-
-  public isReady(): boolean {
-    return this.loadedCount >= 5;
-  }
-
-  private track<T extends { dispose: () => void }>(res: T): T {
-    this.disposables.push(res);
-    return res;
-  }
-
-  private buildSceneBundle(
-    id: BackdropId,
-    seed: number,
-    floorBase: string,
-    floorA: string,
-    floorB: string,
-    floorSeam: string,
-    particleColor: number,
-    rugFallbackHex: number,
-  ): EnvBundle {
-    const group = new THREE.Group();
-
-    // Load lush Nano Banana 1440×810 painterly backdrop WebP
-    const tex = this.loader.load(
-      `/stage/backdrops/${id}.webp`,
-      () => {
-        this.loadedCount += 1;
-      },
-      undefined,
-      () => {
-        this.loadedCount += 1;
-      },
+    this.shadowMat = new THREE.ShadowMaterial({ opacity: 0.34 });
+    this.shadowCatcher = new THREE.Mesh(
+      new THREE.PlaneGeometry(140, 140),
+      this.shadowMat,
     );
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.anisotropy = 4;
-    this.track(tex);
-
-    const cyMat = this.track(
-      new THREE.MeshBasicMaterial({
-        map: tex,
-        color: new THREE.Color(0xffffff),
-        side: THREE.BackSide,
-        fog: false,
-      }),
-    );
-
-    // Two seamless un-mirrored panoramic curved arcs so BOTH Stage (-X) and Side (+X)
-    // frame crisp painterly artwork directly behind the piano with readable signage!
-    // Center of Stage sightline from (32.8,16.8,2.2) -> (-1.5,2.2,6.2) hits theta ~ 1.54π
-    const arcRadius = 64;
-    const arcHeight = 52;
-    const arcCenterY = FLOOR_Y + 12.5;
-    const stageArcGeo = this.track(createBackdropArcGeometry(arcRadius, arcHeight, Math.PI * 1.04, Math.PI * 1.02));
-    const stageArc = new THREE.Mesh(stageArcGeo, cyMat);
-    stageArc.position.y = arcCenterY;
-    group.add(stageArc);
-
-    const sideArcGeo = this.track(createBackdropArcGeometry(arcRadius, arcHeight, Math.PI * 0.04, Math.PI * 1.02));
-    const sideArc = new THREE.Mesh(sideArcGeo, cyMat);
-    sideArc.position.y = arcCenterY;
-    group.add(sideArc);
-
-    // Rich 3D hardwood / slate floor receiving real shadows from grand piano & raccoon!
-    const floorTex = this.track(makeWoodFloorTexture(floorBase, floorA, floorB, floorSeam, seed));
-    const floorMat = this.track(
-      new THREE.MeshStandardMaterial({
-        map: floorTex,
-        color: rugFallbackHex > 0 ? 0xffffff : 0xffffff,
-        roughness: id === "rooftop" ? 0.68 : 0.56,
-        metalness: id === "rooftop" ? 0.08 : 0.04,
-      }),
-    );
-    const floor = new THREE.Mesh(new THREE.CircleGeometry(arcRadius + 2, 48), floorMat);
-    floor.rotation.x = -Math.PI / 2;
-    floor.position.y = FLOOR_Y;
-    floor.receiveShadow = true;
-    group.add(floor);
-
-    const vigTex = this.track(makeFloorVignetteTexture());
-    const vigMat = this.track(
-      new THREE.MeshBasicMaterial({
-        map: vigTex,
-        transparent: true,
-        depthWrite: false,
-      }),
-    );
-    const vigFloor = new THREE.Mesh(new THREE.CircleGeometry(arcRadius + 2, 48), vigMat);
-    vigFloor.rotation.x = -Math.PI / 2;
-    vigFloor.position.y = FLOOR_Y + 0.04;
-    group.add(vigFloor);
-
-    // Subtle soft glowing 3D bokeh dust motes / stars drifting in depth
-    let particles: THREE.Points | null = null;
-    let particleMat: THREE.PointsMaterial | null = null;
-    const count = id === "rooftop" ? 160 : id === "concert" || id === "cafe" ? 95 : 50;
-    const pos = new Float32Array(count * 3);
-    const rng = makeRng(seed + 77);
-    for (let i = 0; i < count; i++) {
-      pos[i * 3] = (rng() - 0.5) * 78;
-      pos[i * 3 + 1] = id === "rooftop" ? 6 + rng() * 34 : FLOOR_Y + 8 + rng() * 44;
-      pos[i * 3 + 2] = (rng() - 0.5) * 78 - 4;
-    }
-    const pGeo = this.track(new THREE.BufferGeometry());
-    pGeo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    const pTex = this.track(makeSoftGlowDotTexture("rgba(255,232,175,0.92)", "rgba(255,215,140,0)"));
-    particleMat = this.track(
-      new THREE.PointsMaterial({
-        map: pTex,
-        color: particleColor,
-        size: id === "rooftop" ? 1.5 : 1.35,
-        transparent: true,
-        opacity: id === "living_room" || id === "studio" ? 0.28 : 0.58,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      }),
-    );
-    particles = new THREE.Points(pGeo, particleMat);
-    group.add(particles);
-
-    const applyTheme = (theme: ThemeMode) => {
-      if (theme === "light") {
-        // Gentle airy daylight lift so painterly backdrops match light editorial page
-        cyMat.color.setHex(id === "rooftop" ? 0xd9e1f0 : 0xffffff);
-        floorMat.color.setHex(0xffffff);
-        if (particleMat) particleMat.opacity = id === "rooftop" ? 0.22 : 0.28;
-      } else {
-        // Rich cozy moody cinema tint so spotlighted raccoon & ivory keys pop
-        cyMat.color.setHex(id === "living_room" ? 0x9b8e80 : id === "studio" ? 0xa3978c : 0xb8b0a8);
-        floorMat.color.setHex(0x888078);
-        if (particleMat) particleMat.opacity = id === "rooftop" ? 0.72 : 0.56;
-      }
-    };
-
-    const update = (t: number, energy: number, reducedMotion: boolean) => {
-      if (!particles || !particleMat) return;
-      const m = reducedMotion ? 0 : 1;
-      particles.position.y = Math.sin(t * 0.25) * 1.1 * m;
-      particles.rotation.y = Math.sin(t * 0.08) * 0.07 * m;
-      const base =
-        this.theme === "light"
-          ? id === "rooftop"
-            ? 0.22
-            : 0.26
-          : id === "rooftop"
-            ? 0.72
-            : 0.54;
-      particleMat.opacity = Math.min(0.92, base + energy * 0.24);
-    };
-
-    return { id, group, cyMat, floorMat, particles, particleMat, update, applyTheme };
+    this.shadowCatcher.rotation.x = -Math.PI / 2;
+    this.shadowCatcher.position.y = FLOOR_Y;
+    this.shadowCatcher.receiveShadow = true;
+    scene.add(this.shadowCatcher);
   }
 
   public setBackdrop(id: BackdropId): void {
-    if (id === this.activeId) return;
-    this.bundles[this.activeId].group.visible = false;
     this.activeId = id;
-    this.bundles[this.activeId].group.visible = true;
-    this.bundles[this.activeId].applyTheme(this.theme);
+    this.syncShadowOpacity();
   }
 
   public setTheme(theme: ThemeMode): void {
     this.theme = theme;
-    this.applyThemeAll();
+    this.syncShadowOpacity();
   }
 
-  private applyThemeAll(): void {
-    for (const id of Object.keys(this.bundles) as BackdropId[]) {
-      this.bundles[id].applyTheme(this.theme);
+  public setAngle(angle: CameraAngle): void {
+    this.angle = angle;
+    this.syncShadowOpacity();
+  }
+
+  private syncShadowOpacity(): void {
+    // Grounded piano shadow under Stage/Side/Overhead; clean in Hands close-up
+    if (this.angle === "hands") {
+      this.shadowMat.opacity = 0.0;
+    } else if (this.angle === "overhead") {
+      this.shadowMat.opacity = this.theme === "light" ? 0.32 : 0.44;
+    } else {
+      this.shadowMat.opacity = this.theme === "light" ? 0.24 : 0.34;
     }
   }
 
   public getLightingConfig(): LightingConfig {
     const isLight = this.theme === "light";
+    const pal = FLOOR_PALETTES[this.activeId];
+    const meta = STATIC_BACKDROP_META[this.activeId];
+    // Soft wax-crayon storybook key palette: white/black keys let Nano Banana textures shine directly
     const keyBase = {
-      whiteKey: isLight ? 0xfcfaf4 : 0xefeae0,
-      blackKey: isLight ? 0x181817 : 0x141413,
-      rhWhite: isLight ? 0xd8a84a : 0xf0c263,
-      rhBlack: isLight ? 0xe8c16c : 0xf6d383,
-      lhWhite: isLight ? 0x6f7e8d : 0x889cb0,
-      lhBlack: isLight ? 0x8da0b2 : 0xa4b8cc,
-      userKey: isLight ? 0x141413 : 0xf7f5ef,
-      rhRing: isLight ? 0xc9932c : 0xffcf6e,
-      lhRing: isLight ? 0x4f6172 : 0x99b3cb,
-      ringOpacity: isLight ? 0.9 : 0.95,
+      whiteKey: 0xffffff,
+      blackKey: 0xded8d4,
+      rhWhite: 0xf5be41,
+      rhBlack: 0xffd66b,
+      lhWhite: 0x6d9ec7,
+      lhBlack: 0x8fbce0,
+      userKey: isLight ? 0x3b3230 : 0xfaf0d8,
+      rhRing: 0xf2ae2e,
+      lhRing: 0x5d8eb8,
+      ringOpacity: isLight ? 0.65 : 0.72,
+      floorBase: pal.base,
+      floorA: pal.a,
+      floorB: pal.b,
+      floorSeam: pal.seam,
+      particleColor: meta.particleHex,
+      shadowOpacity: this.shadowMat.opacity,
     };
 
+    // Matte storybook illumination (no harsh specular or crushed blacks)
     switch (this.activeId) {
       case "living_room":
         return {
           ...keyBase,
-          bg: isLight ? 0xded3c1 : 0x1c1510,
-          fogColor: isLight ? 0xded3c1 : 0x1c1510,
-          fogNear: 95,
-          fogFar: 220,
-          ambient: isLight ? 0.56 : 0.36,
-          hemiSky: isLight ? 0xfff6e8 : 0xffd7ab,
-          hemiGround: isLight ? 0x8d6f4f : 0x2a1f16,
-          hemiIntensity: isLight ? 0.9 : 0.65,
-          keyColor: isLight ? 0xfff1d8 : 0xffd9b0,
-          keyIntensity: isLight ? 1.85 : 2.15,
-          rimColor: isLight ? 0xdce7f5 : 0xc0d2eb,
-          rimIntensity: isLight ? 0.68 : 0.95,
-          fillColor: isLight ? 0xffe4bc : 0xffad66,
-          fillIntensity: isLight ? 0.56 : 0.54,
-          pianoCase: 0x161413,
-          pianoCaseRough: 0.16,
-          benchLeather: 0x221b17,
-          exposure: isLight ? 1.04 : 1.08,
-          envIntensity: isLight ? 0.32 : 0.24,
+          ambient: isLight ? 0.85 : 0.76,
+          hemiSky: 0xfff4e0,
+          hemiGround: 0x8b6e52,
+          hemiIntensity: isLight ? 0.68 : 0.58,
+          keyColor: 0xfff2d8,
+          keyIntensity: isLight ? 0.96 : 0.98,
+          rimColor: 0xe6edf6,
+          rimIntensity: 0.34,
+          fillColor: 0xffe4bc,
+          fillIntensity: 0.32,
+          pianoCase: 0xd8d0c8,
+          pianoCaseRough: 0.96,
+          benchLeather: 0xdfd4c8,
+          exposure: 1.0,
+          envIntensity: 0.0,
         };
       case "rooftop":
         return {
           ...keyBase,
-          bg: isLight ? 0x5c759a : 0x0b1224,
-          fogColor: isLight ? 0x5c759a : 0x0b1224,
-          fogNear: 100,
-          fogFar: 240,
-          ambient: isLight ? 0.46 : 0.32,
-          hemiSky: isLight ? 0xcadbf2 : 0x5a7bc0,
-          hemiGround: isLight ? 0x3b4454 : 0x151a26,
-          hemiIntensity: isLight ? 0.85 : 0.72,
-          keyColor: isLight ? 0xfff4e2 : 0xffdfb2,
-          keyIntensity: isLight ? 1.85 : 2.05,
-          rimColor: isLight ? 0xcce0ff : 0x9ac0f7,
-          rimIntensity: isLight ? 0.8 : 1.32,
-          fillColor: isLight ? 0xdce6f5 : 0x7090c8,
-          fillIntensity: isLight ? 0.5 : 0.56,
-          pianoCase: 0x141518,
-          pianoCaseRough: 0.15,
-          benchLeather: 0x1c1e22,
-          exposure: isLight ? 1.04 : 1.12,
-          envIntensity: isLight ? 0.3 : 0.26,
+          ambient: isLight ? 0.82 : 0.72,
+          hemiSky: isLight ? 0xd8e4f6 : 0x8ea4d2,
+          hemiGround: 0x363b4b,
+          hemiIntensity: isLight ? 0.64 : 0.56,
+          keyColor: 0xffebd0,
+          keyIntensity: isLight ? 0.94 : 0.98,
+          rimColor: 0xb8d0f5,
+          rimIntensity: 0.44,
+          fillColor: 0xaabbe0,
+          fillIntensity: 0.3,
+          pianoCase: 0xd2ccd2,
+          pianoCaseRough: 0.96,
+          benchLeather: 0xd8d0d6,
+          exposure: 1.0,
+          envIntensity: 0.0,
         };
       case "studio":
         return {
           ...keyBase,
-          bg: isLight ? 0xc8b39a : 0x181412,
-          fogColor: isLight ? 0xc8b39a : 0x181412,
-          fogNear: 95,
-          fogFar: 220,
-          ambient: isLight ? 0.52 : 0.34,
-          hemiSky: isLight ? 0xfff2e0 : 0xffdfb8,
-          hemiGround: isLight ? 0x6b533e : 0x1e1916,
-          hemiIntensity: isLight ? 0.85 : 0.62,
-          keyColor: isLight ? 0xfff2dc : 0xffddb4,
-          keyIntensity: isLight ? 1.9 : 2.25,
-          rimColor: isLight ? 0xd8e4f2 : 0xa5c0e3,
-          rimIntensity: isLight ? 0.68 : 1.08,
-          fillColor: isLight ? 0xf7dfc2 : 0xffb16b,
-          fillIntensity: isLight ? 0.54 : 0.48,
-          pianoCase: 0x161515,
-          pianoCaseRough: 0.16,
-          benchLeather: 0x201d1a,
-          exposure: isLight ? 1.04 : 1.09,
-          envIntensity: isLight ? 0.32 : 0.24,
+          ambient: isLight ? 0.84 : 0.74,
+          hemiSky: 0xfff0da,
+          hemiGround: 0x6c543e,
+          hemiIntensity: isLight ? 0.66 : 0.58,
+          keyColor: 0xffebc8,
+          keyIntensity: isLight ? 0.96 : 1.02,
+          rimColor: 0xdfe8f2,
+          rimIntensity: 0.34,
+          fillColor: 0xf7d8b4,
+          fillIntensity: 0.3,
+          pianoCase: 0xd8cec6,
+          pianoCaseRough: 0.96,
+          benchLeather: 0xdfd4c8,
+          exposure: 1.0,
+          envIntensity: 0.0,
         };
       case "cafe":
         return {
           ...keyBase,
-          bg: isLight ? 0xcab8a2 : 0x18120f,
-          fogColor: isLight ? 0xcab8a2 : 0x18120f,
-          fogNear: 95,
-          fogFar: 220,
-          ambient: isLight ? 0.5 : 0.34,
-          hemiSky: isLight ? 0xfff1db : 0xffcb9c,
-          hemiGround: isLight ? 0x664d39 : 0x241913,
-          hemiIntensity: isLight ? 0.82 : 0.6,
-          keyColor: isLight ? 0xfff0d4 : 0xffc985,
-          keyIntensity: isLight ? 1.85 : 2.2,
-          rimColor: isLight ? 0xdce6f0 : 0xafc8e8,
-          rimIntensity: isLight ? 0.62 : 0.98,
-          fillColor: isLight ? 0xf5dcbb : 0xffa85a,
-          fillIntensity: isLight ? 0.56 : 0.52,
-          pianoCase: 0x171412,
-          pianoCaseRough: 0.16,
-          benchLeather: 0x231914,
-          exposure: isLight ? 1.04 : 1.1,
-          envIntensity: isLight ? 0.3 : 0.24,
+          ambient: isLight ? 0.82 : 0.73,
+          hemiSky: 0xffe8cc,
+          hemiGround: 0x5c4330,
+          hemiIntensity: isLight ? 0.64 : 0.56,
+          keyColor: 0xffe4bc,
+          keyIntensity: isLight ? 0.94 : 1.02,
+          rimColor: 0xd4e0ef,
+          rimIntensity: 0.36,
+          fillColor: 0xf5cfa4,
+          fillIntensity: 0.32,
+          pianoCase: 0xd6ccc4,
+          pianoCaseRough: 0.96,
+          benchLeather: 0xddd2c6,
+          exposure: 1.0,
+          envIntensity: 0.0,
         };
       case "concert":
       default:
         return {
           ...keyBase,
-          bg: isLight ? 0xdcd1c2 : 0x160e10,
-          fogColor: isLight ? 0xdcd1c2 : 0x160e10,
-          fogNear: 95,
-          fogFar: 230,
-          ambient: isLight ? 0.5 : 0.36,
-          hemiSky: isLight ? 0xfff8ed : 0xfce6cd,
-          hemiGround: isLight ? 0x86725f : 0x261717,
-          hemiIntensity: isLight ? 0.84 : 0.65,
-          keyColor: isLight ? 0xfff2dc : 0xffebc6,
-          keyIntensity: isLight ? 1.9 : 2.38,
-          rimColor: isLight ? 0xdbe4f0 : 0xc6d5ed,
-          rimIntensity: isLight ? 0.72 : 1.18,
-          fillColor: isLight ? 0xf7e6d0 : 0xe3b48c,
-          fillIntensity: isLight ? 0.54 : 0.5,
-          pianoCase: 0x151414,
-          pianoCaseRough: 0.15,
-          benchLeather: 0x1e1918,
-          exposure: isLight ? 1.05 : 1.11,
-          envIntensity: isLight ? 0.32 : 0.24,
+          ambient: isLight ? 0.84 : 0.75,
+          hemiSky: 0xfff4e2,
+          hemiGround: 0x7a5f4c,
+          hemiIntensity: isLight ? 0.68 : 0.58,
+          keyColor: 0xfff0d2,
+          keyIntensity: isLight ? 0.96 : 1.04,
+          rimColor: 0xe2eaf4,
+          rimIntensity: 0.38,
+          fillColor: 0xf6dfc2,
+          fillIntensity: 0.3,
+          pianoCase: 0xd8d0c8,
+          pianoCaseRough: 0.96,
+          benchLeather: 0xdfd4c8,
+          exposure: 1.0,
+          envIntensity: 0.0,
         };
     }
   }
 
-  public update(timeSec: number, energy: number, reducedMotion: boolean): void {
-    this.bundles[this.activeId].update(timeSec, energy, reducedMotion);
-  }
-
   public dispose(): void {
-    for (const d of this.disposables) {
-      d.dispose();
-    }
-    this.disposables.length = 0;
+    this.shadowCatcher.geometry.dispose();
+    this.shadowMat.dispose();
   }
 }

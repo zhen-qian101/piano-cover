@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Building2, Coffee, Home, Lamp, Play, RotateCcw, Sparkles } from "lucide-react";
+import { Building2, Coffee, Home, Lamp, Play, Sparkles } from "lucide-react";
 import { formatMidiPitch, type ParsedMidi } from "../lib/midi";
 import { PianistAnimator, buildFingeringPlan, type PianistFrame } from "../lib/pianoFingering";
 import { BLACK_KEYS, KEYBOARD_HALF_WIDTH, WHITE_KEYS } from "../lib/pianoGeometry";
@@ -166,7 +166,6 @@ export function RaccoonPianoStage({
 
   const [angle, setAngle] = useState<CameraAngle>("stage");
   const [backdrop, setBackdrop] = useState<BackdropId>(readInitialBackdrop);
-  const [isManualOrbit, setIsManualOrbit] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
   const [hud, setHud] = useState<{ rh: string; lh: string; pedal: boolean }>({
     rh: "",
@@ -242,9 +241,6 @@ export function RaccoonPianoStage({
         onKeyUp: (midi) => {
           synthRef.current?.noteOff(midi);
           userKeysRef.current.delete(midi);
-        },
-        onManualOrbitChange: (manual) => {
-          setIsManualOrbit(manual);
         },
       });
       scene.snapCameraNow();
@@ -331,7 +327,7 @@ export function RaccoonPianoStage({
     <section
       className={`raccoon-stage${focusMode ? " is-focus" : ""}`}
       data-testid="raccoon-piano-stage"
-      aria-label="3D suited raccoon playing 88-key concert grand piano"
+      aria-label="Wax crayon illustrated suited raccoon playing an 88-key concert grand piano"
     >
       <div className="raccoon-toolbar">
         <div className="raccoon-hud-left">
@@ -376,30 +372,15 @@ export function RaccoonPianoStage({
                 key={a.id}
                 type="button"
                 className="raccoon-cam-btn"
-                aria-pressed={angle === a.id && !isManualOrbit}
+                aria-pressed={angle === a.id}
                 onClick={() => {
                   setAngle(a.id);
-                  setIsManualOrbit(false);
                   sceneRef.current?.setCameraPreset(a.id);
                 }}
               >
                 {a.label}
               </button>
             ))}
-            {isManualOrbit ? (
-              <button
-                type="button"
-                className="raccoon-cam-btn raccoon-reset-btn"
-                aria-label="Reset camera view"
-                onClick={() => {
-                  setIsManualOrbit(false);
-                  sceneRef.current?.resetCamera();
-                }}
-              >
-                <RotateCcw size={11} strokeWidth={1.7} aria-hidden="true" />
-                <span>Reset</span>
-              </button>
-            ) : null}
           </div>
         </div>
       </div>
@@ -446,7 +427,7 @@ export function RaccoonPianoStage({
         ) : null}
 
         <div className="raccoon-hint" aria-hidden="true">
-          Drag to orbit · Click keys to play
+          Click keys to play
         </div>
       </div>
     </section>
