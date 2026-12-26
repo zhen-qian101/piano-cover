@@ -21,7 +21,7 @@ import {
 import {
   FINGER_SPECS_BY_HAND,
   WEBXR_HAND_SCALE,
-  computeDistalAndDip,
+  WEBXR_WRIST_LOCAL,
   type FingerGeomSpec,
   type HandSide,
   type PianistFrame,
@@ -150,13 +150,13 @@ class SmoothSleeveMesh {
       if (t < 0.28) {
         const u = t / 0.28;
         const s = u * u * (3 - 2 * u);
-        rX = 1.78 + (1.5 - 1.78) * s;
-        rY = 1.95 + (1.56 - 1.95) * s;
+        rX = 1.68 + (1.38 - 1.68) * s;
+        rY = 1.84 + (1.44 - 1.84) * s;
       } else {
         const u = (t - 0.28) / 0.72;
         const s = u * u * (3 - 2 * u);
-        rX = 1.5 + (1.32 - 1.5) * s;
-        rY = 1.56 + (1.32 - 1.56) * s;
+        rX = 1.38 + (1.06 - 1.38) * s;
+        rY = 1.44 + (1.06 - 1.44) * s;
       }
 
       for (let j = 0; j <= this.radial; j++) {
@@ -740,9 +740,13 @@ function createFluffyTailGeometry(): THREE.BufferGeometry {
 }
 
 // Reusable scratch vectors (zero per-frame allocations)
-const _tmpTipCenter = new THREE.Vector3();
-const _tmpDipWorld = new THREE.Vector3();
-const _tmpPipWorld = new THREE.Vector3();
+const _tmpKnuckle = new THREE.Vector3();
+const _tmpPip = new THREE.Vector3();
+const _tmpDip = new THREE.Vector3();
+const _tmpTip = new THREE.Vector3();
+const _tmpDorsal1 = new THREE.Vector3();
+const _tmpDorsal2 = new THREE.Vector3();
+const _tmpDorsal3 = new THREE.Vector3();
 const _tmpMetaPos = new THREE.Vector3();
 const _tmpDir = new THREE.Vector3();
 const _tmpSide = new THREE.Vector3();
@@ -895,10 +899,7 @@ export class RaccoonPianoScene {
   private readonly _poleVec = new THREE.Vector3();
   private readonly _palmPos = new THREE.Vector3();
   private readonly _palmUp = new THREE.Vector3();
-  private readonly _thumbDorsal = new THREE.Vector3();
-  private readonly _knuckleWorld = new THREE.Vector3();
   private readonly _midKnuckleWorld = new THREE.Vector3();
-  private readonly _fingerPole = new THREE.Vector3();
   private readonly _colorTmp = new THREE.Color();
 
   constructor(
@@ -1719,21 +1720,22 @@ export class RaccoonPianoScene {
       this.scene.add(sleeve.mesh);
 
       const wristCuff = new THREE.Group();
-      const sleeveCap = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.0, 0.68, 24), suitMat);
+      const sleeveCap = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.0, 0.56, 24), suitMat);
       sleeveCap.rotation.x = Math.PI / 2;
-      sleeveCap.scale.set(1.44, 1.36, 1.0);
-      sleeveCap.position.set(0, -0.1, 1.96);
-      const cuffBand = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.0, 1.46, 24), shirtMat);
+      sleeveCap.scale.set(1.16, 1.1, 1.0);
+      sleeveCap.position.set(0, -0.08, 1.6);
+      const cuffBand = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.0, 1.22, 24), shirtMat);
       cuffBand.rotation.x = Math.PI / 2;
-      cuffBand.scale.set(1.34, 0.96, 1.0);
-      cuffBand.position.set(0, -0.12, 1.04);
-      const cufflink = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.22, 14), brassMat);
+      cuffBand.scale.set(1.06, 0.78, 1.0);
+      cuffBand.position.set(0, -0.1, 0.86);
+      const cufflink = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.18, 14), brassMat);
       cufflink.rotation.z = Math.PI / 2;
-      cufflink.position.set(sign * 1.36, -0.12, 1.08);
+      cufflink.position.set(sign * 1.08, -0.1, 0.9);
       wristCuff.add(sleeveCap, cuffBand, cufflink);
       this.scene.add(wristCuff);
 
       const palmGroup = new THREE.Group();
+      palmGroup.rotation.order = "YXZ";
       this.scene.add(palmGroup);
 
       const handRoot = new THREE.Group();
@@ -1946,11 +1948,13 @@ export class RaccoonPianoScene {
     this._palmPos.set(pose.palmPos.x, pose.palmPos.y, pose.palmPos.z);
 
     arm.palmGroup.position.copy(this._palmPos);
-    arm.palmGroup.rotation.set(pose.palmPitch, 0, pose.palmRoll);
+    arm.palmGroup.rotation.set(pose.palmPitch, pose.palmYaw, pose.palmRoll);
     arm.palmGroup.updateMatrixWorld(true);
 
-    // Exact WebXR wrist position matched to middle MCP offset (`4.12` total distance!)
-    this._wristWorld.set(0.0, 0.08, 2.8).applyMatrix4(arm.palmGroup.matrixWorld);
+    // Exact WebXR wrist position matched to scaled S=35.0 middle MCP offset
+    this._wristWorld
+      .set(WEBXR_WRIST_LOCAL.x, WEBXR_WRIST_LOCAL.y, WEBXR_WRIST_LOCAL.z)
+      .applyMatrix4(arm.palmGroup.matrixWorld);
 
     this._poleVec.set(sign * 0.72, -0.58, 0.42).normalize();
     solveRigidTwoBoneIK(
@@ -1965,7 +1969,7 @@ export class RaccoonPianoScene {
 
     // Seamless continuous tuxedo sleeve from inside chest -> shoulder -> elbow -> cuff!
     _tmpDir.subVectors(this._elbowWorld, this._wristWorld).normalize();
-    this._cuffStart.copy(this._wristWorld).addScaledVector(_tmpDir, 1.96);
+    this._cuffStart.copy(this._wristWorld).addScaledVector(_tmpDir, 1.6);
     arm.sleeve.update(this._chestWorld, this._shoulderWorld, this._elbowWorld, this._cuffStart);
 
     // Crisp white French shirt cuff + gold cufflink aligned directly around real human wrist
@@ -1976,80 +1980,46 @@ export class RaccoonPianoScene {
 
     const bones = arm.hand.bones;
     const scale = WEBXR_HAND_SCALE;
-    const thumbSign = arm.side === "RH" ? -1 : 1;
 
     this._palmUp.set(0, 1, 0).applyQuaternion(arm.palmGroup.quaternion).normalize();
-    this._thumbDorsal
-      .set(thumbSign * 0.48, 0.85, -0.18)
-      .applyQuaternion(arm.palmGroup.quaternion)
-      .normalize();
 
     // Pose wrist root pointing toward middle knuckle
-    const midSpec = specs[2];
-    this._midKnuckleWorld
-      .set(midSpec.knuckleX * pose.knuckleSpread, midSpec.knuckleY, midSpec.knuckleZ)
-      .applyMatrix4(arm.palmGroup.matrixWorld);
+    const midJoint = pose.fingers[2].joints;
+    this._midKnuckleWorld.set(midJoint.knuckle.x, midJoint.knuckle.y, midJoint.knuckle.z);
     orientWebXrBone(bones.get("wrist"), this._wristWorld, this._midKnuckleWorld, this._palmUp, scale);
 
-    // Pose all 5 real WebXR SkinnedMesh human digits (25 flat bones total!)
+    // Drive all 5 real WebXR SkinnedMesh human digits directly from solved biomechanical FK!
     for (let i = 0; i < 5; i++) {
       const fName = fingerNames[i];
       const sp: FingerGeomSpec = specs[i];
-      const fTarget = pose.fingers[i];
+      const j = pose.fingers[i].joints;
 
-      this._knuckleWorld
-        .set(sp.knuckleX * pose.knuckleSpread, sp.knuckleY, sp.knuckleZ)
-        .applyMatrix4(arm.palmGroup.matrixWorld);
-
-      const rTip = sp.radius * 0.68;
-      // Zero-gap contact: fleshy tip center kisses exact key surface!
-      _tmpTipCenter.set(fTarget.tip.x, fTarget.tip.y + rTip * 0.65, fTarget.tip.z);
-
-      const { dip } = computeDistalAndDip(
-        { x: _tmpTipCenter.x, y: _tmpTipCenter.y, z: _tmpTipCenter.z },
-        { x: this._knuckleWorld.x, y: this._knuckleWorld.y, z: this._knuckleWorld.z },
-        sp,
-        fTarget.pressBlend,
-        fTarget.strikeImpulse,
-      );
-      _tmpDipWorld.set(dip.x, dip.y, dip.z);
+      _tmpKnuckle.set(j.knuckle.x, j.knuckle.y, j.knuckle.z);
+      _tmpPip.set(j.pip.x, j.pip.y, j.pip.z);
+      _tmpDip.set(j.dip.x, j.dip.y, j.dip.z);
+      _tmpTip.set(j.tip.x, j.tip.y, j.tip.z);
+      _tmpDorsal1.set(j.dorsal1.x, j.dorsal1.y, j.dorsal1.z);
+      _tmpDorsal2.set(j.dorsal2.x, j.dorsal2.y, j.dorsal2.z);
+      _tmpDorsal3.set(j.dorsal3.x, j.dorsal3.y, j.dorsal3.z);
 
       if (sp.isThumb) {
-        this._fingerPole.set(thumbSign * 0.62, 0.72, -0.32).normalize();
-      } else {
-        this._fingerPole.set(0.0, 0.88, -0.47).normalize();
-      }
-
-      solveRigidTwoBoneIK(
-        this._knuckleWorld,
-        _tmpDipWorld,
-        this._fingerPole,
-        sp.len1,
-        sp.len2,
-        _tmpPipWorld,
-        _tmpBend,
-      );
-
-      if (sp.isThumb) {
-        // Thumb bones: CMC (knuckleWorld) -> MCP (pipWorld) -> IP (dipWorld) -> tip
-        orientWebXrBone(bones.get("thumb-metacarpal"), this._knuckleWorld, _tmpPipWorld, this._thumbDorsal, scale);
-        orientWebXrBone(bones.get("thumb-phalanx-proximal"), _tmpPipWorld, _tmpDipWorld, this._thumbDorsal, scale);
-        orientWebXrBone(bones.get("thumb-phalanx-distal"), _tmpDipWorld, _tmpTipCenter, this._thumbDorsal, scale);
+        orientWebXrBone(bones.get("thumb-metacarpal"), _tmpKnuckle, _tmpPip, _tmpDorsal1, scale);
+        orientWebXrBone(bones.get("thumb-phalanx-proximal"), _tmpPip, _tmpDip, _tmpDorsal2, scale);
+        orientWebXrBone(bones.get("thumb-phalanx-distal"), _tmpDip, _tmpTip, _tmpDorsal3, scale);
         const tipBone = bones.get("thumb-tip");
         if (tipBone) {
-          tipBone.position.copy(_tmpTipCenter).divideScalar(scale);
+          tipBone.position.copy(_tmpTip).divideScalar(scale);
           tipBone.quaternion.copy(bones.get("thumb-phalanx-distal")!.quaternion);
         }
       } else {
-        // Non-thumb metacarpal sits ~33% along ray from wrist -> MCP knuckle
-        _tmpMetaPos.copy(this._wristWorld).lerp(this._knuckleWorld, 0.33);
-        orientWebXrBone(bones.get(`${fName}-metacarpal`), _tmpMetaPos, this._knuckleWorld, this._palmUp, scale);
-        orientWebXrBone(bones.get(`${fName}-phalanx-proximal`), this._knuckleWorld, _tmpPipWorld, this._palmUp, scale);
-        orientWebXrBone(bones.get(`${fName}-phalanx-intermediate`), _tmpPipWorld, _tmpDipWorld, this._palmUp, scale);
-        orientWebXrBone(bones.get(`${fName}-phalanx-distal`), _tmpDipWorld, _tmpTipCenter, this._palmUp, scale);
+        _tmpMetaPos.copy(this._wristWorld).lerp(_tmpKnuckle, 0.33);
+        orientWebXrBone(bones.get(`${fName}-metacarpal`), _tmpMetaPos, _tmpKnuckle, this._palmUp, scale);
+        orientWebXrBone(bones.get(`${fName}-phalanx-proximal`), _tmpKnuckle, _tmpPip, _tmpDorsal1, scale);
+        orientWebXrBone(bones.get(`${fName}-phalanx-intermediate`), _tmpPip, _tmpDip, _tmpDorsal2, scale);
+        orientWebXrBone(bones.get(`${fName}-phalanx-distal`), _tmpDip, _tmpTip, _tmpDorsal3, scale);
         const tipBone = bones.get(`${fName}-tip`);
         if (tipBone) {
-          tipBone.position.copy(_tmpTipCenter).divideScalar(scale);
+          tipBone.position.copy(_tmpTip).divideScalar(scale);
           tipBone.quaternion.copy(bones.get(`${fName}-phalanx-distal`)!.quaternion);
         }
       }

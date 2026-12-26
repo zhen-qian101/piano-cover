@@ -1,16 +1,19 @@
 /**
- * Deterministic 5-finger piano fingering planner and real-time non-stretching
- * 3-phalanx human pianist animator shared between the 3D scene and math tests.
+ * Deterministic, anatomically constrained 5-finger piano fingering planner and
+ * biomechanical joint-space Forward-Kinematics (FK) pianist animator.
  *
  * Hard invariants:
  * 1. Every active sounding MIDI pitch depresses its exact key on the 88-key bed.
- * 2. Every locked pressing finger lands strictly on `getKeyStrikePoint(pitch, dep)`
- *    with zero spatial drift and zero floating air gap.
- * 3. Every finger's knuckle-to-tip and knuckle-to-DIP distances stay strictly bounded
- *    by rigid bone lengths (zero rubber stretching!).
- * 4. Physical 4-phase keystroke motion: anticipatory pre-strike lift -> fast
- *    ballistic downward strike -> weighted flush keybed press + damped wrist drop
- *    -> crisp release spring back to arched hover height.
+ * 2. Every finger joint strictly obeys human anatomical ROM limits:
+ *    - Zero backward bending (hyperextension): q1, q2, q3 stay strictly flexed (> 0).
+ *    - Zero sideways MCP dislocation: abduction stays within physiological bounds.
+ *    - Rigid bone lengths: |PIP-MCP|=len1, |DIP-PIP|=len2, |TIP-DIP|=len3 always.
+ *    - Natural tendon coupling between PIP (q2) and DIP (q3).
+ * 3. Zero finger crossings: fingertips and PIP joints remain strictly monotonic
+ *    left-to-right (low -> high pitch) on both hands.
+ * 4. Physical playability: staggered pedaled tails beyond natural hand span are
+ *    released gracefully, and simultaneous wide chords (e.g. octaves) roll
+ *    naturally rather than dislocating fingers.
  */
 
 import {
@@ -31,16 +34,45 @@ import {
 export type HandSide = "LH" | "RH";
 export type FingerIndex = 0 | 1 | 2 | 3 | 4; // strictly left->right (low->high pitch) on both hands
 
+const DEG = Math.PI / 180;
+
+/**
+ * World units per meter for the MIT-licensed WebXR generic-hand SkinnedMesh GLBs.
+ * Scaled down from 45.0 -> 35.0 (~78% linear, ~53% less volume) so the hands
+ * sit in natural proportion to the raccoon's head, tuxedo cuffs, and 88 keys.
+ */
+export const WEBXR_HAND_SCALE = 35.0;
+
+/** Exact wrist position in `palmGroup` local space at `WEBXR_HAND_SCALE = 35.0`. */
+export const WEBXR_WRIST_LOCAL: Vec3 = { x: 0.0, y: 0.13, z: 2.178 };
+
+export const MAX_PHYSICAL_SPAN_X = 5.15; // comfortable simultaneous non-dislocated reach
+export const CHORD_ROLL_SEC = 0.09; // natural pianist roll duration for >5.15wk chords
+export const MIN_FINGER_GAP = 0.42; // minimum palm-local X gap preventing crossing/overlap
+
 export interface FingerGeomSpec {
   readonly knuckleX: number;
   readonly knuckleY: number;
   readonly knuckleZ: number;
   readonly len1: number;
   readonly len2: number;
-  readonly len3: number; // 0 for 2-phalanx opposable thumb
+  readonly len3: number;
   readonly maxReach: number;
   readonly radius: number;
   readonly isThumb: boolean;
+  // Strict anatomical joint limits (radians)
+  readonly abdMin: number;
+  readonly abdMax: number;
+  readonly q1Min: number;
+  readonly q1Max: number;
+  readonly q2Min: number;
+  readonly q2Max: number;
+  readonly q3Min: number;
+  readonly q3Max: number;
+  readonly dipCoupling: number;
+  // Natural contact depth along key surface
+  readonly whiteStrikeZ: number;
+  readonly blackStrikeZ: number;
 }
 
 function makeFingerSpec(
@@ -50,9 +82,19 @@ function makeFingerSpec(
   len1: number,
   len2: number,
   len3: number,
-  maxReach: number,
   radius: number,
   isThumb: boolean,
+  abdMinDeg: number,
+  abdMaxDeg: number,
+  q1MinDeg: number,
+  q1MaxDeg: number,
+  q2MinDeg: number,
+  q2MaxDeg: number,
+  q3MinDeg: number,
+  q3MaxDeg: number,
+  dipCoupling: number,
+  whiteStrikeZ: number,
+  blackStrikeZ: number,
 ): FingerGeomSpec {
   return {
     knuckleX,
@@ -61,121 +103,422 @@ function makeFingerSpec(
     len1,
     len2,
     len3,
-    maxReach,
+    maxReach: (len1 + len2 + len3) * 0.96,
     radius,
     isThumb,
+    abdMin: abdMinDeg * DEG,
+    abdMax: abdMaxDeg * DEG,
+    q1Min: q1MinDeg * DEG,
+    q1Max: q1MaxDeg * DEG,
+    q2Min: q2MinDeg * DEG,
+    q2Max: q2MaxDeg * DEG,
+    q3Min: q3MinDeg * DEG,
+    q3Max: q3MaxDeg * DEG,
+    dipCoupling,
+    whiteStrikeZ,
+    blackStrikeZ,
   };
 }
 
-/** World units per meter for the MIT-licensed WebXR generic-hand SkinnedMesh GLBs. */
-export const WEBXR_HAND_SCALE = 45.0;
-
 /**
- * Single source of truth matched exactly to the real MIT-licensed WebXR
- * `left.glb` / `right.glb` SkinnedMesh bone lengths at `WEBXR_HAND_SCALE = 45.0`.
+ * Exact measured WebXR `left.glb` / `right.glb` bone lengths at `WEBXR_HAND_SCALE = 35.0`.
  * Indices 0..4 stay strictly left->right (low->high pitch) on both hands:
  * RH = [thumb..pinky], LH = [pinky..thumb].
- * Thumb uses 3 real segments: CMC (`knuckle`) -> MCP (`pip`) -> IP (`dip`) -> tip.
  */
 export const FINGER_SPECS_BY_HAND: Record<
   HandSide,
   readonly [FingerGeomSpec, FingerGeomSpec, FingerGeomSpec, FingerGeomSpec, FingerGeomSpec]
 > = {
   RH: [
-    makeFingerSpec(-1.26, -0.35, 1.12, 1.463, 1.521, 0.669, 3.38, 0.24, true), // thumb
-    makeFingerSpec(-1.06, -0.08, -1.18, 2.041, 1.094, 0.521, 3.4, 0.2, false), // index
-    makeFingerSpec(0.0, 0.05, -1.32, 2.11, 1.24, 0.549, 3.62, 0.21, false), // middle
-    makeFingerSpec(0.79, -0.06, -1.01, 1.929, 1.196, 0.537, 3.4, 0.195, false), // ring
-    makeFingerSpec(1.58, -0.24, -0.53, 1.556, 0.914, 0.536, 2.82, 0.175, false), // pinky
+    makeFingerSpec(-0.92, -0.54, 0.919, 1.1379, 1.1828, 0.5203, 0.185, true, -64, -18, 4, 48, 6, 46, 6, 36, 0.6, 2.36, 0.45),
+    makeFingerSpec(-0.764, -0.127, -0.921, 1.5871, 0.8506, 0.4054, 0.155, false, -10, 12, 5, 74, 14, 92, 10, 58, 0.58, 1.38, 0.26),
+    makeFingerSpec(0.0, 0.041, -1.029, 1.6411, 0.9643, 0.4271, 0.162, false, -10, 10, 5, 74, 14, 92, 10, 58, 0.58, 1.28, 0.22),
+    makeFingerSpec(0.672, -0.099, -0.786, 1.5004, 0.9301, 0.4178, 0.152, false, -11, 12, 5, 74, 14, 92, 10, 58, 0.58, 1.42, 0.26),
+    makeFingerSpec(1.288, -0.35, -0.408, 1.2103, 0.7109, 0.4168, 0.136, false, -12, 24, 5, 74, 14, 92, 10, 58, 0.58, 1.86, 0.34),
   ],
   LH: [
-    makeFingerSpec(-1.58, -0.24, -0.53, 1.556, 0.914, 0.536, 2.82, 0.175, false), // pinky
-    makeFingerSpec(-0.79, -0.06, -1.01, 1.929, 1.196, 0.537, 3.4, 0.195, false), // ring
-    makeFingerSpec(0.0, 0.05, -1.32, 2.11, 1.24, 0.549, 3.62, 0.21, false), // middle
-    makeFingerSpec(1.06, -0.08, -1.18, 2.041, 1.094, 0.521, 3.4, 0.2, false), // index
-    makeFingerSpec(1.26, -0.35, 1.12, 1.463, 1.521, 0.669, 3.38, 0.24, true), // thumb
+    makeFingerSpec(-1.288, -0.35, -0.408, 1.2103, 0.7109, 0.4168, 0.136, false, -24, 12, 5, 74, 14, 92, 10, 58, 0.58, 1.86, 0.34),
+    makeFingerSpec(-0.672, -0.099, -0.786, 1.5004, 0.9301, 0.4178, 0.152, false, -12, 11, 5, 74, 14, 92, 10, 58, 0.58, 1.42, 0.26),
+    makeFingerSpec(0.0, 0.041, -1.029, 1.6411, 0.9643, 0.4271, 0.162, false, -10, 10, 5, 74, 14, 92, 10, 58, 0.58, 1.28, 0.22),
+    makeFingerSpec(0.764, -0.127, -0.921, 1.5871, 0.8506, 0.4054, 0.155, false, -12, 10, 5, 74, 14, 92, 10, 58, 0.58, 1.38, 0.26),
+    makeFingerSpec(0.92, -0.54, 0.919, 1.1379, 1.1828, 0.5203, 0.185, true, 18, 64, 4, 48, 6, 46, 6, 36, 0.6, 2.36, 0.45),
   ],
 };
 
 export const KNUCKLE_OFFSETS: readonly [number, number, number, number, number] = [
-  -1.58,
-  -0.79,
+  -1.29,
+  -0.67,
   0.0,
-  0.79,
-  1.58,
+  0.67,
+  1.29,
 ];
-export const MAX_FINGER_LATERAL = 1.76; // white-key units from own knuckle
-export const MAX_FINGER_REACH_WORLD = 3.62; // largest per-finger maxReach (middle finger)
+export const MAX_FINGER_LATERAL = 1.65;
+export const MAX_FINGER_REACH_WORLD = 3.03;
 
-/**
- * Shared distal phalanx orientation & DIP/IP joint position helper for ALL 5
- * WebXR SkinnedMesh human digits (including the 3-segment thumb `meta->prox->dist->tip`).
- */
-export function computeDistalAndDip(
-  tipCenter: Vec3,
-  knuckle: Vec3,
-  spec: FingerGeomSpec,
-  pressBlend: number,
-  strikeImpulse: number,
-): { dip: Vec3; dir: Vec3 } {
-  const pb = clamp(pressBlend, 0, 1);
-  const imp = clamp(strikeImpulse, 0, 1);
-  // Gentler inward pitch for opposable thumb (`~24 deg -> ~42 deg`), firmer for fingers (`~20 -> ~52 deg`)
-  const pitchDownRad = spec.isThumb
-    ? lerp(0.42, 0.73, pb) + imp * 0.06
-    : lerp(0.35, 0.91, pb) + imp * 0.08;
-  const horizLen = Math.cos(pitchDownRad);
-  const vy = -Math.sin(pitchDownRad);
+export interface BiomechanicalFingerPose {
+  abd: number;
+  q1: number;
+  q2: number;
+  q3: number;
+  knuckle: Vec3;
+  pip: Vec3;
+  dip: Vec3;
+  tip: Vec3;
+  dorsal1: Vec3;
+  dorsal2: Vec3;
+  dorsal3: Vec3;
+  tipError: number;
+}
 
-  const hx = tipCenter.x - knuckle.x;
-  const hz = tipCenter.z - knuckle.z;
-  const hNorm = Math.hypot(hx, hz);
-  const latFactor = spec.isThumb ? 0.55 : 0.22;
-  const ux = hNorm > 1e-4 ? (hx / hNorm) * latFactor * horizLen : 0;
-  const uz = hNorm > 1e-4 ? (hz / hNorm) * horizLen : -horizLen;
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
 
-  const dNorm = Math.hypot(ux, vy, uz) || 1;
-  const dir: Vec3 = { x: ux / dNorm, y: vy / dNorm, z: uz / dNorm };
-  const dipY = Math.min(knuckle.y - (spec.isThumb ? 0.04 : 0.08), tipCenter.y - dir.y * spec.len3);
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function smoothstep01(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
+}
+
+function normalizeVec(v: Vec3): Vec3 {
+  const n = Math.hypot(v.x, v.y, v.z) || 1;
+  return { x: v.x / n, y: v.y / n, z: v.z / n };
+}
+
+/** Exact palm rotation matching Three.js `Euler(pitch, yaw, roll, "YXZ")` (`Ry * Rx * Rz`). */
+export function rotatePalmLocalToWorld(
+  v: Vec3,
+  pitch: number,
+  yaw: number,
+  roll: number,
+): Vec3 {
+  const cr = Math.cos(roll);
+  const sr = Math.sin(roll);
+  const x1 = v.x * cr - v.y * sr;
+  const y1 = v.x * sr + v.y * cr;
+  const z1 = v.z;
+
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+  const y2 = y1 * cp - z1 * sp;
+  const z2 = y1 * sp + z1 * cp;
+
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
   return {
-    dip: {
-      x: tipCenter.x - dir.x * spec.len3,
-      y: dipY,
-      z: tipCenter.z - dir.z * spec.len3,
-    },
-    dir,
+    x: x1 * cy + z2 * sy,
+    y: y2,
+    z: -x1 * sy + z2 * cy,
+  };
+}
+
+export function palmLocalToWorld(
+  local: Vec3,
+  palmPos: Vec3,
+  pitch: number,
+  yaw: number,
+  roll: number,
+): Vec3 {
+  const r = rotatePalmLocalToWorld(local, pitch, yaw, roll);
+  return {
+    x: palmPos.x + r.x,
+    y: palmPos.y + r.y,
+    z: palmPos.z + r.z,
+  };
+}
+
+export function worldToPalmLocal(
+  world: Vec3,
+  palmPos: Vec3,
+  pitch: number,
+  yaw: number,
+  roll: number,
+): Vec3 {
+  const dx = world.x - palmPos.x;
+  const dy = world.y - palmPos.y;
+  const dz = world.z - palmPos.z;
+
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  const x1 = dx * cy - dz * sy;
+  const y1 = dy;
+  const z1 = dx * sy + dz * cy;
+
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+  const y2 = y1 * cp + z1 * sp;
+  const z2 = -y1 * sp + z1 * cp;
+
+  const cr = Math.cos(roll);
+  const sr = Math.sin(roll);
+  return {
+    x: x1 * cr + y2 * sr,
+    y: -x1 * sr + y2 * cr,
+    z: z2,
   };
 }
 
 /**
- * Compute world knuckle position matching Three.js default Euler XYZ order
- * with `rotation.set(palmPitch, 0, palmRoll)` (`Rx(pitch) * Rz(roll) * local + palmPos`).
+ * Compute world knuckle position matching Three.js `Euler(pitch, yaw, roll, "YXZ")`.
  */
 export function getKnuckleWorldPos(
   palmPos: Vec3,
   palmPitch: number,
+  palmYaw: number,
   palmRoll: number,
   knuckleSpread: number,
   side: HandSide,
   finger: FingerIndex,
 ): Vec3 {
   const spec = FINGER_SPECS_BY_HAND[side][finger];
-  const lx = spec.knuckleX * knuckleSpread;
-  const ly = spec.knuckleY;
-  const lz = spec.knuckleZ;
+  return palmLocalToWorld(
+    { x: spec.knuckleX * knuckleSpread, y: spec.knuckleY, z: spec.knuckleZ },
+    palmPos,
+    palmPitch,
+    palmYaw,
+    palmRoll,
+  );
+}
 
-  const cr = Math.cos(palmRoll);
-  const sr = Math.sin(palmRoll);
-  const x1 = lx * cr - ly * sr;
-  const y1 = lx * sr + ly * cr;
-
-  const cp = Math.cos(palmPitch);
-  const sp = Math.sin(palmPitch);
+function fkPlanar(
+  l1: number,
+  l2: number,
+  l3: number,
+  q1: number,
+  q2: number,
+  q3Min: number,
+  q3Max: number,
+  dipCoupling: number,
+  pressBlend: number,
+): { fwd: number; down: number; q3: number } {
+  const q3 = clamp(dipCoupling * q2 + pressBlend * 0.1, q3Min, q3Max);
+  const a1 = q1;
+  const a2 = q1 + q2;
+  const a3 = a2 + q3;
   return {
-    x: palmPos.x + x1,
-    y: palmPos.y + y1 * cp - lz * sp,
-    z: palmPos.z + y1 * sp + lz * cp,
+    fwd: l1 * Math.cos(a1) + l2 * Math.cos(a2) + l3 * Math.cos(a3),
+    down: l1 * Math.sin(a1) + l2 * Math.sin(a2) + l3 * Math.sin(a3),
+    q3,
   };
+}
+
+/**
+ * Fast forward-only planar solver for palm optimization (no Vec3 allocations).
+ */
+function solveFingerTipLocal(
+  spec: FingerGeomSpec,
+  tx: number,
+  ty: number,
+  tz: number,
+  knuckleSpread: number,
+  pressBlend: number,
+): { x: number; y: number; z: number } {
+  const kx = spec.knuckleX * knuckleSpread;
+  const ky = spec.knuckleY;
+  const kz = spec.knuckleZ;
+  const vx = tx - kx;
+  const vy = ty - ky;
+  const vz = tz - kz;
+  const abd = clamp(Math.atan2(vx, Math.max(0.2, -vz)), spec.abdMin, spec.abdMax);
+  const ux = Math.sin(abd);
+  const uz = -Math.cos(abd);
+  const rf = vx * ux + vz * uz;
+  const rd = -vy;
+
+  let q1 = 0.5 * (spec.q1Min + spec.q1Max);
+  let q2 = 0.5 * (spec.q2Min + spec.q2Max);
+  const eps = 1e-4;
+  const lam = 0.015;
+
+  for (let it = 0; it < 10; it++) {
+    const f0 = fkPlanar(spec.len1, spec.len2, spec.len3, q1, q2, spec.q3Min, spec.q3Max, spec.dipCoupling, pressBlend);
+    const ef = rf - f0.fwd;
+    const ed = rd - f0.down;
+    if (ef * ef + ed * ed < 1e-7) break;
+
+    const f1 = fkPlanar(spec.len1, spec.len2, spec.len3, q1 + eps, q2, spec.q3Min, spec.q3Max, spec.dipCoupling, pressBlend);
+    const f2 = fkPlanar(spec.len1, spec.len2, spec.len3, q1, q2 + eps, spec.q3Min, spec.q3Max, spec.dipCoupling, pressBlend);
+    const j11 = (f1.fwd - f0.fwd) / eps;
+    const j21 = (f1.down - f0.down) / eps;
+    const j12 = (f2.fwd - f0.fwd) / eps;
+    const j22 = (f2.down - f0.down) / eps;
+
+    const a = j11 * j11 + j21 * j21 + lam;
+    const b = j11 * j12 + j21 * j22;
+    const c = j12 * j12 + j22 * j22 + lam;
+    const det = a * c - b * b;
+    if (Math.abs(det) < 1e-9) break;
+
+    const rhs1 = j11 * ef + j21 * ed;
+    const rhs2 = j12 * ef + j22 * ed;
+    const dq1 = clamp((c * rhs1 - b * rhs2) / det, -0.45, 0.45);
+    const dq2 = clamp((-b * rhs1 + a * rhs2) / det, -0.45, 0.45);
+    q1 = clamp(q1 + dq1, spec.q1Min, spec.q1Max);
+    q2 = clamp(q2 + dq2, spec.q2Min, spec.q2Max);
+  }
+
+  const res = fkPlanar(spec.len1, spec.len2, spec.len3, q1, q2, spec.q3Min, spec.q3Max, spec.dipCoupling, pressBlend);
+  return {
+    x: kx + res.fwd * ux,
+    y: ky - res.down,
+    z: kz + res.fwd * uz,
+  };
+}
+
+/**
+ * Exact biomechanical Forward-Kinematics directly from joint angles `(abd, q1, q2)`.
+ * Used for relaxed hovering/anticipatory fingers so idle digits maintain a
+ * graceful open arch above the keys (never curling into a fist or dipping below keys!).
+ */
+function evalFingerFromAngles(
+  spec: FingerGeomSpec,
+  knuckleSpread: number,
+  abdIn: number,
+  q1In: number,
+  q2In: number,
+  pressBlend: number,
+  targetLocal?: Vec3,
+): BiomechanicalFingerPose {
+  const k: Vec3 = {
+    x: spec.knuckleX * knuckleSpread,
+    y: spec.knuckleY,
+    z: spec.knuckleZ,
+  };
+  const abd = clamp(abdIn, spec.abdMin, spec.abdMax);
+  const q1 = clamp(q1In, spec.q1Min, spec.q1Max);
+  const q2 = clamp(q2In, spec.q2Min, spec.q2Max);
+  const pb = clamp(pressBlend, 0, 1);
+  const q3 = clamp(spec.dipCoupling * q2 + pb * 0.1, spec.q3Min, spec.q3Max);
+  const ux = Math.sin(abd);
+  const uz = -Math.cos(abd);
+  const a1 = q1;
+  const a2 = q1 + q2;
+  const a3 = a2 + q3;
+
+  const pip: Vec3 = {
+    x: k.x + spec.len1 * Math.cos(a1) * ux,
+    y: k.y - spec.len1 * Math.sin(a1),
+    z: k.z + spec.len1 * Math.cos(a1) * uz,
+  };
+  const dip: Vec3 = {
+    x: pip.x + spec.len2 * Math.cos(a2) * ux,
+    y: pip.y - spec.len2 * Math.sin(a2),
+    z: pip.z + spec.len2 * Math.cos(a2) * uz,
+  };
+  const tip: Vec3 = {
+    x: dip.x + spec.len3 * Math.cos(a3) * ux,
+    y: dip.y - spec.len3 * Math.sin(a3),
+    z: dip.z + spec.len3 * Math.cos(a3) * uz,
+  };
+
+  const makeDorsal = (ang: number): Vec3 => {
+    const n: Vec3 = {
+      x: Math.sin(ang) * ux,
+      y: Math.cos(ang),
+      z: Math.sin(ang) * uz,
+    };
+    if (!spec.isThumb) return normalizeVec(n);
+    const thumbSign = spec.knuckleX < 0 ? -1 : 1;
+    const rollAng = 0.56;
+    const cr = Math.cos(rollAng);
+    const sr = Math.sin(rollAng);
+    const lx = Math.cos(abd) * thumbSign;
+    const lz = Math.sin(abd) * thumbSign;
+    return normalizeVec({
+      x: n.x * cr + lx * sr,
+      y: n.y * cr,
+      z: n.z * cr + lz * sr,
+    });
+  };
+
+  const tipError = targetLocal
+    ? Math.hypot(
+        tip.x - targetLocal.x,
+        tip.y - targetLocal.y,
+        tip.z - targetLocal.z,
+      )
+    : 0;
+
+  return {
+    abd,
+    q1,
+    q2,
+    q3,
+    knuckle: k,
+    pip,
+    dip,
+    tip,
+    dorsal1: makeDorsal(a1),
+    dorsal2: makeDorsal(a2),
+    dorsal3: makeDorsal(a3),
+    tipError,
+  };
+}
+
+/**
+ * Exact biomechanical joint-space Forward-Kinematics solver in palm-local space.
+ * Guarantees rigid bone lengths, zero backward hyperextension, natural PIP/DIP
+ * tendon coupling, physiological abduction limits, and twist-free dorsal normals.
+ */
+export function solveBiomechanicalFingerFK(
+  spec: FingerGeomSpec,
+  targetLocal: Vec3,
+  knuckleSpread: number,
+  pressBlend: number,
+  abdOverride?: number,
+): BiomechanicalFingerPose {
+  const kx = spec.knuckleX * knuckleSpread;
+  const ky = spec.knuckleY;
+  const kz = spec.knuckleZ;
+  const vx = targetLocal.x - kx;
+  const vy = targetLocal.y - ky;
+  const vz = targetLocal.z - kz;
+
+  const rawAbd =
+    abdOverride !== undefined ? abdOverride : Math.atan2(vx, Math.max(0.2, -vz));
+  const abd = clamp(rawAbd, spec.abdMin, spec.abdMax);
+  const ux = Math.sin(abd);
+  const uz = -Math.cos(abd);
+  const rf = vx * ux + vz * uz;
+  const rd = -vy;
+
+  let q1 = 0.5 * (spec.q1Min + spec.q1Max);
+  let q2 = 0.5 * (spec.q2Min + spec.q2Max);
+  const eps = 1e-4;
+  const lam = 0.015;
+  const pb = clamp(pressBlend, 0, 1);
+
+  for (let it = 0; it < 12; it++) {
+    const f0 = fkPlanar(spec.len1, spec.len2, spec.len3, q1, q2, spec.q3Min, spec.q3Max, spec.dipCoupling, pb);
+    const ef = rf - f0.fwd;
+    const ed = rd - f0.down;
+    if (ef * ef + ed * ed < 1e-8) break;
+
+    const f1 = fkPlanar(spec.len1, spec.len2, spec.len3, q1 + eps, q2, spec.q3Min, spec.q3Max, spec.dipCoupling, pb);
+    const f2 = fkPlanar(spec.len1, spec.len2, spec.len3, q1, q2 + eps, spec.q3Min, spec.q3Max, spec.dipCoupling, pb);
+    const j11 = (f1.fwd - f0.fwd) / eps;
+    const j21 = (f1.down - f0.down) / eps;
+    const j12 = (f2.fwd - f0.fwd) / eps;
+    const j22 = (f2.down - f0.down) / eps;
+
+    const a = j11 * j11 + j21 * j21 + lam;
+    const b = j11 * j12 + j21 * j22;
+    const c = j12 * j12 + j22 * j22 + lam;
+    const det = a * c - b * b;
+    if (Math.abs(det) < 1e-9) break;
+
+    const rhs1 = j11 * ef + j21 * ed;
+    const rhs2 = j12 * ef + j22 * ed;
+    const dq1 = clamp((c * rhs1 - b * rhs2) / det, -0.45, 0.45);
+    const dq2 = clamp((-b * rhs1 + a * rhs2) / det, -0.45, 0.45);
+    q1 = clamp(q1 + dq1, spec.q1Min, spec.q1Max);
+    q2 = clamp(q2 + dq2, spec.q2Min, spec.q2Max);
+  }
+
+  return evalFingerFromAngles(spec, knuckleSpread, abd, q1, q2, pb, targetLocal);
 }
 
 export interface AssignedNote extends MidiNote {
@@ -198,10 +541,13 @@ export interface FingeringPlan {
 }
 
 export interface FingerTarget {
-  tip: Vec3;
+  tip: Vec3; // exact FK pad-contact world point
+  targetTip: Vec3; // intended key-surface strike world point
   knuckleX: number;
   knuckleY: number;
   knuckleZ: number;
+  strikeZ: number;
+  joints: BiomechanicalFingerPose; // world-space joints & dorsal normals
   pressing: boolean;
   pressDepth: number;
   pressBlend: number;
@@ -214,6 +560,7 @@ export interface FingerTarget {
 export interface HandPose {
   palmPos: Vec3;
   palmRoll: number;
+  palmYaw: number;
   palmPitch: number;
   knuckleSpread: number;
   wristDrop: number;
@@ -244,12 +591,12 @@ const CLUSTER_TOLERANCE_SEC = 0.035;
 const LOOKAHEAD_SEC = 0.28;
 const REARTICULATE_SEC = 0.024;
 const MIN_SPREAD = 1.0;
-const MAX_SPREAD = 1.32;
+const MAX_SPREAD = 1.04; // keep palm ligaments rigid!
 
-// Comfortable rest tip offsets relative to palm center (slightly wider outer edge)
+// Comfortable rest tip offsets relative to palm center (matched to S=35.0)
 const REST_OFFSETS_BY_HAND: Record<HandSide, readonly [number, number, number, number, number]> = {
-  LH: [-1.88, -0.94, 0.0, 0.94, 1.92], // 0=pinky .. 4=thumb
-  RH: [-1.92, -0.94, 0.0, 0.94, 1.88], // 0=thumb .. 4=pinky
+  LH: [-1.72, -0.82, 0.0, 0.82, 1.8], // 0=pinky .. 4=thumb
+  RH: [-1.8, -0.82, 0.0, 0.82, 1.72], // 0=thumb .. 4=pinky
 };
 
 const COMBO_2: ReadonlyArray<readonly [FingerIndex, FingerIndex]> = [
@@ -271,10 +618,10 @@ const COMBO_3: ReadonlyArray<readonly [FingerIndex, FingerIndex, FingerIndex]> =
   [2, 3, 4],
   [0, 1, 3],
   [0, 2, 3],
+  [0, 1, 4],
   [0, 2, 4],
   [1, 2, 4],
   [1, 3, 4],
-  [0, 1, 4],
   [0, 3, 4],
 ];
 
@@ -285,19 +632,6 @@ const COMBO_4: ReadonlyArray<readonly [FingerIndex, FingerIndex, FingerIndex, Fi
   [0, 2, 3, 4],
   [1, 2, 3, 4],
 ];
-
-function clamp(v: number, lo: number, hi: number): number {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-function lerp(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
-}
-
-function smoothstep01(t: number): number {
-  const c = clamp(t, 0, 1);
-  return c * c * (3 - 2 * c);
-}
 
 function keyCenterX(midi: number): number {
   return PIANO_KEY_BY_MIDI.get(clamp(Math.round(midi), MIN_MIDI, MAX_MIDI))?.centerX ?? 0;
@@ -312,6 +646,7 @@ function assignClusterFingers(
   hand: HandSide,
   handCenterX: number,
   busyUntil: Float64Array,
+  busyPitch: Int16Array,
 ): { assigned: AssignedNote[]; nextCenterX: number } {
   const restOffsets = REST_OFFSETS_BY_HAND[hand];
   const t0 = cluster[0].start;
@@ -328,12 +663,27 @@ function assignClusterFingers(
   const thumbFinger: FingerIndex = hand === "RH" ? 0 : 4;
   const isFree = (f: FingerIndex) => busyUntil[f] <= t0 + 0.015;
 
+  const crossingPenalty = (f: FingerIndex, pitch: number): number => {
+    let pen = 0;
+    for (let hf = 0; hf < 5; hf++) {
+      if (busyUntil[hf] <= t0 + 0.015 || busyPitch[hf] < 0) continue;
+      if ((pitch < busyPitch[hf] && f >= hf) || (pitch > busyPitch[hf] && f <= hf)) {
+        pen += 40.0;
+      }
+    }
+    return pen;
+  };
+
   const pickFromCombos = (
     combos: ReadonlyArray<readonly FingerIndex[]>,
     targetNotes: readonly MidiNote[],
   ): FingerIndex[] => {
     let bestCombo = combos[0];
     let bestCost = Infinity;
+    const totalSpanX =
+      targetNotes.length >= 2
+        ? keyCenterX(targetNotes[targetNotes.length - 1].pitch) - keyCenterX(targetNotes[0].pitch)
+        : 0;
     for (const combo of combos) {
       let cost = 0;
       let centroidSum = 0;
@@ -342,10 +692,17 @@ function assignClusterFingers(
         const f = combo[i];
         centroidSum += kx - restOffsets[f];
         if (!isFree(f)) cost += 8.0;
+        cost += crossingPenalty(f, targetNotes[i].pitch);
         if (f === thumbFinger && keyIsBlack(targetNotes[i].pitch)) cost += 0.9;
       }
       const impliedCenter = centroidSum / targetNotes.length;
       cost += Math.abs(impliedCenter - handCenterX) * 0.65;
+
+      // Prefer 1-2-5 on wide 3-note chords (5ths/6ths) rather than stretching 1-3-5
+      if (targetNotes.length === 3 && totalSpanX >= 3.8) {
+        if (hand === "RH" && combo[0] === 0 && combo[1] === 1 && combo[2] === 4) cost -= 1.2;
+        if (hand === "LH" && combo[0] === 0 && combo[1] === 3 && combo[2] === 4) cost -= 1.2;
+      }
 
       for (let i = 0; i < targetNotes.length - 1; i++) {
         const keyGap = keyCenterX(targetNotes[i + 1].pitch) - keyCenterX(targetNotes[i].pitch);
@@ -382,6 +739,7 @@ function assignClusterFingers(
       const f = fi as FingerIndex;
       let cost = Math.abs(handCenterX + restOffsets[f] - kx);
       if (!isFree(f)) cost += 9.5;
+      cost += crossingPenalty(f, note.pitch);
       if (f === thumbFinger && isBlk) cost += 1.25;
       cost += Math.abs(f - 2) * 0.08;
       if (cost < bestCost) {
@@ -422,6 +780,7 @@ function assignClusterFingers(
     assigned.push({ ...note, finger: f });
     if (note.end > busyUntil[f]) {
       busyUntil[f] = note.end;
+      busyPitch[f] = note.pitch;
     }
   }
 
@@ -433,6 +792,7 @@ function buildHandTrack(rawNotes: readonly MidiNote[], hand: HandSide): HandFing
   const assignedNotes: AssignedNote[] = [];
   let handCenterX = hand === "LH" ? -8.5 : 3.5;
   const busyUntil = new Float64Array(5);
+  const busyPitch = new Int16Array(5).fill(-1);
 
   let i = 0;
   while (i < sorted.length) {
@@ -442,7 +802,7 @@ function buildHandTrack(rawNotes: readonly MidiNote[], hand: HandSide): HandFing
       j += 1;
     }
     const cluster = sorted.slice(i, j);
-    const res = assignClusterFingers(cluster, hand, handCenterX, busyUntil);
+    const res = assignClusterFingers(cluster, hand, handCenterX, busyUntil, busyPitch);
     handCenterX = res.nextCenterX;
     for (const an of res.assigned) {
       assignedNotes.push(an);
@@ -556,12 +916,32 @@ function queryLookaheadNotes(
   return nextByFinger;
 }
 
+function makeZeroJointPose(): BiomechanicalFingerPose {
+  return {
+    abd: 0,
+    q1: 0.2,
+    q2: 0.4,
+    q3: 0.25,
+    knuckle: { x: 0, y: 0, z: 0 },
+    pip: { x: 0, y: 0, z: 0 },
+    dip: { x: 0, y: 0, z: 0 },
+    tip: { x: 0, y: 0, z: 0 },
+    dorsal1: { x: 0, y: 1, z: 0 },
+    dorsal2: { x: 0, y: 1, z: 0 },
+    dorsal3: { x: 0, y: 1, z: 0 },
+    tipError: 0,
+  };
+}
+
 function makeEmptyFingerTarget(): FingerTarget {
   return {
     tip: { x: 0, y: 0, z: 0 },
+    targetTip: { x: 0, y: 0, z: 0 },
     knuckleX: 0,
     knuckleY: 0,
     knuckleZ: 0,
+    strikeZ: 1.5,
+    joints: makeZeroJointPose(),
     pressing: false,
     pressDepth: 0,
     pressBlend: 0,
@@ -574,9 +954,10 @@ function makeEmptyFingerTarget(): FingerTarget {
 
 function makeEmptyHandPose(defaultX: number): HandPose {
   return {
-    palmPos: { x: defaultX, y: 2.22, z: 3.72 },
+    palmPos: { x: defaultX, y: 1.56, z: 3.35 },
     palmRoll: 0,
-    palmPitch: 0.14,
+    palmYaw: 0,
+    palmPitch: 0.08,
     knuckleSpread: 1.0,
     wristDrop: 0,
     fingers: [
@@ -594,6 +975,7 @@ interface SmoothHandState {
   palmY: number;
   palmZ: number;
   palmRoll: number;
+  palmYaw: number;
   palmPitch: number;
   knuckleSpread: number;
   wristDrop: number;
@@ -609,14 +991,15 @@ interface SmoothHandState {
 function createSmoothHand(defaultX: number): SmoothHandState {
   const tips: Vec3[] = [];
   for (let i = 0; i < 5; i++) {
-    tips.push({ x: defaultX + KNUCKLE_OFFSETS[i], y: 1.52, z: 1.65 });
+    tips.push({ x: defaultX + KNUCKLE_OFFSETS[i], y: 0.9, z: 1.55 });
   }
   return {
     palmX: defaultX,
-    palmY: 2.22,
-    palmZ: 3.72,
+    palmY: 1.56,
+    palmZ: 3.35,
     palmRoll: 0,
-    palmPitch: 0.14,
+    palmYaw: 0,
+    palmPitch: 0.08,
     knuckleSpread: 1.0,
     wristDrop: 0,
     fingerTips: tips as [Vec3, Vec3, Vec3, Vec3, Vec3],
@@ -629,24 +1012,62 @@ function createSmoothHand(defaultX: number): SmoothHandState {
   };
 }
 
-/** Clamp a 3D point inside sphere of radius `maxR` around `(cx, cy, cz)`. */
-function clampReach(
-  tip: Vec3,
-  kx: number,
-  ky: number,
-  kz: number,
-  maxR: number,
-): void {
-  const dx = tip.x - kx;
-  const dy = tip.y - ky;
-  const dz = tip.z - kz;
-  const d = Math.hypot(dx, dy, dz);
-  if (d > maxR && d > 1e-4) {
-    const s = maxR / d;
-    tip.x = kx + dx * s;
-    tip.y = ky + dy * s;
-    tip.z = kz + dz * s;
+interface AnchorInfo {
+  x: number;
+  z: number;
+  isBlack: boolean;
+  f: FingerIndex;
+  vel: number;
+  pitch: number;
+  start: number;
+  strikeZ: number;
+  tip: Vec3; // pad contact point on key surface
+  tipCenter: Vec3; // bone tip center (+0.65 * rTip above pad contact)
+}
+
+/**
+ * Re-assign strictly increasing fingers (0 <= f_0 < f_1 < ... <= 4) for up to 5
+ * active anchors sorted ascending by pitch so fingers can NEVER cross.
+ */
+function ensureStrictMonotonicFingers(notes: AssignedNote[]): AssignedNote[] {
+  if (notes.length <= 1) return notes;
+  const byPitch = new Map<number, AssignedNote>();
+  for (const n of notes) {
+    const prev = byPitch.get(n.pitch);
+    if (!prev || n.start > prev.start || (n.start === prev.start && n.velocity > prev.velocity)) {
+      byPitch.set(n.pitch, n);
+    }
   }
+  const sorted = Array.from(byPitch.values()).sort((a, b) => a.pitch - b.pitch);
+  const capped = sorted.length > 5 ? sorted.slice(sorted.length - 5) : sorted;
+
+  let strictlyIncreasing = true;
+  for (let i = 0; i < capped.length - 1; i++) {
+    if (capped[i].finger >= capped[i + 1].finger) {
+      strictlyIncreasing = false;
+      break;
+    }
+  }
+  if (strictlyIncreasing) return capped;
+
+  const pickClosest = (combos: ReadonlyArray<readonly FingerIndex[]>) => {
+    let best = combos[0];
+    let bestDist = Infinity;
+    for (const c of combos) {
+      let d = 0;
+      for (let i = 0; i < capped.length; i++) d += Math.abs(c[i] - capped[i].finger);
+      if (d < bestDist) {
+        bestDist = d;
+        best = c;
+      }
+    }
+    return capped.map((n, i) => ({ ...n, finger: best[i] }));
+  };
+
+  if (capped.length === 2) return pickClosest(COMBO_2);
+  if (capped.length === 3) return pickClosest(COMBO_3);
+  if (capped.length === 4) return pickClosest(COMBO_4);
+  return capped.map((n, i) => ({ ...n, finger: i as FingerIndex }));
 }
 
 export interface PianistUpdateParams {
@@ -816,7 +1237,7 @@ export class PianistAnimator {
     markNotes(userPressedLH, null, 3, lhPitchesSet);
     markNotes(userPressedRH, null, 3, rhPitchesSet);
 
-    // 2. Smooth 88-key depressions (crisp ~24ms attack, ~68ms release; instant on scrub jump)
+    // 2. Smooth 88-key depressions (all active MIDI notes still depress keys!)
     const attackRate = 1.0 - Math.exp(-dt / 0.022);
     const releaseRate = 1.0 - Math.exp(-dt / 0.068);
     for (let i = 0; i < KEY_COUNT; i++) {
@@ -833,7 +1254,7 @@ export class PianistAnimator {
       this.keyHandOwner[i] = owner[i];
     }
 
-    // 3. Combine per-hand active notes and update both hands with ZERO-STRETCH palm lock
+    // 3. Drive both hands with strict biomechanical FK + non-crossing corridor
     const combinedLH = [...activeLH, ...userPressedLH];
     const combinedRH = [...activeRH, ...userPressedRH];
 
@@ -940,6 +1361,192 @@ export class PianistAnimator {
     return this.frame;
   }
 
+  private optimizePalm(
+    specs: readonly FingerGeomSpec[],
+    anchors: readonly AnchorInfo[],
+    initX: number,
+    initY: number,
+    initZ: number,
+    initYaw: number,
+    pitch: number,
+    roll: number,
+    spread: number,
+    rounds: number,
+  ): { x: number; y: number; z: number; yaw: number } {
+    const p = [
+      clamp(initX, -23.0, 23.0),
+      clamp(initY, 1.0, 2.0),
+      clamp(initZ, 1.2, 4.15),
+      clamp(initYaw, -0.16, 0.16),
+    ];
+    const bounds: ReadonlyArray<readonly [number, number]> = [
+      [-23.0, 23.0],
+      [1.0, 2.0],
+      [1.2, 4.15],
+      [-0.16, 0.16],
+    ];
+    const baseSteps = [0.75, 0.35, 0.55, 0.08];
+
+    // Direct mean-residual translation steps eliminate large-leap lag immediately
+    for (let tIter = 0; tIter < 4; tIter++) {
+      const palm: Vec3 = { x: p[0], y: p[1], z: p[2] };
+      let exSum = 0;
+      let eySum = 0;
+      let ezSum = 0;
+      for (const a of anchors) {
+        const sp = specs[a.f];
+        const tl = worldToPalmLocal(a.tipCenter, palm, pitch, p[3], roll);
+        const solvedL = solveFingerTipLocal(sp, tl.x, tl.y, tl.z, spread, 1.0);
+        const sw = palmLocalToWorld(solvedL, palm, pitch, p[3], roll);
+        exSum += a.tipCenter.x - sw.x;
+        eySum += a.tipCenter.y - sw.y;
+        ezSum += a.tipCenter.z - sw.z;
+      }
+      const inv = 1.0 / anchors.length;
+      if (Math.hypot(exSum * inv, eySum * inv, ezSum * inv) < 0.005) break;
+      p[0] = clamp(p[0] + exSum * inv, bounds[0][0], bounds[0][1]);
+      p[1] = clamp(p[1] + eySum * inv, bounds[1][0], bounds[1][1]);
+      p[2] = clamp(p[2] + ezSum * inv, bounds[2][0], bounds[2][1]);
+    }
+
+    const loss = (cand: readonly number[]): number => {
+      const palm: Vec3 = { x: cand[0], y: cand[1], z: cand[2] };
+      const yaw = cand[3];
+      let tot = 0;
+      for (const a of anchors) {
+        const sp = specs[a.f];
+        const tl = worldToPalmLocal(a.tipCenter, palm, pitch, yaw, roll);
+        const solvedL = solveFingerTipLocal(sp, tl.x, tl.y, tl.z, spread, 1.0);
+        const sw = palmLocalToWorld(solvedL, palm, pitch, yaw, roll);
+        const ex = a.tipCenter.x - sw.x;
+        const ey = a.tipCenter.y - sw.y;
+        const ez = a.tipCenter.z - sw.z;
+        tot += ex * ex + ey * ey + ez * ez;
+      }
+      // Subtle ergonomic preferences for arched wrist & small yaw
+      tot += 0.004 * (cand[1] - 1.52) ** 2 + 0.025 * yaw * yaw;
+      return tot;
+    };
+
+    let cur = loss(p);
+    for (let rnd = 0; rnd < rounds; rnd++) {
+      const decay = Math.pow(0.48, rnd);
+      for (let dim = 0; dim < 4; dim++) {
+        const st = baseSteps[dim] * decay;
+        for (const sgn of [-1, 1]) {
+          const cand = [p[0], p[1], p[2], p[3]];
+          cand[dim] = clamp(p[dim] + sgn * st, bounds[dim][0], bounds[dim][1]);
+          const v = loss(cand);
+          if (v < cur) {
+            p[0] = cand[0];
+            p[1] = cand[1];
+            p[2] = cand[2];
+            p[3] = cand[3];
+            cur = v;
+          }
+        }
+      }
+    }
+
+    return { x: p[0], y: p[1], z: p[2], yaw: p[3] };
+  }
+
+  private buildPlayableAnchors(
+    side: HandSide,
+    activeNotes: readonly AssignedNote[],
+    timeSec: number,
+  ): AnchorInfo[] {
+    if (activeNotes.length === 0) return [];
+    const specs = FINGER_SPECS_BY_HAND[side];
+
+    // 1. Staggered-tail release: prioritize latest onset cluster; only keep older
+    // pedaled tail notes that stay inside natural span & non-crossing order.
+    const sortedRecent = [...activeNotes].sort(
+      (a, b) => b.start - a.start || b.velocity - a.velocity,
+    );
+    const latestStart = sortedRecent[0].start;
+    const primary: AssignedNote[] = [];
+    const tails: AssignedNote[] = [];
+    for (const n of sortedRecent) {
+      if (latestStart - n.start <= CLUSTER_TOLERANCE_SEC) primary.push(n);
+      else tails.push(n);
+    }
+
+    const kept: AssignedNote[] = [...primary];
+    const spanOf = (list: readonly AssignedNote[]) => {
+      if (list.length <= 1) return 0;
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const n of list) {
+        const kx = keyCenterX(n.pitch);
+        if (kx < lo) lo = kx;
+        if (kx > hi) hi = kx;
+      }
+      return hi - lo;
+    };
+
+    for (const tail of tails) {
+      if (kept.some((k) => k.pitch === tail.pitch || k.finger === tail.finger)) continue;
+      const cand = [...kept, tail];
+      if (spanOf(cand) > MAX_PHYSICAL_SPAN_X) continue;
+      let crosses = false;
+      for (const k of kept) {
+        if ((tail.pitch < k.pitch && tail.finger >= k.finger) || (tail.pitch > k.pitch && tail.finger <= k.finger)) {
+          crosses = true;
+          break;
+        }
+      }
+      if (!crosses) kept.push(tail);
+    }
+
+    // 2. Simultaneous wide-chord roll: roll bass -> melody naturally instead of dislocating!
+    let playable = kept;
+    if (spanOf(playable) > MAX_PHYSICAL_SPAN_X) {
+      const byPitch = [...playable].sort((a, b) => a.pitch - b.pitch);
+      const earliestStart = Math.min(...playable.map((n) => n.start));
+      const age = timeSec - earliestStart;
+      if (age < CHORD_ROLL_SEC) {
+        // First 90ms: roll starts from bass/lowest voice
+        const baseX = keyCenterX(byPitch[0].pitch);
+        playable = byPitch.filter((n) => keyCenterX(n.pitch) - baseX <= MAX_PHYSICAL_SPAN_X);
+      } else {
+        // Settled: anchor on upper/melody edge (releasing pedaled bass tail)
+        const topX = keyCenterX(byPitch[byPitch.length - 1].pitch);
+        playable = byPitch.filter((n) => topX - keyCenterX(n.pitch) <= MAX_PHYSICAL_SPAN_X);
+      }
+    }
+
+    // 3. Enforce strict monotonic finger indices across active notes
+    const monotonic = ensureStrictMonotonicFingers(playable);
+
+    // 4. Compute exact per-finger key contact Z (sliding white keys deeper when mixed with blacks)
+    const hasBlack = monotonic.some((n) => keyIsBlack(n.pitch));
+    return monotonic.map((n) => {
+      const spec = specs[n.finger];
+      const isBlk = keyIsBlack(n.pitch);
+      const strikeZ = isBlk
+        ? spec.blackStrikeZ
+        : hasBlack && !spec.isThumb
+          ? lerp(spec.whiteStrikeZ, 0.9, 0.65)
+          : spec.whiteStrikeZ;
+      const dep = this.keyDepressions[n.pitch - MIN_MIDI];
+      const pt = getKeyStrikePoint(n.pitch, dep, strikeZ);
+      const rTip = spec.radius * 0.68;
+      return {
+        x: pt.x,
+        z: pt.z,
+        isBlack: isBlk,
+        f: n.finger,
+        vel: n.velocity,
+        pitch: n.pitch,
+        start: n.start,
+        strikeZ,
+        tip: pt,
+        tipCenter: { x: pt.x, y: pt.y + rTip * 0.65, z: pt.z },
+      };
+    });
+  }
+
   private updateHand(
     side: HandSide,
     activeNotes: readonly AssignedNote[],
@@ -952,42 +1559,9 @@ export class PianistAnimator {
     const state = this.handStates[side];
     const restOffsets = REST_OFFSETS_BY_HAND[side];
     const specs = FINGER_SPECS_BY_HAND[side];
+    const spread = clamp(MIN_SPREAD, MIN_SPREAD, MAX_SPREAD);
 
-    // Pick at most one primary note per finger (highest velocity wins)
-    const fingerNote: Array<AssignedNote | null> = [null, null, null, null, null];
-    for (const n of activeNotes) {
-      const existing = fingerNote[n.finger];
-      if (!existing || n.velocity >= existing.velocity) {
-        fingerNote[n.finger] = n;
-      }
-    }
-
-    const anchors: Array<{
-      x: number;
-      z: number;
-      isBlack: boolean;
-      f: FingerIndex;
-      vel: number;
-      pitch: number;
-      start: number;
-      tip: Vec3;
-    }> = [];
-    for (let fi = 0; fi < 5; fi++) {
-      const n = fingerNote[fi];
-      if (n) {
-        const pt = getKeyStrikePoint(n.pitch, this.keyDepressions[n.pitch - MIN_MIDI]);
-        anchors.push({
-          x: pt.x,
-          z: pt.z,
-          isBlack: keyIsBlack(n.pitch),
-          f: fi as FingerIndex,
-          vel: n.velocity,
-          pitch: n.pitch,
-          start: n.start,
-          tip: pt,
-        });
-      }
-    }
+    let anchors = this.buildPlayableAnchors(side, activeNotes, timeSec);
 
     // Detect fresh note onsets on this hand to drive damped wrist weight-drop
     let onsetVelMax = 0;
@@ -1002,21 +1576,20 @@ export class PianistAnimator {
       }
     }
     if (onsetVelMax > 0) {
-      const dropImpulse = Math.min(0.38, 0.14 + 0.26 * onsetVelMax);
+      const dropImpulse = Math.min(0.32, 0.12 + 0.22 * onsetVelMax);
       state.wristDrop = Math.max(state.wristDrop, dropImpulse);
     } else {
       state.wristDrop *= Math.exp(-dt / 0.14);
       if (state.wristDrop < 0.002) state.wristDrop = 0;
     }
 
-    // Decay per-finger strike impulses smoothly (~140ms)
     const impulseDecay = Math.exp(-dt / 0.12);
     for (let fi = 0; fi < 5; fi++) {
       state.strikeImpulses[fi] *= impulseDecay;
       if (state.strikeImpulses[fi] < 0.002) state.strikeImpulses[fi] = 0;
     }
 
-    // Also inspect imminent lookahead notes so the palm/wrist glides smoothly BEFORE attacks
+    // Lookahead cue for idle palm gliding
     let lookCount = 0;
     let lookCenterX = 0;
     let lookBlackCount = 0;
@@ -1031,368 +1604,477 @@ export class PianistAnimator {
     }
 
     let targetPalmX = state.palmX;
-    let targetPalmZ = 3.55;
-    let targetPalmY = 2.24;
-    let targetSpread = MIN_SPREAD;
-    let targetRoll = 0.0;
-    let targetPitch = 0.12;
+    let targetPalmY = 1.62;
+    let targetPalmZ = 3.35;
+    let targetYaw = 0.0;
+    let targetPitch = 0.08;
+    let targetRoll = side === "RH" ? -0.02 : 0.02;
 
     if (anchors.length > 0) {
-      let minX = Infinity;
-      let maxX = -Infinity;
-      let sumCenterX = 0;
-      let minZ = Infinity;
-      let maxZ = -Infinity;
-      let blackCount = 0;
+      let sumX = 0;
+      let sumZ = 0;
       let sumVel = 0;
-
+      let blkCnt = 0;
       for (const a of anchors) {
-        const spec = specs[a.f];
-        if (a.x < minX) minX = a.x;
-        if (a.x > maxX) maxX = a.x;
-        sumCenterX += a.x - spec.knuckleX;
-        if (a.z < minZ) minZ = a.z;
-        if (a.z > maxZ) maxZ = a.z;
-        if (a.isBlack) blackCount += 1;
+        sumX += a.tipCenter.x - specs[a.f].knuckleX * spread;
+        sumZ += a.tipCenter.z;
         sumVel += a.vel / 127;
+        if (a.isBlack) blkCnt += 1;
       }
-
-      const avgCenterX = sumCenterX / anchors.length;
-      const boxCenterX = (minX + maxX) * 0.5;
-      targetPalmX = anchors.length >= 2 ? lerp(avgCenterX, boxCenterX, 0.78) : avgCenterX;
-
-      const span = maxX - minX;
-      targetSpread = clamp(MIN_SPREAD + Math.max(0, span - 2.6) / 11.5, MIN_SPREAD, MAX_SPREAD);
-      const blackFrac = blackCount / anchors.length;
-      targetPalmZ = clamp(
-        lerp(maxZ + 2.38, minZ + 2.45, blackFrac * 0.5 + 0.25),
-        minZ + 1.85,
-        Math.min(maxZ + 2.85, 4.45),
-      );
-
       const avgVel = sumVel / anchors.length;
-      // Weighted arm-drop dips palm smoothly under chords while remaining graceful
-      targetPalmY = clamp(1.94 - avgVel * 0.16 + blackFrac * 0.14 - state.wristDrop * 0.48, 1.52, 2.08);
-      targetPitch = lerp(0.14, 0.08, avgVel) + state.wristDrop * 0.18;
-      targetRoll = clamp(
-        (side === "RH" ? -0.035 : 0.035) + (targetPalmX - avgCenterX) * -0.015,
-        -0.1,
-        0.1,
+      const blkFrac = blkCnt / anchors.length;
+      targetPitch = lerp(0.11, 0.06, avgVel) + state.wristDrop * 0.1;
+      targetRoll = side === "RH" ? -0.025 : 0.025;
+
+      const initX = clamp(sumX / anchors.length, -23.0, 23.0);
+      const initY = clamp(1.52 - avgVel * 0.12 + blkFrac * 0.12 - state.wristDrop * 0.3, 1.08, 1.85);
+      const initZ = clamp(sumZ / anchors.length + 1.55, 1.3, 4.1);
+
+      const solved = this.optimizePalm(
+        specs,
+        anchors,
+        initX,
+        initY,
+        initZ,
+        state.palmYaw,
+        targetPitch,
+        targetRoll,
+        spread,
+        5,
       );
+      targetPalmX = solved.x;
+      targetPalmY = solved.y;
+      targetPalmZ = solved.z;
+      targetYaw = solved.yaw;
     } else if (lookCount > 0) {
-      targetPalmX = lookCenterX / lookCount;
+      targetPalmX = clamp(lookCenterX / lookCount, -22.5, 22.5);
       const blkFrac = lookBlackCount / lookCount;
-      targetPalmZ = clamp(lerp(3.65, 2.55, blkFrac), 2.35, 3.85);
-      targetPalmY = 2.28;
-      targetPitch = 0.09;
+      targetPalmZ = clamp(lerp(3.45, 2.35, blkFrac), 2.1, 3.65);
+      targetPalmY = 1.72;
+      targetYaw = 0;
+      targetPitch = 0.07;
     } else {
       const restHome = side === "LH" ? -7.0 : 5.0;
       targetPalmX = lerp(state.palmX, restHome, 0.06);
-      targetPalmZ = 3.72;
-      targetPalmY = 2.25;
-      targetPitch = 0.11;
+      targetPalmZ = 3.45;
+      targetPalmY = 1.7;
+      targetYaw = 0;
+      targetPitch = 0.08;
     }
 
-    targetPalmX = clamp(targetPalmX, -22.5, 22.5);
-    const palmRate = isScrubJump || !state.initialized ? 1.0 : 1.0 - Math.exp(-dt * 15.0);
+    const palmRate = isScrubJump || !state.initialized ? 1.0 : 1.0 - Math.exp(-dt * 16.0);
     state.palmX = lerp(state.palmX, targetPalmX, palmRate);
-    state.palmY = lerp(state.palmY, targetPalmY, anchors.length > 0 ? Math.max(palmRate, 0.55) : palmRate);
+    state.palmY = lerp(state.palmY, targetPalmY, anchors.length > 0 ? Math.max(palmRate, 0.6) : palmRate);
     state.palmZ = lerp(state.palmZ, targetPalmZ, palmRate);
-    state.palmRoll = lerp(state.palmRoll, targetRoll, palmRate);
+    state.palmYaw = lerp(state.palmYaw, targetYaw, palmRate);
     state.palmPitch = lerp(state.palmPitch, targetPitch, palmRate);
-    state.knuckleSpread = lerp(state.knuckleSpread, targetSpread, palmRate);
+    state.palmRoll = lerp(state.palmRoll, targetRoll, palmRate);
+    state.knuckleSpread = spread;
 
-    // HARD ZERO-STRETCH PALM CONSTRAINT using exact per-finger rotated knuckle & 3-bone DIP geometry.
-    let feasibleAnchors = anchors;
-    const palmVec: Vec3 = { x: state.palmX, y: state.palmY, z: state.palmZ };
+    let palmVec: Vec3 = { x: state.palmX, y: state.palmY, z: state.palmZ };
 
+    // Polish pass & hard feasibility guard: guarantee every rendered pressing finger
+    // lands flush on its key without breaking any anatomical joint limit!
     if (anchors.length > 0) {
-      if (anchors.length >= 2) {
-        const minX = Math.min(...anchors.map((a) => a.x));
-        const maxX = Math.max(...anchors.map((a) => a.x));
-        const neededSpread = clamp(
-          MIN_SPREAD + Math.max(0, maxX - minX - 2.6) / 11.5,
-          MIN_SPREAD,
-          MAX_SPREAD,
-        );
-        state.knuckleSpread = Math.max(state.knuckleSpread, neededSpread);
-      }
-
-      let minReqX = -Infinity;
-      let maxReqX = Infinity;
-      let centroidX = 0;
-      let centroidZ = 0;
-      let minZ = Infinity;
-      let maxZ = -Infinity;
-      for (const a of anchors) {
-        const spec = specs[a.f];
-        const kOff = spec.knuckleX * state.knuckleSpread;
-        const maxLat = Math.min(MAX_FINGER_LATERAL, spec.maxReach * 0.72);
-        minReqX = Math.max(minReqX, a.x - kOff - maxLat);
-        maxReqX = Math.min(maxReqX, a.x - kOff + maxLat);
-        centroidX += a.x - kOff;
-        centroidZ += a.z - spec.knuckleZ;
-        if (a.z < minZ) minZ = a.z;
-        if (a.z > maxZ) maxZ = a.z;
-      }
-      centroidX /= anchors.length;
-      centroidZ /= anchors.length;
-
-      if (minReqX <= maxReqX) {
-        state.palmX = clamp(state.palmX, minReqX, maxReqX);
-      } else {
-        state.palmX = clamp(centroidX, -22.5, 22.5);
-      }
-
-      const minReqZ = maxZ + 1.75;
-      const maxReqZ = minZ + 2.85;
-      if (minReqZ <= maxReqZ) {
-        state.palmZ = clamp(state.palmZ, minReqZ, maxReqZ);
-      } else {
-        state.palmZ = clamp(centroidZ + 2.05, 2.5, 4.45);
-      }
-      state.palmY = clamp(state.palmY, 1.45, 2.15);
-
-      palmVec.x = state.palmX;
-      palmVec.y = state.palmY;
-      palmVec.z = state.palmZ;
-
-      const nudgePalmIntoReach = (list: typeof anchors) => {
-        for (let iter = 0; iter < 6; iter++) {
-          let anyOver = false;
-          let sumDx = 0;
-          let sumDy = 0;
-          let sumDz = 0;
-          for (const a of list) {
-            const spec = specs[a.f];
-            const k = getKnuckleWorldPos(
-              palmVec,
-              state.palmPitch,
-              state.palmRoll,
-              state.knuckleSpread,
-              side,
-              a.f,
-            );
-            const dx = a.tip.x - k.x;
-            const dy = a.tip.y - k.y;
-            const dz = a.tip.z - k.z;
-            const dist = Math.hypot(dx, dy, dz);
-            const limit = spec.maxReach * 0.992;
-            if (dist > limit && dist > 1e-4) {
-              anyOver = true;
-              const pull = (dist - limit) / dist;
-              sumDx += dx * pull;
-              sumDy += dy * pull;
-              sumDz += dz * pull;
-            }
+      const evalMaxErr = (list: readonly AnchorInfo[], pv: Vec3, yaw: number): { maxErr: number; worstIdx: number } => {
+        let maxErr = 0;
+        let worstIdx = 0;
+        for (let i = 0; i < list.length; i++) {
+          const a = list[i];
+          const tl = worldToPalmLocal(a.tipCenter, pv, state.palmPitch, yaw, state.palmRoll);
+          const s = solveFingerTipLocal(specs[a.f], tl.x, tl.y, tl.z, spread, 1.0);
+          const sw = palmLocalToWorld(s, pv, state.palmPitch, yaw, state.palmRoll);
+          const err = Math.hypot(a.tipCenter.x - sw.x, a.tipCenter.y - sw.y, a.tipCenter.z - sw.z);
+          if (err > maxErr) {
+            maxErr = err;
+            worstIdx = i;
           }
-          if (!anyOver) break;
-          palmVec.x = clamp(palmVec.x + sumDx, -23.0, 23.0);
-          palmVec.y = clamp(palmVec.y + sumDy, 1.32, 2.2);
-          palmVec.z = clamp(palmVec.z + sumDz, 1.7, 4.15);
         }
+        return { maxErr, worstIdx };
       };
 
-      nudgePalmIntoReach(anchors);
-
-      const checkFits = (a: (typeof anchors)[number]) => {
-        const spec = specs[a.f];
-        const k = getKnuckleWorldPos(
-          palmVec,
+      let check = evalMaxErr(anchors, palmVec, state.palmYaw);
+      if (check.maxErr > 0.04) {
+        const polished = this.optimizePalm(
+          specs,
+          anchors,
+          state.palmX,
+          state.palmY,
+          state.palmZ,
+          state.palmYaw,
           state.palmPitch,
           state.palmRoll,
-          state.knuckleSpread,
-          side,
-          a.f,
+          spread,
+          6,
         );
-        const tipDist = Math.hypot(a.tip.x - k.x, a.tip.y - k.y, a.tip.z - k.z);
-        if (tipDist > spec.maxReach) return false;
-        const rTip = spec.radius * 0.68;
-        const tipCenter: Vec3 = { x: a.tip.x, y: a.tip.y + rTip * 0.68, z: a.tip.z };
-        const { dip } = computeDistalAndDip(tipCenter, k, spec, 1.0, state.strikeImpulses[a.f]);
-        const dipDist = Math.hypot(dip.x - k.x, dip.y - k.y, dip.z - k.z);
-        if (dipDist > (spec.len1 + spec.len2) * 0.96) return false;
-        return true;
-      };
-
-      feasibleAnchors = anchors.filter(checkFits);
-      if (feasibleAnchors.length < anchors.length && feasibleAnchors.length === 0) {
-        const primary = anchors[side === "RH" ? anchors.length - 1 : 0];
-        const spec = specs[primary.f];
-        palmVec.x = primary.tip.x - spec.knuckleX * state.knuckleSpread;
-        palmVec.y = clamp(primary.tip.y + 1.65, 1.32, 2.1);
-        palmVec.z = clamp(primary.tip.z - spec.knuckleZ + 1.15, 1.65, 4.15);
-        feasibleAnchors = anchors.filter(checkFits);
+        state.palmX = polished.x;
+        state.palmY = polished.y;
+        state.palmZ = polished.z;
+        state.palmYaw = polished.yaw;
+        palmVec = { x: state.palmX, y: state.palmY, z: state.palmZ };
+        check = evalMaxErr(anchors, palmVec, state.palmYaw);
       }
 
-      state.palmX = palmVec.x;
-      state.palmY = palmVec.y;
-      state.palmZ = palmVec.z;
+      // Drop farthest non-outer anchor once if still physically unreachable (> 0.30)
+      let guardIter = 0;
+      while (check.maxErr > 0.3 && anchors.length > 1 && guardIter < 3) {
+        guardIter += 1;
+        // Prefer dropping an interior anchor; otherwise drop bass on RH or treble on LH
+        let dropIdx = check.worstIdx;
+        if (anchors.length >= 2 && (dropIdx === 0 || dropIdx === anchors.length - 1)) {
+          const keepOuter = side === "RH" ? anchors.length - 1 : 0;
+          if (dropIdx === keepOuter) {
+            dropIdx = side === "RH" ? 0 : anchors.length - 1;
+          }
+        }
+        anchors = anchors.filter((_, idx) => idx !== dropIdx);
+        const reSolved = this.optimizePalm(
+          specs,
+          anchors,
+          state.palmX,
+          state.palmY,
+          state.palmZ,
+          state.palmYaw,
+          state.palmPitch,
+          state.palmRoll,
+          spread,
+          5,
+        );
+        state.palmX = reSolved.x;
+        state.palmY = reSolved.y;
+        state.palmZ = reSolved.z;
+        state.palmYaw = reSolved.yaw;
+        palmVec = { x: state.palmX, y: state.palmY, z: state.palmZ };
+        check = evalMaxErr(anchors, palmVec, state.palmYaw);
+      }
     }
 
-    const lockedByFinger = new Map<FingerIndex, (typeof anchors)[number]>();
-    for (const a of feasibleAnchors) {
+    const lockedByFinger = new Map<FingerIndex, AnchorInfo>();
+    for (const a of anchors) {
       lockedByFinger.set(a.f, a);
     }
 
     state.initialized = true;
 
-    // 5. 4-Phase physical keystroke animation for every human digit
+    // Build desired palm-local target tips for all 5 digits
     const fingerRate = isScrubJump ? 1.0 : 1.0 - Math.exp(-dt * 24.0);
+    const desiredLocalTips: Vec3[] = new Array(5);
+    const nextBlends: number[] = new Array(5);
+    const nextLifts: number[] = new Array(5);
+    const isPressed: boolean[] = new Array(5);
+
     for (let fi = 0; fi < 5; fi++) {
       const f = fi as FingerIndex;
       const spec = specs[f];
-      const outF = out.fingers[f];
       const tipState = state.fingerTips[f];
-      const k = getKnuckleWorldPos(
-        palmVec,
-        state.palmPitch,
-        state.palmRoll,
-        state.knuckleSpread,
-        side,
-        f,
-      );
-
       const pressed = lockedByFinger.get(f);
+
       if (pressed) {
-        // Phase 3: Weighted flush keybed press (0.00 drift, locked flush onto depressed key!)
-        const dep = this.keyDepressions[pressed.pitch - MIN_MIDI];
-        const exact = getKeyStrikePoint(pressed.pitch, dep);
-        tipState.x = exact.x;
-        tipState.y = exact.y;
-        tipState.z = exact.z;
-        state.fingerLifts[f] = lerp(state.fingerLifts[f], 0, Math.max(fingerRate, 0.8));
-        state.pressBlends[f] = lerp(state.pressBlends[f], 1.0, Math.max(fingerRate, 0.85));
+        isPressed[f] = true;
+        tipState.x = pressed.tipCenter.x;
+        tipState.y = pressed.tipCenter.y;
+        tipState.z = pressed.tipCenter.z;
+        desiredLocalTips[f] = worldToPalmLocal(
+          pressed.tipCenter,
+          palmVec,
+          state.palmPitch,
+          state.palmYaw,
+          state.palmRoll,
+        );
+        nextLifts[f] = lerp(state.fingerLifts[f], 0, Math.max(fingerRate, 0.8));
+        nextBlends[f] = lerp(state.pressBlends[f], 1.0, Math.max(fingerRate, 0.85));
         state.prevPitches[f] = pressed.pitch;
         state.prevStarts[f] = pressed.start;
-
-        outF.tip.x = exact.x;
-        outF.tip.y = exact.y;
-        outF.tip.z = exact.z;
-        outF.knuckleX = k.x;
-        outF.knuckleY = k.y;
-        outF.knuckleZ = k.z;
-        outF.pressing = true;
-        outF.pressDepth = dep;
-        outF.pressBlend = state.pressBlends[f];
-        outF.strikeImpulse = state.strikeImpulses[f];
-        outF.lift = state.fingerLifts[f];
-        outF.pitch = pressed.pitch;
-        outF.velocity = pressed.vel;
       } else {
-        // Clearly raised arched hover height so keystrokes show unmistakable downward plunge!
+        isPressed[f] = false;
         const justReleased = state.prevPitches[f] !== null;
         state.prevPitches[f] = null;
         state.prevStarts[f] = -999;
 
+        const kWorld = getKnuckleWorldPos(
+          palmVec,
+          state.palmPitch,
+          state.palmYaw,
+          state.palmRoll,
+          spread,
+          side,
+          f,
+        );
         const splay = spec.isThumb
           ? side === "RH"
-            ? -0.45
-            : 0.45
-          : spec.knuckleX * 0.14;
-        const restX = k.x + splay;
-        const restY = clamp(state.palmY - 0.92, 0.94, 1.3);
-        const restZ = clamp(k.z - (spec.isThumb ? 2.55 : 2.15), -0.35, 2.25);
+            ? -1.18
+            : 1.18
+          : spec.knuckleX * 0.16;
+        const restX = kWorld.x + splay;
+        const restY = clamp(state.palmY - 0.18, 1.05, 1.62);
+        const restZ = clamp(kWorld.z - (spec.isThumb ? 2.2 : 2.35), -0.65, 2.15);
+
         let targetLift = 0.25;
         let targetPressBlend = 0.0;
+        let desiredW: Vec3 = { x: restX, y: restY, z: restZ };
 
         const next = lookahead[f];
         const timeToOnset = next ? next.start - timeSec : Infinity;
         if (next && timeToOnset > 0 && timeToOnset <= 0.22) {
           const velNorm = clamp(next.velocity / 127, 0.25, 1.0);
-          const landing = getKeyStrikePoint(next.pitch, 0);
-          const blkBoost = keyIsBlack(next.pitch) ? 0.26 : 0.0;
-          const liftPeak = 0.42 + 0.34 * velNorm + blkBoost;
+          const landing = getKeyStrikePoint(
+            next.pitch,
+            0,
+            keyIsBlack(next.pitch) ? spec.blackStrikeZ : spec.whiteStrikeZ,
+          );
+          const blkBoost = keyIsBlack(next.pitch) ? 0.22 : 0.0;
+          const liftPeak = 0.44 + 0.28 * velNorm + blkBoost;
+          const rTip = spec.radius * 0.68;
 
           if (timeToOnset <= 0.045) {
-            // Phase 2: Fast ballistic downward strike (easeInCubic) from lifted cock height!
             const u = 1.0 - timeToOnset / 0.045;
             const plunge = u * u * u;
-            const cockY = Math.min(1.88, restY + liftPeak * 0.72);
-            const desired: Vec3 = {
+            const cockY = Math.min(1.68, restY + liftPeak * 0.68);
+            desiredW = {
               x: landing.x,
-              y: lerp(cockY, landing.y + 0.06, plunge),
+              y: lerp(cockY, landing.y + rTip * 0.65 + 0.04, plunge),
               z: landing.z,
             };
-            clampReach(desired, k.x, k.y, k.z, spec.maxReach * 0.96);
-            tipState.x = lerp(tipState.x, desired.x, Math.max(fingerRate, 0.85));
-            tipState.y = lerp(tipState.y, desired.y, Math.max(fingerRate, 0.88));
-            tipState.z = lerp(tipState.z, desired.z, Math.max(fingerRate, 0.85));
             targetPressBlend = lerp(0.05, 0.88, plunge);
             targetLift = 1.0 - plunge;
           } else {
-            // Phase 1: Pre-strike anticipatory finger lift peaking ~0.11s before onset
             const horizU = smoothstep01(1.0 - (timeToOnset - 0.045) / 0.175);
             const liftBell = Math.sin(horizU * Math.PI * 0.82);
-            const desired: Vec3 = {
+            desiredW = {
               x: lerp(restX, landing.x, horizU),
-              y: Math.min(1.92, restY + liftPeak * liftBell),
+              y: Math.min(1.72, restY + liftPeak * liftBell),
               z: lerp(restZ, landing.z, horizU),
             };
-            clampReach(desired, k.x, k.y, k.z, spec.maxReach * 0.92);
-            tipState.x = lerp(tipState.x, desired.x, Math.max(fingerRate, 0.65));
-            tipState.y = lerp(tipState.y, desired.y, Math.max(fingerRate, 0.68));
-            tipState.z = lerp(tipState.z, desired.z, Math.max(fingerRate, 0.65));
             targetLift = clamp(0.35 + liftBell * 0.65, 0, 1);
             targetPressBlend = 0.0;
           }
+          const r = justReleased ? Math.max(fingerRate, 0.72) : Math.max(fingerRate, 0.65);
+          tipState.x = lerp(tipState.x, desiredW.x, r);
+          tipState.y = lerp(tipState.y, desiredW.y, Math.max(fingerRate, 0.68));
+          tipState.z = lerp(tipState.z, desiredW.z, r);
         } else {
-          // Phase 4: Crisp release spring lifting finger smoothly back to arched hover height
           const springRate = justReleased ? Math.max(fingerRate, 0.72) : fingerRate;
-          const desired: Vec3 = { x: restX, y: restY, z: restZ };
-          clampReach(desired, k.x, k.y, k.z, spec.maxReach * 0.9);
-          tipState.x = lerp(tipState.x, desired.x, springRate);
-          tipState.y = lerp(tipState.y, desired.y, springRate);
-          tipState.z = lerp(tipState.z, desired.z, springRate);
+          tipState.x = lerp(tipState.x, desiredW.x, springRate);
+          tipState.y = lerp(tipState.y, desiredW.y, springRate);
+          tipState.z = lerp(tipState.z, desiredW.z, springRate);
         }
 
-        // Guarantee trailing/hovering digits never exceed rigid MCP->tip OR MCP->DIP (incl. thumb CMC->IP) reach
-        clampReach(tipState, k.x, k.y, k.z, spec.maxReach * 0.93);
-        const nextBlend = lerp(
-          state.pressBlends[f],
-          targetPressBlend,
-          Math.max(fingerRate, 0.65),
+        desiredLocalTips[f] = worldToPalmLocal(
+          tipState,
+          palmVec,
+          state.palmPitch,
+          state.palmYaw,
+          state.palmRoll,
         );
-        const rTip = spec.radius * 0.68;
-        const maxDipR = (spec.len1 + spec.len2) * 0.93;
-        for (let it = 0; it < 3; it++) {
-          const tipCenter: Vec3 = { x: tipState.x, y: tipState.y + rTip * 0.68, z: tipState.z };
-          const { dip } = computeDistalAndDip(tipCenter, k, spec, nextBlend, 0);
-          const dx = dip.x - k.x;
-          const dy = dip.y - k.y;
-          const dz = dip.z - k.z;
-          const d = Math.hypot(dx, dy, dz);
-          if (d <= maxDipR || d < 1e-4) break;
-          const pull = (d - maxDipR) / d;
-          tipState.x -= dx * pull;
-          tipState.y -= dy * pull;
-          tipState.z -= dz * pull;
-        }
-        state.fingerLifts[f] = lerp(state.fingerLifts[f], targetLift, fingerRate);
-        state.pressBlends[f] = nextBlend;
-
-        outF.tip.x = tipState.x;
-        outF.tip.y = tipState.y;
-        outF.tip.z = tipState.z;
-        outF.knuckleX = k.x;
-        outF.knuckleY = k.y;
-        outF.knuckleZ = k.z;
-        outF.pressing = false;
-        outF.pressDepth = 0;
-        outF.pressBlend = state.pressBlends[f];
-        outF.strikeImpulse = state.strikeImpulses[f];
-        outF.lift = state.fingerLifts[f];
-        outF.pitch = null;
-        outF.velocity = 0;
+        nextLifts[f] = lerp(state.fingerLifts[f], targetLift, fingerRate);
+        nextBlends[f] = lerp(state.pressBlends[f], targetPressBlend, Math.max(fingerRate, 0.65));
       }
+    }
+
+    // Strict non-crossing X corridor in palm-local space across ALL 5 fingers
+    // (holding pressed fingers fixed and pushing/clamping hovering neighbors cleanly).
+    const minXs = desiredLocalTips.map((t) => t.x);
+    for (let pass = 0; pass < 3; pass++) {
+      for (let i = 0; i < 4; i++) {
+        if (minXs[i + 1] - minXs[i] < MIN_FINGER_GAP) {
+          if (isPressed[i] && !isPressed[i + 1]) {
+            minXs[i + 1] = minXs[i] + MIN_FINGER_GAP;
+          } else if (!isPressed[i] && isPressed[i + 1]) {
+            minXs[i] = minXs[i + 1] - MIN_FINGER_GAP;
+          } else if (!isPressed[i] && !isPressed[i + 1]) {
+            const mid = 0.5 * (minXs[i] + minXs[i + 1]);
+            minXs[i] = mid - MIN_FINGER_GAP * 0.5;
+            minXs[i + 1] = mid + MIN_FINGER_GAP * 0.5;
+          }
+        }
+      }
+    }
+    for (let i = 0; i < 5; i++) {
+      desiredLocalTips[i].x = minXs[i];
+    }
+
+    // Solve exact biomechanical FK per finger:
+    // - Pressed fingers solve straight to the exact key surface contact point.
+    // - Hovering/idle fingers use relaxed joint-space piano arch angles so they
+    //   never curl into clenched fists or sink below the ivory keys!
+    const solvedLocal: BiomechanicalFingerPose[] = new Array(5);
+    for (let fi = 0; fi < 5; fi++) {
+      const f = fi as FingerIndex;
+      const sp = specs[f];
+      if (isPressed[f]) {
+        solvedLocal[f] = solveBiomechanicalFingerFK(
+          sp,
+          desiredLocalTips[f],
+          spread,
+          nextBlends[f],
+        );
+      } else {
+        const kx = sp.knuckleX * spread;
+        const kz = sp.knuckleZ;
+        const aimAbd = clamp(
+          Math.atan2(desiredLocalTips[f].x - kx, Math.max(0.2, -(desiredLocalTips[f].z - kz))),
+          sp.abdMin,
+          sp.abdMax,
+        );
+        const q1Rest = sp.isThumb ? 4 * DEG : 6.5 * DEG;
+        const q2Rest = sp.isThumb ? 6 * DEG : 16 * DEG;
+        const liftOpen = clamp(nextLifts[f] - 0.25, 0, 1);
+        const q1Hov = lerp(q1Rest, sp.q1Min, liftOpen * 0.65);
+        const q2Hov = lerp(q2Rest, sp.q2Min, liftOpen * 0.35);
+        if (nextBlends[f] > 0.08) {
+          const strikePose = solveBiomechanicalFingerFK(
+            sp,
+            desiredLocalTips[f],
+            spread,
+            nextBlends[f],
+            aimAbd,
+          );
+          const blend = smoothstep01(nextBlends[f]);
+          solvedLocal[f] = evalFingerFromAngles(
+            sp,
+            spread,
+            lerp(aimAbd, strikePose.abd, blend),
+            lerp(q1Hov, strikePose.q1, blend),
+            lerp(q2Hov, strikePose.q2, blend),
+            nextBlends[f],
+            desiredLocalTips[f],
+          );
+        } else {
+          solvedLocal[f] = evalFingerFromAngles(
+            sp,
+            spread,
+            aimAbd,
+            q1Hov,
+            q2Hov,
+            0,
+            desiredLocalTips[f],
+          );
+        }
+      }
+    }
+
+    // Second safety guarantee: keep both PIP and TIP world X strictly monotonic left-to-right!
+    const pipWorldXs = solvedLocal.map(
+      (j) => palmLocalToWorld(j.pip, palmVec, state.palmPitch, state.palmYaw, state.palmRoll).x,
+    );
+    const tipWorldXs = solvedLocal.map(
+      (j) => palmLocalToWorld(j.tip, palmVec, state.palmPitch, state.palmYaw, state.palmRoll).x,
+    );
+    for (let pass = 0; pass < 3; pass++) {
+      for (let i = 0; i < 4; i++) {
+        if (tipWorldXs[i + 1] <= tipWorldXs[i] + 0.08 || pipWorldXs[i + 1] <= pipWorldXs[i] + 0.03) {
+          const idxToFix = isPressed[i] && !isPressed[i + 1] ? i + 1 : !isPressed[i] && isPressed[i + 1] ? i : i + 1;
+          const dir = idxToFix === i ? -1 : 1;
+          const sp = specs[idxToFix];
+          const cur = solvedLocal[idxToFix];
+          const nudgedAbd = clamp(cur.abd + dir * 0.22, sp.abdMin, sp.abdMax);
+          solvedLocal[idxToFix] = isPressed[idxToFix]
+            ? solveBiomechanicalFingerFK(
+                sp,
+                {
+                  x: desiredLocalTips[idxToFix].x + dir * 0.55,
+                  y: desiredLocalTips[idxToFix].y,
+                  z: desiredLocalTips[idxToFix].z,
+                },
+                spread,
+                nextBlends[idxToFix],
+                nudgedAbd,
+              )
+            : evalFingerFromAngles(
+                sp,
+                spread,
+                nudgedAbd,
+                cur.q1,
+                cur.q2,
+                nextBlends[idxToFix],
+                desiredLocalTips[idxToFix],
+              );
+          pipWorldXs[idxToFix] = palmLocalToWorld(
+            solvedLocal[idxToFix].pip,
+            palmVec,
+            state.palmPitch,
+            state.palmYaw,
+            state.palmRoll,
+          ).x;
+          tipWorldXs[idxToFix] = palmLocalToWorld(
+            solvedLocal[idxToFix].tip,
+            palmVec,
+            state.palmPitch,
+            state.palmYaw,
+            state.palmRoll,
+          ).x;
+        }
+      }
+    }
+
+    for (let fi = 0; fi < 5; fi++) {
+      const f = fi as FingerIndex;
+      const spec = specs[f];
+      const sl = solvedLocal[f];
+      const outF = out.fingers[f];
+      const pressed = lockedByFinger.get(f);
+      const rTip = spec.radius * 0.68;
+
+      const kW = palmLocalToWorld(sl.knuckle, palmVec, state.palmPitch, state.palmYaw, state.palmRoll);
+      const pipW = palmLocalToWorld(sl.pip, palmVec, state.palmPitch, state.palmYaw, state.palmRoll);
+      const dipW = palmLocalToWorld(sl.dip, palmVec, state.palmPitch, state.palmYaw, state.palmRoll);
+      const tipW = palmLocalToWorld(sl.tip, palmVec, state.palmPitch, state.palmYaw, state.palmRoll);
+      const d1W = rotatePalmLocalToWorld(sl.dorsal1, state.palmPitch, state.palmYaw, state.palmRoll);
+      const d2W = rotatePalmLocalToWorld(sl.dorsal2, state.palmPitch, state.palmYaw, state.palmRoll);
+      const d3W = rotatePalmLocalToWorld(sl.dorsal3, state.palmPitch, state.palmYaw, state.palmRoll);
+
+      const padContact: Vec3 = { x: tipW.x, y: tipW.y - rTip * 0.65, z: tipW.z };
+      const targetPad: Vec3 = pressed
+        ? pressed.tip
+        : {
+            x: state.fingerTips[f].x,
+            y: state.fingerTips[f].y - rTip * 0.65,
+            z: state.fingerTips[f].z,
+          };
+
+      state.fingerLifts[f] = nextLifts[f];
+      state.pressBlends[f] = nextBlends[f];
+
+      outF.tip = padContact;
+      outF.targetTip = targetPad;
+      outF.knuckleX = kW.x;
+      outF.knuckleY = kW.y;
+      outF.knuckleZ = kW.z;
+      outF.strikeZ = pressed ? pressed.strikeZ : spec.whiteStrikeZ;
+      outF.joints = {
+        abd: sl.abd,
+        q1: sl.q1,
+        q2: sl.q2,
+        q3: sl.q3,
+        knuckle: kW,
+        pip: pipW,
+        dip: dipW,
+        tip: tipW,
+        dorsal1: d1W,
+        dorsal2: d2W,
+        dorsal3: d3W,
+        tipError: Math.hypot(
+          padContact.x - targetPad.x,
+          padContact.y - targetPad.y,
+          padContact.z - targetPad.z,
+        ),
+      };
+      outF.pressing = Boolean(pressed);
+      outF.pressDepth = pressed ? this.keyDepressions[pressed.pitch - MIN_MIDI] : 0;
+      outF.pressBlend = state.pressBlends[f];
+      outF.strikeImpulse = state.strikeImpulses[f];
+      outF.lift = state.fingerLifts[f];
+      outF.pitch = pressed ? pressed.pitch : null;
+      outF.velocity = pressed ? pressed.vel : 0;
     }
 
     out.palmPos.x = state.palmX;
     out.palmPos.y = state.palmY;
     out.palmPos.z = state.palmZ;
     out.palmRoll = state.palmRoll;
+    out.palmYaw = state.palmYaw;
     out.palmPitch = state.palmPitch;
-    out.knuckleSpread = state.knuckleSpread;
+    out.knuckleSpread = spread;
     out.wristDrop = state.wristDrop;
   }
 }

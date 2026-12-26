@@ -133,11 +133,21 @@ export const PIANO_KEY_BY_MIDI: ReadonlyMap<number, PianoKeyGeometry> = BUILT.by
  * Exact rotated top-surface world point where a finger presses key `midi`
  * when pivoted around `KEY_BACK_Z` by `depression ∈ [0, 1]`.
  */
-export function getKeyStrikePoint(midi: number, depression: number): Vec3 {
+export function getKeyStrikePoint(
+  midi: number,
+  depression: number,
+  customStrikeZ?: number,
+): Vec3 {
   const clampedMidi = Math.max(MIN_MIDI, Math.min(MAX_MIDI, Math.round(midi)));
   const key = PIANO_KEY_BY_MIDI.get(clampedMidi) ?? PIANO_KEYS[39]; // fallback C4
   const dep = Math.max(0, Math.min(1, Number.isFinite(depression) ? depression : 0));
-  const lever = key.strikeZ - KEY_BACK_Z;
+  const strikeZ =
+    customStrikeZ !== undefined
+      ? key.isBlack
+        ? Math.max(-0.45, Math.min(0.62, customStrikeZ))
+        : Math.max(0.75, Math.min(2.62, customStrikeZ))
+      : key.strikeZ;
+  const lever = strikeZ - KEY_BACK_Z;
   const angle = dep * key.maxDipRad;
   return {
     x: key.centerX,
