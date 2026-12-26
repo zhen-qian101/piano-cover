@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, m } from "motion/react";
 import {
   ArrowDown,
@@ -30,10 +30,7 @@ import {
 import type { ThemeMode, Track, ViewMode } from "../types";
 import { AcousticStringsCanvas, type ActiveNoteInfo } from "./AcousticStringsCanvas";
 import { MidiScrubber } from "./MidiScrubber";
-
-const DalmatianPianoStage = lazy(() =>
-  import("./DalmatianPianoStage").then((mod) => ({ default: mod.DalmatianPianoStage })),
-);
+import { RaccoonPianoStage } from "./RaccoonPianoStage";
 
 interface EntryStageProps {
   track: Track;
@@ -426,7 +423,7 @@ export function EntryStage({
             aria-hidden="true"
           />
         ) : null}
-        <span className="mode-btn-label">Dalmatian</span>
+        <span className="mode-btn-label">Raccoon</span>
       </button>
       <button
         type="button"
@@ -721,27 +718,19 @@ export function EntryStage({
             }}
           />
 
-          {/* Dalmatian 3D Concert Recital mode (default) */}
+          {/* Raccoon 2D Concert Recital mode (default) */}
           <div className="recital-panel" hidden={mode !== "recital"}>
             {mode === "recital" ? (
-              <Suspense
-                fallback={
-                  <div className="dalmatian-stage dalmatian-loading" aria-busy="true">
-                    <span className="eyebrow">Preparing 3D Concert Grand Stage…</span>
-                  </div>
-                }
-              >
-                <DalmatianPianoStage
-                  parsedMidi={parsedMidi}
-                  getPlaybackTime={getPlaybackTime}
-                  isPlaying={isAudioPlaying}
-                  hasAudio={Boolean(audioUrl)}
-                  tempoBpm={clampedBpm}
-                  theme={theme}
-                  focusMode={focusMode}
-                  onTogglePlay={toggleAudio}
-                />
-              </Suspense>
+              <RaccoonPianoStage
+                parsedMidi={parsedMidi}
+                getPlaybackTime={getPlaybackTime}
+                isPlaying={isAudioPlaying}
+                hasAudio={Boolean(audioUrl)}
+                tempoBpm={clampedBpm}
+                theme={theme}
+                focusMode={focusMode}
+                onTogglePlay={toggleAudio}
+              />
             ) : null}
 
             <div className="recital-console-wrap">{renderAudioConsole()}</div>
@@ -779,7 +768,7 @@ export function EntryStage({
                 className="video-switch-hint"
                 onClick={() => onModeChange("recital")}
               >
-                Watch Dalmatian 3D Recital →
+                Watch Raccoon Recital →
               </button>
             </div>
           </div>
