@@ -97,12 +97,6 @@ const TOP_FINGERS_RH: readonly FingerMeta[] = [
   { url: "/stage/hands_2d/hand_top_f4.webp", aspect: 0.3483, baseV: 0.9034, tipV: 0.0203 }, // pinky
 ];
 
-const SIDE_PALM_META = {
-  aspect: 1.8368,
-  wristUV: [0.3709, 0.5052] as const,
-  knuckleUV: [0.9135, 0.3978] as const,
-};
-
 interface ChalkFleck {
   x: number;
   y: number;
@@ -315,24 +309,27 @@ function evalCubicBezier(p0: Pt2, p1: Pt2, p2: Pt2, p3: Pt2, t: number): Pt2 {
 
 /**
  * Draw one continuous, unbroken curved wax-crayon side-profile finger using
- * the seamless Nano Banana peach skin swatch, anatomical taper, upward piano
- * arch enforcement, beveled fingernail, and double-pass charcoal outline.
+ * the seamless Nano Banana peach skin swatch, anatomical taper proportional to
+ * the wrist, upward piano arch enforcement, beveled fingernail, and open-root
+ * double-pass charcoal outline.
  */
 function drawCurvedCrayonFinger(
   ctx: CanvasRenderingContext2D,
   skinImg: HTMLImageElement | null,
   root: Pt2,
   f: Finger2D,
-  palmLenPx: number,
+  palmArchLen: number,
+  fingerThick: number,
   minLenMul: number,
+  maxLenMul: number,
   mirrorSide: boolean,
   depthRank: number,
+  isFarGroup: boolean,
   seed: number,
 ): void {
   const p = Math.max(0, Math.min(1, f.pressBlend));
   let tipEnd: Pt2 = { x: f.padTip.x, y: f.padTip.y };
 
-  // Smooth minimum visual arc length so strongly foreshortened digits remain legible
   let dx = tipEnd.x - root.x;
   let dy = tipEnd.y - root.y;
   let chordLen = Math.hypot(dx, dy);
@@ -341,13 +338,26 @@ function drawCurvedCrayonFinger(
     dy = 0.25;
     chordLen = Math.hypot(dx, dy);
   }
-  const minLen = palmLenPx * minLenMul;
-  if (chordLen < minLen) {
-    const sc = minLen / chordLen;
+
+  const minLen = palmArchLen * minLenMul;
+  const maxHoverLen = palmArchLen * maxLenMul;
+  if (p > 0.25) {
+    // Pressing fingers stay locked on the depressed key pad (only guard extreme collapse)
+    const minPressLen = minLen * 0.72;
+    if (chordLen < minPressLen) {
+      const sc = minPressLen / chordLen;
+      tipEnd = { x: root.x + dx * sc, y: root.y + dy * sc };
+      dx = tipEnd.x - root.x;
+      dy = tipEnd.y - root.y;
+      chordLen = minPressLen;
+    }
+  } else if (chordLen < minLen || chordLen > maxHoverLen) {
+    const targetLen = Math.max(minLen, Math.min(maxHoverLen, chordLen));
+    const sc = targetLen / chordLen;
     tipEnd = { x: root.x + dx * sc, y: root.y + dy * sc };
     dx = tipEnd.x - root.x;
     dy = tipEnd.y - root.y;
-    chordLen = minLen;
+    chordLen = targetLen;
   }
 
   const ux = dx / chordLen;
@@ -360,47 +370,46 @@ function drawCurvedCrayonFinger(
     ny = -ny;
   }
 
-  // Blend real projected PIP/DIP with a graceful convex piano arch (never straight or snapped back)
-  const minArch = palmLenPx * (f.isThumb ? 0.06 : 0.12 + 0.09 * p);
+  // Gentle convex upward piano arch (never straight or snapped backward)
+  const minArch = palmArchLen * (f.isThumb ? 0.05 : 0.1 + 0.07 * p);
   const idealPip: Pt2 = {
-    x: root.x + ux * chordLen * 0.36 + nx * minArch * 1.18,
-    y: root.y + uy * chordLen * 0.36 + ny * minArch * 1.18,
+    x: root.x + ux * chordLen * 0.36 + nx * minArch * 1.15,
+    y: root.y + uy * chordLen * 0.36 + ny * minArch * 1.15,
   };
   const idealDip: Pt2 = {
-    x: root.x + ux * chordLen * 0.72 + nx * minArch * 0.72,
-    y: root.y + uy * chordLen * 0.72 + ny * minArch * 0.72,
+    x: root.x + ux * chordLen * 0.72 + nx * minArch * 0.68,
+    y: root.y + uy * chordLen * 0.72 + ny * minArch * 0.68,
   };
 
   let p1: Pt2 = {
-    x: f.pip.x * 0.52 + idealPip.x * 0.48,
-    y: f.pip.y * 0.52 + idealPip.y * 0.48,
+    x: f.pip.x * 0.48 + idealPip.x * 0.52,
+    y: f.pip.y * 0.48 + idealPip.y * 0.52,
   };
   let p2: Pt2 = {
-    x: f.dip.x * 0.48 + idealDip.x * 0.52,
-    y: f.dip.y * 0.48 + idealDip.y * 0.52,
+    x: f.dip.x * 0.45 + idealDip.x * 0.55,
+    y: f.dip.y * 0.45 + idealDip.y * 0.55,
   };
 
-  // Clamp control points upward past chord line so arch is always smoothly convex
   const h1 = (p1.x - root.x) * nx + (p1.y - root.y) * ny;
   if (h1 < minArch) {
     const push = minArch - h1;
     p1 = { x: p1.x + nx * push, y: p1.y + ny * push };
   }
   const h2 = (p2.x - root.x) * nx + (p2.y - root.y) * ny;
-  const minDipArch = minArch * 0.52;
+  const minDipArch = minArch * 0.5;
   if (h2 < minDipArch) {
     const push = minDipArch - h2;
     p2 = { x: p2.x + nx * push, y: p2.y + ny * push };
   }
 
-  const thick = Math.max(7.5, palmLenPx * (f.isThumb ? 0.25 : 0.175));
+  const thick = Math.max(5.5, fingerThick);
   const segs = 14;
   const spine: Pt2[] = [];
   const radii: number[] = [];
   for (let i = 0; i <= segs; i++) {
     const t = i / segs;
     spine.push(evalCubicBezier(root, p1, p2, tipEnd, t));
-    radii.push(thick * (0.52 - 0.19 * t));
+    radii.push(thick * (0.5 - 0.14 * t));
   }
 
   const dorsal: Pt2[] = [];
@@ -413,7 +422,6 @@ function drawCurvedCrayonFinger(
     const tl = Math.hypot(tx, ty) || 1;
     let snx = -ty / tl;
     let sny = tx / tl;
-    // Keep dorsal on the upper side (matching nx, ny)
     if (snx * nx + sny * ny < 0) {
       snx = -snx;
       sny = -sny;
@@ -426,7 +434,6 @@ function drawCurvedCrayonFinger(
   const tipR = radii[segs];
   const startCapAng = Math.atan2(dorsal[segs].y - tipC.y, dorsal[segs].x - tipC.x);
   const endCapAng = Math.atan2(ventral[segs].y - tipC.y, ventral[segs].x - tipC.x);
-  // Pick the arc direction sweeping through the forward tip direction `(tipC - spine[segs-1])`
   const fwdX = tipC.x - spine[segs - 1].x;
   const fwdY = tipC.y - spine[segs - 1].y;
   const midCross = (dorsal[segs].x - tipC.x) * fwdY - (dorsal[segs].y - tipC.y) * fwdX;
@@ -440,7 +447,6 @@ function drawCurvedCrayonFinger(
   for (let i = segs - 1; i >= 0; i--) ctx.lineTo(ventral[i].x, ventral[i].y);
   ctx.closePath();
 
-  // Fill with cached Nano Banana warm peach wax-crayon skin swatch
   const skinPat = skinImg ? ctx.createPattern(skinImg, "repeat") : null;
   if (skinPat) {
     ctx.fillStyle = skinPat;
@@ -450,7 +456,6 @@ function drawCurvedCrayonFinger(
     ctx.fill();
   }
 
-  // Soft cylindrical peach-to-terracotta shading across dorsal -> ventral
   const midIdx = Math.floor(segs * 0.45);
   const cylG = ctx.createLinearGradient(
     dorsal[midIdx].x,
@@ -458,20 +463,19 @@ function drawCurvedCrayonFinger(
     ventral[midIdx].x,
     ventral[midIdx].y,
   );
-  cylG.addColorStop(0, "rgba(255, 244, 228, 0.24)");
+  cylG.addColorStop(0, isFarGroup ? "rgba(255, 240, 224, 0.14)" : "rgba(255, 244, 228, 0.24)");
   cylG.addColorStop(0.55, "rgba(255, 210, 180, 0.0)");
   cylG.addColorStop(1, "rgba(145, 76, 48, 0.28)");
   ctx.fillStyle = cylG;
   ctx.fill();
 
-  // Subtle far-to-near depth darkening so all 5 fingers separate cleanly
-  const depthShade = (4 - depthRank) * 0.045;
+  const depthShade = isFarGroup ? 0.22 - depthRank * 0.06 : (4 - depthRank) * 0.04;
   if (depthShade > 0.001) {
     ctx.fillStyle = `rgba(145, 76, 48, ${depthShade.toFixed(3)})`;
     ctx.fill();
   }
 
-  // Beveled pale-cream curved side-profile fingernail along the upper-front tip curve
+  // Beveled pale-cream curved side-profile fingernail
   const nailIdx = segs - 1;
   const nailTx = spine[segs].x - spine[segs - 2].x;
   const nailTy = spine[segs].y - spine[segs - 2].y;
@@ -481,22 +485,22 @@ function drawCurvedCrayonFinger(
   ctx.save();
   ctx.translate(nailCx, nailCy);
   ctx.rotate(nailAng);
-  ctx.fillStyle = "rgba(254, 238, 226, 0.86)";
-  ctx.strokeStyle = "rgba(88, 56, 42, 0.56)";
-  ctx.lineWidth = Math.max(0.8, tipR * 0.14);
+  ctx.fillStyle = isFarGroup ? "rgba(244, 222, 206, 0.74)" : "rgba(254, 238, 226, 0.86)";
+  ctx.strokeStyle = isFarGroup ? "rgba(92, 60, 46, 0.42)" : "rgba(88, 56, 42, 0.54)";
+  ctx.lineWidth = Math.max(0.7, tipR * 0.14);
   ctx.beginPath();
-  ctx.ellipse(0, 0, tipR * 0.88, tipR * 0.42, 0, 0, Math.PI * 2);
+  ctx.ellipse(0, 0, tipR * 0.84, tipR * 0.4, 0, 0, Math.PI * 2);
   ctx.fill();
   ctx.stroke();
   ctx.restore();
 
-  // Tiny curved PIP & DIP wax-crayon knuckle crease ticks
+  // Subtle curved PIP & DIP wax-crayon knuckle crease ticks
   for (const frac of [0.36, 0.68]) {
     const k = Math.min(segs - 2, Math.max(2, Math.round(segs * frac)));
     const a = dorsal[k];
     const b = spine[k];
-    ctx.strokeStyle = "rgba(86, 54, 38, 0.44)";
-    ctx.lineWidth = Math.max(0.85, thick * 0.055);
+    ctx.strokeStyle = isFarGroup ? "rgba(92, 58, 42, 0.3)" : "rgba(86, 54, 38, 0.4)";
+    ctx.lineWidth = Math.max(0.75, thick * 0.055);
     ctx.lineCap = "round";
     ctx.beginPath();
     ctx.moveTo(a.x * 0.86 + b.x * 0.14, a.y * 0.86 + b.y * 0.14);
@@ -504,10 +508,12 @@ function drawCurvedCrayonFinger(
     ctx.stroke();
   }
 
-  // Open-root continuous double-pass charcoal wax-crayon outline (flows seamlessly into palm)
+  // Open-root continuous double-pass charcoal/warm-brown wax-crayon outline
   const rng1 = makeRng(seed);
+  const strokeRgb = isFarGroup ? "68, 44, 34" : "48, 34, 26";
+  const mainAlpha = isFarGroup ? 0.62 : 0.82;
   const traceOpen = (lw: number, alpha: number, amp: number) => {
-    ctx.strokeStyle = `rgba(48, 34, 26, ${alpha.toFixed(2)})`;
+    ctx.strokeStyle = `rgba(${strokeRgb}, ${alpha.toFixed(2)})`;
     ctx.lineWidth = lw;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
@@ -522,8 +528,257 @@ function drawCurvedCrayonFinger(
     }
     ctx.stroke();
   };
-  traceOpen(Math.max(1.35, thick * 0.095), 0.86, 0.55);
-  traceOpen(Math.max(0.95, thick * 0.06), 0.34, 1.0);
+  traceOpen(Math.max(1.2, thick * 0.095), mainAlpha, 0.45);
+  traceOpen(Math.max(0.85, thick * 0.055), mainAlpha * 0.36, 0.85);
+  ctx.restore();
+}
+
+/**
+ * Tailored forearm-aligned white French shirt cuff tucked cleanly inside a
+ * slightly overlapping midnight-indigo tuxedo sleeve hem lip with gold buttons.
+ */
+function drawCrayonCuff(
+  ctx: CanvasRenderingContext2D,
+  sleeveEnd: Pt2,
+  wristPt: Pt2,
+  jacketW: number,
+  isFarArm: boolean,
+  isLight: boolean,
+  sleevePat: HTMLCanvasElement | null,
+  seed: number,
+): void {
+  const dx = wristPt.x - sleeveEnd.x;
+  const dy = wristPt.y - sleeveEnd.y;
+  const armLen = Math.hypot(dx, dy) || 1;
+  const ang = Math.atan2(dy, dx);
+  const flipY = Math.cos(ang) < 0;
+
+  const cuffH = jacketW * 0.86;
+  const cuffStart = -jacketW * 0.14;
+  const cuffEnd = Math.max(armLen, jacketW * 0.34) + jacketW * 0.04;
+  const cuffW = cuffEnd - cuffStart;
+  const cuffR = Math.max(2, cuffH * 0.12);
+
+  ctx.save();
+  ctx.translate(sleeveEnd.x, sleeveEnd.y);
+  ctx.rotate(ang);
+  if (flipY) ctx.scale(1, -1);
+
+  // 1. Crisp cream-white French shirt cuff emerging strictly along forearm axis
+  ctx.beginPath();
+  ctx.roundRect(cuffStart, -cuffH * 0.5, cuffW, cuffH, cuffR);
+  const wg = ctx.createLinearGradient(0, -cuffH * 0.5, 0, cuffH * 0.5);
+  if (isFarArm) {
+    wg.addColorStop(0, "#ede5d6");
+    wg.addColorStop(0.55, "#dfd5c3");
+    wg.addColorStop(1, "#c9bba6");
+  } else {
+    wg.addColorStop(0, "#fbf6eb");
+    wg.addColorStop(0.55, "#efe6d4");
+    wg.addColorStop(1, "#d9ccb6");
+  }
+  ctx.fillStyle = wg;
+  ctx.fill();
+
+  // Subtle hand-sketched cuff fold crease
+  ctx.strokeStyle = "rgba(130, 120, 108, 0.35)";
+  ctx.lineWidth = Math.max(0.8, jacketW * 0.032);
+  ctx.beginPath();
+  ctx.moveTo(cuffEnd - cuffW * 0.24, -cuffH * 0.36);
+  ctx.lineTo(cuffEnd - cuffW * 0.28, cuffH * 0.36);
+  ctx.stroke();
+
+  // Double-pass dark charcoal-brown outline on white cuff
+  const rng = makeRng(seed);
+  ctx.strokeStyle = isFarArm ? "rgba(46, 36, 32, 0.72)" : "rgba(38, 30, 26, 0.86)";
+  ctx.lineWidth = Math.max(1.2, jacketW * 0.052);
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.roundRect(
+    cuffStart + (rng() - 0.5) * 0.6,
+    -cuffH * 0.5 + (rng() - 0.5) * 0.6,
+    cuffW,
+    cuffH,
+    cuffR,
+  );
+  ctx.stroke();
+
+  // Tiny warm-gold wax-crayon cufflink button near lower outer edge
+  const btnR = Math.max(1.8, jacketW * 0.072);
+  const bx = armLen - jacketW * 0.14;
+  const by = cuffH * 0.24;
+  ctx.fillStyle = isFarArm ? "#c99842" : "#e5b654";
+  ctx.strokeStyle = "rgba(74, 48, 22, 0.8)";
+  ctx.lineWidth = Math.max(0.7, jacketW * 0.028);
+  ctx.beginPath();
+  ctx.arc(bx, by, btnR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = "rgba(255, 246, 210, 0.65)";
+  ctx.beginPath();
+  ctx.arc(bx - btnR * 0.28, by - btnR * 0.28, btnR * 0.32, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. Overlapping tailored midnight-indigo tuxedo sleeve cuff hem lip
+  const lipH = jacketW * 1.02;
+  const lipX = -jacketW * 0.26;
+  const lipW = jacketW * 0.32;
+  ctx.beginPath();
+  ctx.roundRect(lipX, -lipH * 0.5, lipW, lipH, jacketW * 0.1);
+  const pat = sleevePat ? ctx.createPattern(sleevePat, "repeat") : null;
+  ctx.fillStyle =
+    pat ?? (isFarArm ? (isLight ? "#24304c" : "#1b2439") : isLight ? "#32446a" : "#283656");
+  ctx.fill();
+  ctx.fillStyle = isFarArm ? "rgba(16, 22, 36, 0.28)" : "rgba(28, 38, 60, 0.16)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(28, 22, 20, 0.86)";
+  ctx.lineWidth = Math.max(1.3, jacketW * 0.056);
+  ctx.stroke();
+
+  if (!isFarArm) {
+    // Two tiny tailored gold sleeve buttons on the near tuxedo cuff lip
+    const sbR = Math.max(1.2, jacketW * 0.044);
+    for (const offX of [lipX + lipW * 0.36, lipX + lipW * 0.68]) {
+      ctx.fillStyle = "#dfb050";
+      ctx.strokeStyle = "rgba(68, 46, 22, 0.72)";
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.arc(offX, lipH * 0.28, sbR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Seamless arched wax-crayon wrist & palm emerging straight out of the white
+ * French shirt cuff, with an open knuckle mouth so the near fingers flow out
+ * continuously with zero straight vertical seam.
+ */
+function drawUnifiedSidePalm(
+  ctx: CanvasRenderingContext2D,
+  skinImg: HTMLImageElement | null,
+  wristPt: Pt2,
+  knuckleCenter: Pt2,
+  palmDir: Pt2,
+  downNorm: Pt2,
+  wristH: number,
+  palmArchLen: number,
+  isFarArm: boolean,
+  seed: number,
+): void {
+  const ux = palmDir.x;
+  const uy = palmDir.y;
+  const dx = downNorm.x;
+  const dy = downNorm.y;
+
+  const base: Pt2 = {
+    x: wristPt.x - ux * (wristH * 0.18),
+    y: wristPt.y - uy * (wristH * 0.18),
+  };
+
+  // Dorsal arch (upper silhouette from cuff -> gently rounded knuckle dome)
+  const d0: Pt2 = { x: base.x - dx * wristH * 0.46, y: base.y - dy * wristH * 0.46 };
+  const d1: Pt2 = {
+    x: wristPt.x + ux * palmArchLen * 0.36 - dx * wristH * 0.44,
+    y: wristPt.y + uy * palmArchLen * 0.36 - dy * wristH * 0.44,
+  };
+  const d2: Pt2 = {
+    x: wristPt.x + ux * palmArchLen * 0.76 - dx * wristH * 0.68,
+    y: wristPt.y + uy * palmArchLen * 0.76 - dy * wristH * 0.68,
+  };
+  const d3: Pt2 = {
+    x: knuckleCenter.x - ux * palmArchLen * 0.04 - dx * wristH * 0.36,
+    y: knuckleCenter.y - uy * palmArchLen * 0.04 - dy * wristH * 0.36,
+  };
+
+  // Ventral palm heel (lower silhouette rounding gracefully back into cuff)
+  const v3: Pt2 = {
+    x: knuckleCenter.x - ux * palmArchLen * 0.04 + dx * wristH * 0.38,
+    y: knuckleCenter.y - uy * palmArchLen * 0.04 + dy * wristH * 0.38,
+  };
+  const v2: Pt2 = {
+    x: wristPt.x + ux * palmArchLen * 0.66 + dx * wristH * 0.62,
+    y: wristPt.y + uy * palmArchLen * 0.66 + dy * wristH * 0.62,
+  };
+  const v1: Pt2 = {
+    x: wristPt.x + ux * palmArchLen * 0.28 + dx * wristH * 0.6,
+    y: wristPt.y + uy * palmArchLen * 0.28 + dy * wristH * 0.6,
+  };
+  const v0: Pt2 = { x: base.x + dx * wristH * 0.46, y: base.y + dy * wristH * 0.46 };
+
+  const mouthCtrl: Pt2 = {
+    x: knuckleCenter.x + ux * palmArchLen * 0.1 + dx * wristH * 0.02,
+    y: knuckleCenter.y + uy * palmArchLen * 0.1 + dy * wristH * 0.02,
+  };
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(d0.x, d0.y);
+  ctx.bezierCurveTo(d1.x, d1.y, d2.x, d2.y, d3.x, d3.y);
+  ctx.quadraticCurveTo(mouthCtrl.x, mouthCtrl.y, v3.x, v3.y);
+  ctx.bezierCurveTo(v2.x, v2.y, v1.x, v1.y, v0.x, v0.y);
+  ctx.closePath();
+
+  const skinPat = skinImg ? ctx.createPattern(skinImg, "repeat") : null;
+  ctx.fillStyle = skinPat ?? "#f2bfa0";
+  ctx.fill();
+
+  const midX = (wristPt.x + knuckleCenter.x) * 0.5;
+  const midY = (wristPt.y + knuckleCenter.y) * 0.5;
+  const cylG = ctx.createLinearGradient(
+    midX - dx * wristH * 0.56,
+    midY - dy * wristH * 0.56,
+    midX + dx * wristH * 0.56,
+    midY + dy * wristH * 0.56,
+  );
+  cylG.addColorStop(0, isFarArm ? "rgba(255, 240, 224, 0.12)" : "rgba(255, 244, 228, 0.22)");
+  cylG.addColorStop(0.55, "rgba(255, 210, 180, 0.0)");
+  cylG.addColorStop(1, "rgba(145, 76, 48, 0.26)");
+  ctx.fillStyle = cylG;
+  ctx.fill();
+
+  if (isFarArm) {
+    ctx.fillStyle = "rgba(130, 68, 44, 0.16)";
+    ctx.fill();
+  }
+
+  // Soft wrist/thenar tendon shading tick
+  ctx.strokeStyle = isFarArm ? "rgba(120, 74, 52, 0.2)" : "rgba(120, 74, 52, 0.28)";
+  ctx.lineWidth = Math.max(0.8, wristH * 0.045);
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(
+    wristPt.x + ux * palmArchLen * 0.26 + dx * wristH * 0.14,
+    wristPt.y + uy * palmArchLen * 0.26 + dy * wristH * 0.14,
+  );
+  ctx.quadraticCurveTo(
+    wristPt.x + ux * palmArchLen * 0.54 + dx * wristH * 0.2,
+    wristPt.y + uy * palmArchLen * 0.54 + dy * wristH * 0.2,
+    knuckleCenter.x - ux * palmArchLen * 0.16 + dx * wristH * 0.1,
+    knuckleCenter.y - uy * palmArchLen * 0.16 + dy * wristH * 0.1,
+  );
+  ctx.stroke();
+
+  // Double-pass open-mouth sketchy charcoal-brown outline ONLY on dorsal & ventral edges
+  const rng = makeRng(seed);
+  const strokeRgb = isFarArm ? "68, 44, 34" : "48, 34, 26";
+  const mainAlpha = isFarArm ? 0.68 : 0.84;
+  const drawEdge = (lw: number, alpha: number, amp: number) => {
+    const j = () => (rng() - 0.5) * amp;
+    ctx.strokeStyle = `rgba(${strokeRgb}, ${alpha.toFixed(2)})`;
+    ctx.lineWidth = lw;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(d0.x, d0.y);
+    ctx.bezierCurveTo(d1.x + j(), d1.y + j(), d2.x + j(), d2.y + j(), d3.x, d3.y);
+    ctx.moveTo(v3.x, v3.y);
+    ctx.bezierCurveTo(v2.x + j(), v2.y + j(), v1.x + j(), v1.y + j(), v0.x, v0.y);
+    ctx.stroke();
+  };
+  drawEdge(Math.max(1.3, wristH * 0.068), mainAlpha, 0.55);
+  drawEdge(Math.max(0.9, wristH * 0.04), mainAlpha * 0.36, 1.0);
   ctx.restore();
 }
 
@@ -669,7 +924,6 @@ export class RaccoonPainterlyLayer {
       "/stage/character/raccoon_tail.webp",
       "/stage/character/raccoon_overhead.webp",
       "/stage/hands_2d/hand_top_palm.webp",
-      "/stage/hands_2d/hand_side_palm.webp",
       "/stage/hands_2d/hand_crayon_skin.webp",
       ...TOP_FINGERS_RH.map((f) => f.url),
       "/stage/backdrops/concert.webp",
@@ -1053,33 +1307,50 @@ export class RaccoonPainterlyLayer {
   private drawSideHand(
     ctx: CanvasRenderingContext2D,
     h: Hand2D,
+    visualWrist: Pt2,
+    sleeveEnd: Pt2,
+    jacketW: number,
     mirrorSide: boolean,
+    isFarArm: boolean,
     isLight: boolean,
+    sleevePat: HTMLCanvasElement | null,
   ): void {
-    const palmImg = this.getImg("/stage/hands_2d/hand_side_palm.webp");
     const skinImg = this.getImg("/stage/hands_2d/hand_crayon_skin.webp");
+    const isLH = h.side === "LH";
+    const seedBase = isLH ? 900 : 500;
 
-    const rawDx = h.midKnuckle.x - h.wrist.x;
-    const rawDy = h.midKnuckle.y - h.wrist.y;
-    const palmLenPx = Math.max(16, Math.hypot(rawDx, rawDy));
-    // Subtle cushion wrist bounce on heavy chord strikes
-    const wristPt: Pt2 = {
-      x: h.wrist.x,
-      y: h.wrist.y + h.wristDrop * palmLenPx * 0.16,
+    // Unified hand basis strictly scaled to the tailored tuxedo cuff & wrist
+    const rawDx = h.midKnuckle.x - visualWrist.x;
+    const rawDy = h.midKnuckle.y - visualWrist.y;
+    const rawPalmLen = Math.hypot(rawDx, rawDy) || 1;
+    const palmDir: Pt2 = { x: rawDx / rawPalmLen, y: rawDy / rawPalmLen };
+    const palmArchLen = Math.max(jacketW * 0.82, Math.min(jacketW * 1.18, rawPalmLen));
+    const knuckleCenter: Pt2 = {
+      x: visualWrist.x + palmDir.x * palmArchLen,
+      y: visualWrist.y + palmDir.y * palmArchLen,
     };
-    const dx = h.midKnuckle.x - wristPt.x;
-    const dy = h.midKnuckle.y - wristPt.y;
-    const fwdSign = mirrorSide ? -1 : 1;
 
-    // Pass 1: ALL shadows on piano keys FIRST
+    // Normal guaranteed to point DOWNWARD on screen (downNorm.y >= 0)
+    let downX = -palmDir.y;
+    let downY = palmDir.x;
+    if (downY < 0) {
+      downX = -downX;
+      downY = -downY;
+    }
+    const downNorm: Pt2 = { x: downX, y: downY };
+
+    const wristH = jacketW * 0.86 * 0.82;
+
+    // Pass 1: ALL shadows on piano keys FIRST (under entire hand)
     ctx.save();
+    const shR = palmArchLen * 0.78;
     const shG = ctx.createRadialGradient(
       h.midKnuckle.x,
-      h.midKnuckle.y + palmLenPx * 0.42,
-      palmLenPx * 0.1,
+      h.midKnuckle.y + palmArchLen * 0.36,
+      palmArchLen * 0.1,
       h.midKnuckle.x,
-      h.midKnuckle.y + palmLenPx * 0.42,
-      palmLenPx * 0.78,
+      h.midKnuckle.y + palmArchLen * 0.36,
+      shR,
     );
     shG.addColorStop(0, `rgba(22, 16, 14, ${isLight ? 0.15 : 0.23})`);
     shG.addColorStop(1, "rgba(22, 16, 14, 0)");
@@ -1087,9 +1358,9 @@ export class RaccoonPainterlyLayer {
     ctx.beginPath();
     ctx.ellipse(
       h.midKnuckle.x,
-      h.midKnuckle.y + palmLenPx * 0.42,
-      palmLenPx * 0.78,
-      palmLenPx * 0.24,
+      h.midKnuckle.y + palmArchLen * 0.36,
+      shR,
+      palmArchLen * 0.24,
       0,
       0,
       Math.PI * 2,
@@ -1099,56 +1370,110 @@ export class RaccoonPainterlyLayer {
 
     for (let i = 0; i < 5; i++) {
       const f = h.fingers[i];
-      drawFingerKeyShadow(ctx, f.padTip, f.pressBlend, palmLenPx * 0.16, isLight);
+      drawFingerKeyShadow(ctx, f.padTip, f.pressBlend, jacketW * 0.34, isLight);
     }
 
-    // Pass 2: Slender arched side-profile cuff & palm trimmed cleanly at the knuckle crest
-    if (palmImg) {
-      const spanU = SIDE_PALM_META.knuckleUV[0] - SIDE_PALM_META.wristUV[0];
-      const drawW = palmLenPx / spanU;
-      const drawH = drawW / SIDE_PALM_META.aspect;
-      const rawAng = mirrorSide ? Math.atan2(-dy, -dx) : Math.atan2(dy, dx);
-      const ang = rawAng + (mirrorSide ? -0.055 : 0.055);
-      ctx.save();
-      ctx.translate(wristPt.x, wristPt.y);
-      ctx.rotate(ang);
-      if (mirrorSide) ctx.scale(-1, 1);
-      ctx.drawImage(
-        palmImg,
-        -SIDE_PALM_META.wristUV[0] * drawW,
-        -SIDE_PALM_META.wristUV[1] * drawH,
-        drawW,
-        drawH,
-      );
-      ctx.restore();
-    }
+    // Anatomical finger roots, thickness & length bounds (specIdx: 0=thumb, 1=index, 2=middle, 3=ring, 4=pinky)
+    const thickBySpec = [0.5, 0.42, 0.43, 0.4, 0.35];
+    const minLenBySpec = [0.65, 0.96, 1.04, 0.96, 0.8];
+    const knuckleStaggerBySpec = [0.34, -0.18, -0.06, 0.06, 0.16];
+    const rootFor = (idx: number): Pt2 => {
+      const f = h.fingers[idx];
+      const specIdx = isLH ? 4 - idx : idx;
+      if (f.isThumb) {
+        // Thumb sprouts naturally from the fleshy lower thenar palm heel
+        return {
+          x: visualWrist.x + palmDir.x * (palmArchLen * 0.42) + downNorm.x * (wristH * 0.22),
+          y: visualWrist.y + palmDir.y * (palmArchLen * 0.42) + downNorm.y * (wristH * 0.22),
+        };
+      }
+      // 4 fingers emerge seamlessly from the rounded knuckle dome
+      return {
+        x:
+          knuckleCenter.x -
+          palmDir.x * (palmArchLen * 0.08) +
+          downNorm.x * (wristH * knuckleStaggerBySpec[specIdx]),
+        y:
+          knuckleCenter.y -
+          palmDir.y * (palmArchLen * 0.08) +
+          downNorm.y * (wristH * knuckleStaggerBySpec[specIdx]),
+      };
+    };
 
-    // Pass 3: ALL 5 smooth unbroken curved wax-crayon fingers sorted strictly Far -> Near by depthZ
+    // Sort all 5 fingers strictly Far -> Near by real 3D camera depthZ
     const order = [0, 1, 2, 3, 4].sort((a, b) => h.fingers[b].depthZ - h.fingers[a].depthZ);
-    const isLH = h.side === "LH";
-    const crestX = h.midKnuckle.x - fwdSign * palmLenPx * 0.14;
-    const minLenBySpec = [0.54, 0.72, 0.74, 0.69, 0.62];
-    const staggerBySpec = [0.13, -0.05, -0.03, 0.02, 0.07];
-    for (let rank = 0; rank < 5; rank++) {
+
+    // Pass 2: Far fingers (rank 0, 1) cleanly tucked behind the arched palm body
+    for (let rank = 0; rank < 2; rank++) {
       const idx = order[rank];
       const f = h.fingers[idx];
       const specIdx = isLH ? 4 - idx : idx;
-      const staggerY = staggerBySpec[specIdx] * palmLenPx;
-      const root: Pt2 = {
-        x: f.knuckle.x * 0.35 + crestX * 0.65,
-        y: f.knuckle.y * 0.35 + (h.midKnuckle.y + staggerY) * 0.65,
-      };
       drawCurvedCrayonFinger(
         ctx,
         skinImg,
-        root,
+        rootFor(idx),
         f,
-        palmLenPx,
+        palmArchLen,
+        wristH * thickBySpec[specIdx],
         minLenBySpec[specIdx],
+        1.38,
         mirrorSide,
         rank,
-        (isLH ? 900 : 500) + idx * 37,
+        true,
+        seedBase + idx * 37,
       );
+    }
+
+    // Pass 3: Tailored forearm-aligned French shirt cuff + jacket hem lip + seamless arched palm
+    drawCrayonCuff(ctx, sleeveEnd, visualWrist, jacketW, isFarArm, isLight, sleevePat, seedBase + 13);
+    drawUnifiedSidePalm(
+      ctx,
+      skinImg,
+      visualWrist,
+      knuckleCenter,
+      palmDir,
+      downNorm,
+      wristH,
+      palmArchLen,
+      isFarArm,
+      seedBase + 29,
+    );
+
+    // Pass 4: Near fingers (rank 2, 3, 4) flowing smoothly out of the open knuckle mouth / palm heel
+    for (let rank = 2; rank < 5; rank++) {
+      const idx = order[rank];
+      const f = h.fingers[idx];
+      const specIdx = isLH ? 4 - idx : idx;
+      const rootPt = rootFor(idx);
+      drawCurvedCrayonFinger(
+        ctx,
+        skinImg,
+        rootPt,
+        f,
+        palmArchLen,
+        wristH * thickBySpec[specIdx],
+        minLenBySpec[specIdx],
+        1.38,
+        mirrorSide,
+        rank,
+        false,
+        seedBase + idx * 37,
+      );
+      if (f.isThumb) {
+        // Soft un-stroked fleshy peach thenar blend so the thumb root melts seamlessly into the palm heel
+        const skinPat = skinImg ? ctx.createPattern(skinImg, "repeat") : null;
+        const bx = rootPt.x - palmDir.x * (wristH * 0.08);
+        const by = rootPt.y - palmDir.y * (wristH * 0.08);
+        const palmAng = Math.atan2(palmDir.y, palmDir.x);
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(bx, by, wristH * 0.28, wristH * 0.22, palmAng, 0, Math.PI * 2);
+        ctx.fillStyle = skinPat ?? "#f2bfa0";
+        ctx.fill();
+        ctx.fillStyle = isFarArm ? "rgba(130, 68, 44, 0.22)" : "rgba(145, 76, 48, 0.08)";
+        ctx.fill();
+        ctx.restore();
+      }
     }
   }
 
@@ -1255,14 +1580,43 @@ export class RaccoonPainterlyLayer {
         x: bodyPivotX + dir * (-bodyW * 0.25),
         y: bodyPivotY - bodyH * 0.29,
       };
-      const farElbow: Pt2 = {
-        x: farShoulder.x + (farHand.wrist.x - farShoulder.x) * 0.46 + dir * (bodyW * 0.02),
-        y: farShoulder.y + (farHand.wrist.y - farShoulder.y) * 0.48 + bodyH * 0.16,
+
+      // Proportional sleeve & cuff widths strictly derived from bodyW (never blown up by perspective palmLenPx)
+      const farShoulderW = bodyW * 0.145;
+      const farJacketW = bodyW * 0.105;
+      const nearShoulderW = bodyW * 0.18;
+      const nearJacketW = bodyW * 0.132;
+
+      const computeSideArm = (hand: Hand2D, shoulder: Pt2, jacketW: number, isFar: boolean) => {
+        const visualWrist: Pt2 = {
+          x: hand.wrist.x + (hand.midKnuckle.x - hand.wrist.x) * 0.36,
+          y:
+            hand.wrist.y +
+            (hand.midKnuckle.y - hand.wrist.y) * 0.36 +
+            hand.wristDrop * jacketW * 0.16,
+        };
+        const elbow: Pt2 = {
+          x:
+            shoulder.x +
+            (visualWrist.x - shoulder.x) * (isFar ? 0.46 : 0.42) +
+            dir * (isFar ? bodyW * 0.02 : -bodyW * 0.04),
+          y:
+            shoulder.y +
+            (visualWrist.y - shoulder.y) * (isFar ? 0.48 : 0.54) +
+            bodyH * (isFar ? 0.12 : 0.15),
+        };
+        const adx = visualWrist.x - elbow.x;
+        const ady = visualWrist.y - elbow.y;
+        const al = Math.hypot(adx, ady) || 1;
+        const sleeveEnd: Pt2 = {
+          x: visualWrist.x - (adx / al) * (jacketW * 0.36),
+          y: visualWrist.y - (ady / al) * (jacketW * 0.36),
+        };
+        return { visualWrist, elbow, sleeveEnd };
       };
-      const nearElbow: Pt2 = {
-        x: nearShoulder.x + (nearHand.wrist.x - nearShoulder.x) * 0.42 - dir * (bodyW * 0.04),
-        y: nearShoulder.y + (nearHand.wrist.y - nearShoulder.y) * 0.54 + bodyH * 0.21,
-      };
+
+      const farArm = computeSideArm(farHand, farShoulder, farJacketW, true);
+      const nearArm = computeSideArm(nearHand, nearShoulder, nearJacketW, false);
 
       // 1. Fluffy wagging wax-crayon tail tucked behind tailcoat
       if (tailImg) {
@@ -1276,24 +1630,30 @@ export class RaccoonPainterlyLayer {
         ctx.restore();
       }
 
-      // 2. Far tuxedo sleeve + far wax-crayon hand
-      const farPalmLen = Math.max(
-        18,
-        Math.hypot(farHand.midKnuckle.x - farHand.wrist.x, farHand.midKnuckle.y - farHand.wrist.y),
-      );
+      // 2. Far tuxedo sleeve -> cuff -> unified wax-crayon hand
       drawCrayonSleeve(
         ctx,
         farShoulder,
-        farElbow,
-        farHand.wrist,
-        bodyW * 0.15,
-        farPalmLen * 0.42,
+        farArm.elbow,
+        farArm.sleeveEnd,
+        farShoulderW,
+        farJacketW,
         true,
         isLight,
         farPat,
         307,
       );
-      this.drawSideHand(ctx, farHand, mirror, isLight);
+      this.drawSideHand(
+        ctx,
+        farHand,
+        farArm.visualWrist,
+        farArm.sleeveEnd,
+        farJacketW,
+        mirror,
+        true,
+        isLight,
+        farPat,
+      );
 
       // 3. Seated wax-crayon tuxedo body
       if (bodyImg) {
@@ -1319,27 +1679,30 @@ export class RaccoonPainterlyLayer {
         ctx.restore();
       }
 
-      // 5. Near tuxedo sleeve emerging cleanly from the sleeveless armhole into the cuff
-      const nearPalmLen = Math.max(
-        20,
-        Math.hypot(
-          nearHand.midKnuckle.x - nearHand.wrist.x,
-          nearHand.midKnuckle.y - nearHand.wrist.y,
-        ),
-      );
+      // 5. Near tuxedo sleeve -> cuff -> unified wax-crayon hand
       drawCrayonSleeve(
         ctx,
         nearShoulder,
-        nearElbow,
-        nearHand.wrist,
-        bodyW * 0.19,
-        nearPalmLen * 0.46,
+        nearArm.elbow,
+        nearArm.sleeveEnd,
+        nearShoulderW,
+        nearJacketW,
         false,
         isLight,
         nearPat,
         409,
       );
-      this.drawSideHand(ctx, nearHand, mirror, isLight);
+      this.drawSideHand(
+        ctx,
+        nearHand,
+        nearArm.visualWrist,
+        nearArm.sleeveEnd,
+        nearJacketW,
+        mirror,
+        false,
+        isLight,
+        nearPat,
+      );
     }
 
     // Soft pastel chalk flecks & tiny hand-drawn tilted sparkles
