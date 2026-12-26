@@ -930,12 +930,24 @@ export class RaccoonPianoScene {
     for (let i = 0; i < 5; i++) {
       const f = pose.fingers[i];
       const j = f.joints;
+      const midX = 0.5 * (j.pip.x + j.tip.x);
+      const midY = 0.5 * (j.pip.y + j.tip.y);
+      const midZ = 0.5 * (j.pip.z + j.tip.z);
+      const fDepthZ = Math.hypot(
+        midX - this.camera.position.x,
+        midY - this.camera.position.y,
+        midZ - this.camera.position.z,
+      );
       fingers.push({
         knuckle: this.projectPoint(j.knuckle.x, j.knuckle.y, j.knuckle.z),
         pip: this.projectPoint(j.pip.x, j.pip.y, j.pip.z),
         dip: this.projectPoint(j.dip.x, j.dip.y, j.dip.z),
         tip: this.projectPoint(j.tip.x, j.tip.y, j.tip.z),
+        padTip: this.projectPoint(f.tip.x, f.tip.y, f.tip.z),
+        depthZ: fDepthZ,
         pressBlend: f.pressBlend,
+        pressDepth: f.pressDepth,
+        lift: f.lift,
         pressing: f.pressing,
         isThumb: (side === "RH" && i === 0) || (side === "LH" && i === 4),
       });
@@ -949,6 +961,7 @@ export class RaccoonPianoScene {
       midKnuckle: this.projectPoint(midK.x, midK.y, midK.z),
       fingers: fingers as [Finger2D, Finger2D, Finger2D, Finger2D, Finger2D],
       depthZ,
+      wristDrop: pose.wristDrop,
     };
   }
 

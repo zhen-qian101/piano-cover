@@ -33,7 +33,11 @@ export interface Finger2D {
   pip: Pt2;
   dip: Pt2;
   tip: Pt2;
+  padTip: Pt2;
+  depthZ: number;
   pressBlend: number;
+  pressDepth: number;
+  lift: number;
   pressing: boolean;
   isThumb: boolean;
 }
@@ -46,6 +50,7 @@ export interface Hand2D {
   midKnuckle: Pt2;
   fingers: [Finger2D, Finger2D, Finger2D, Finger2D, Finger2D];
   depthZ: number;
+  wristDrop: number;
 }
 
 export interface ProjectedScene {
@@ -70,9 +75,18 @@ interface FingerMeta {
 
 // Measured directly from freshly extracted crayon RGBA cutouts (`nano_assets_meta.json`)
 const TOP_PALM_META = {
-  aspect: 0.7123,
-  wristUV: [0.5645, 0.7192] as const,
-  midKnuckleUV: [0.5316, 0.0771] as const,
+  aspect: 0.6758,
+  wristUV: [0.5379, 0.7399] as const,
+  indexKnuckleUV: [0.2154, 0.1493] as const,
+  pinkyKnuckleUV: [0.9214, 0.1209] as const,
+  midKnuckleUV: [0.4837, 0.0247] as const,
+  knuckleUVs: [
+    [0.019, 0.3553], // thumb CMC
+    [0.2154, 0.1493], // index MCP
+    [0.4837, 0.0247], // middle MCP
+    [0.7087, 0.0549], // ring MCP
+    [0.9214, 0.1209], // pinky MCP
+  ] as const,
 };
 
 const TOP_FINGERS_RH: readonly FingerMeta[] = [
@@ -84,23 +98,9 @@ const TOP_FINGERS_RH: readonly FingerMeta[] = [
 ];
 
 const SIDE_PALM_META = {
-  aspect: 1.9412,
-  wristUV: [0.28, 0.5] as const,
-  knuckleUV: [0.92, 0.44] as const,
-};
-
-const SIDE_FINGER_META: FingerMeta = {
-  url: "/stage/hands_2d/hand_side_finger.webp",
-  aspect: 0.291,
-  baseV: 0.9,
-  tipV: 0.06,
-};
-
-const SIDE_THUMB_META: FingerMeta = {
-  url: "/stage/hands_2d/hand_side_thumb.webp",
-  aspect: 0.4,
-  baseV: 0.9,
-  tipV: 0.06,
+  aspect: 1.8368,
+  wristUV: [0.3709, 0.5052] as const,
+  knuckleUV: [0.9135, 0.3978] as const,
 };
 
 interface ChalkFleck {
@@ -158,18 +158,90 @@ function drawCoverImage(
   ctx.drawImage(img, dx, dy, dw, dh);
 }
 
+type Affine2D = readonly [number, number, number, number, number, number];
+
 /**
- * Draw one unbroken wax-crayon top-down finger sprite cleanly from
- * `f.knuckle -> f.tip` using a pre-clamped anatomical forward direction so
- * steeply curled fingers never flip sideways or cross neighbors in 2D view.
+ * Exact 3-point 2D affine solver mapping source pixels `(s0, s1, s2)` onto
+ * live projected screen points `(d0, d1, d2)`. Handles mirroring naturally.
+ */
+function solveAffine3(
+  s0: Pt2,
+  s1: Pt2,
+  s2: Pt2,
+  d0: Pt2,
+  d1: Pt2,
+  d2: Pt2,
+): Affine2D | null {
+  const u1 = s1.x - s0.x;
+  const v1 = s1.y - s0.y;
+  const u2 = s2.x - s0.x;
+  const v2 = s2.y - s0.y;
+  const det = u1 * v2 - u2 * v1;
+  if (Math.abs(det) < 1e-4) return null;
+  const inv = 1 / det;
+  const x1 = d1.x - d0.x;
+  const y1 = d1.y - d0.y;
+  const x2 = d2.x - d0.x;
+  const y2 = d2.y - d0.y;
+  const a = (x1 * v2 - x2 * v1) * inv;
+  const c = (u1 * x2 - u2 * x1) * inv;
+  const b = (y1 * v2 - y2 * v1) * inv;
+  const d = (u1 * y2 - u2 * y1) * inv;
+  const e = d0.x - a * s0.x - c * s0.y;
+  const f = d0.y - b * s0.x - d * s0.y;
+  if (![a, b, c, d, e, f].every(Number.isFinite)) return null;
+  return [a, b, c, d, e, f];
+}
+
+function applyAffine(m: Affine2D, x: number, y: number): Pt2 {
+  return { x: m[0] * x + m[2] * y + m[4], y: m[1] * x + m[3] * y + m[5] };
+}
+
+/**
+ * Height-aware soft drop shadow cast on piano keys underneath a fingertip:
+ * hovering fingers cast a softer shifted shadow; pressing fingers anchor tightly.
+ */
+function drawFingerKeyShadow(
+  ctx: CanvasRenderingContext2D,
+  padTip: Pt2,
+  pressBlend: number,
+  radiusPx: number,
+  isLight: boolean,
+): void {
+  const p = Math.max(0, Math.min(1, pressBlend));
+  const dx = (1 - p) * 4.0;
+  const dy = (1 - p) * 7.0 + p * 1.5;
+  const r = radiusPx * (1.28 - 0.28 * p);
+  const alpha = (0.12 + 0.22 * p) * (isLight ? 0.85 : 1.0);
+  const sx = padTip.x + dx;
+  const sy = padTip.y + dy;
+  ctx.save();
+  const sg = ctx.createRadialGradient(sx, sy, 1, sx, sy, r);
+  sg.addColorStop(0, `rgba(26, 16, 12, ${alpha.toFixed(3)})`);
+  sg.addColorStop(1, "rgba(26, 16, 12, 0)");
+  ctx.fillStyle = sg;
+  ctx.beginPath();
+  ctx.ellipse(sx, sy, r, r * (0.56 - 0.1 * p), 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/**
+ * Draw one unbroken wax-crayon top-down finger sprite anchored cleanly at its
+ * affine-mapped palm root with natural pressing highlight, tip shade, knuckle crease,
+ * and subtle key-bounce tint.
  */
 function drawTopDownFinger(
   ctx: CanvasRenderingContext2D,
   img: HTMLImageElement,
   meta: FingerMeta,
-  f: Finger2D,
+  root: Pt2,
   dirAngle: number,
-  palmLenPx: number,
+  targetDistPx: number,
+  drawW: number,
+  seatBack: number,
+  pressBlend: number,
+  side: HandSide,
   mirrorX: boolean,
 ): void {
   const iw = img.naturalWidth || img.width;
@@ -181,31 +253,13 @@ function drawTopDownFinger(
   const rx = -uy;
   const ry = ux;
 
-  // Project tip onto the clamped forward axis so curled fingers keep graceful length
-  const projDist = (f.tip.x - f.knuckle.x) * ux + (f.tip.y - f.knuckle.y) * uy;
-  const seatBack = palmLenPx * 0.08;
-  const minLen = palmLenPx * (f.isThumb ? 0.44 : 0.54);
-  const drawLen = Math.max(projDist, minLen) + seatBack;
-  const baseX = f.knuckle.x - ux * seatBack;
-  const baseY = f.knuckle.y - uy * seatBack;
-
+  const drawLen = targetDistPx + seatBack;
+  const baseX = root.x - ux * seatBack;
+  const baseY = root.y - uy * seatBack;
   const spanV = meta.baseV - meta.tipV;
   const imgDrawH = drawLen / spanV;
-  const drawW = Math.max(10, palmLenPx * (f.isThumb ? 0.28 : 0.21));
   const drawY = -meta.tipV * imgDrawH - drawLen;
-
-  if (f.pressBlend > 0.25) {
-    ctx.save();
-    const sr = drawW * 0.56;
-    const sg = ctx.createRadialGradient(f.tip.x, f.tip.y + 1.5, 1, f.tip.x, f.tip.y + 1.5, sr);
-    sg.addColorStop(0, `rgba(28, 18, 14, ${Math.min(0.28, f.pressBlend * 0.28).toFixed(3)})`);
-    sg.addColorStop(1, "rgba(28, 18, 14, 0)");
-    ctx.fillStyle = sg;
-    ctx.beginPath();
-    ctx.ellipse(f.tip.x, f.tip.y + 1.5, sr, sr * 0.48, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
+  const p = Math.max(0, Math.min(1, pressBlend));
 
   ctx.save();
   ctx.translate(baseX, baseY);
@@ -214,91 +268,263 @@ function drawTopDownFinger(
 
   ctx.drawImage(img, 0, 0, iw, ih, -drawW * 0.5, drawY, drawW, imgDrawH);
 
-  // Subtle warm pastel PIP arch highlight conveying curled piano posture
-  if (f.pressBlend > 0.05) {
-    const hlY = -drawLen * 0.52;
-    const hlR = drawW * 0.5;
-    const hlg = ctx.createRadialGradient(0, hlY, hlR * 0.1, 0, hlY, hlR);
-    hlg.addColorStop(0, `rgba(255, 240, 224, ${(0.14 * f.pressBlend).toFixed(3)})`);
-    hlg.addColorStop(1, "rgba(255, 240, 224, 0)");
+  // Gentle natural top-down pressing depth cues (no harsh horizontal stripes or banding)
+  if (p > 0.06) {
+    // 1. Soft sunlit highlight over the raised PIP arch
+    const hlY = -drawLen * 0.45;
+    const hlR = drawW * 0.48;
+    const hlg = ctx.createRadialGradient(0, hlY, hlR * 0.06, 0, hlY, hlR);
+    hlg.addColorStop(0, `rgba(255, 246, 232, ${(0.16 * p).toFixed(3)})`);
+    hlg.addColorStop(1, "rgba(255, 246, 232, 0)");
     ctx.fillStyle = hlg;
     ctx.beginPath();
-    ctx.ellipse(0, hlY, hlR * 0.72, drawLen * 0.24, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, hlY, hlR * 0.58, drawLen * 0.16, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2. Soft feathered warm shading along the dipped distal fingertip
+    const tipSh = ctx.createRadialGradient(0, -drawLen * 0.88, drawW * 0.08, 0, -drawLen * 0.84, drawW * 0.52);
+    tipSh.addColorStop(0, `rgba(145, 72, 44, ${(0.16 * p).toFixed(3)})`);
+    tipSh.addColorStop(1, "rgba(145, 72, 44, 0)");
+    ctx.fillStyle = tipSh;
+    ctx.beginPath();
+    ctx.ellipse(0, -drawLen * 0.84, drawW * 0.44, drawLen * 0.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 3. Subtle key-bounce tint right at the fingertip pad
+    const tintRgb = side === "RH" ? "245, 190, 65" : "109, 158, 199";
+    const bg = ctx.createRadialGradient(0, -drawLen * 0.94, 1, 0, -drawLen * 0.94, drawW * 0.42);
+    bg.addColorStop(0, `rgba(${tintRgb}, ${(0.18 * p).toFixed(3)})`);
+    bg.addColorStop(1, `rgba(${tintRgb}, 0)`);
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.arc(0, -drawLen * 0.94, drawW * 0.42, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
 }
 
+function evalCubicBezier(p0: Pt2, p1: Pt2, p2: Pt2, p3: Pt2, t: number): Pt2 {
+  const u = 1 - t;
+  const u2 = u * u;
+  const t2 = t * t;
+  return {
+    x: u2 * u * p0.x + 3 * u2 * t * p1.x + 3 * u * t2 * p2.x + t2 * t * p3.x,
+    y: u2 * u * p0.y + 3 * u2 * t * p1.y + 3 * u * t2 * p2.y + t2 * t * p3.y,
+  };
+}
+
 /**
- * Draw one wax-crayon side-profile finger bent cleanly across `(knuckle -> pip -> dip -> tip)`.
+ * Draw one continuous, unbroken curved wax-crayon side-profile finger using
+ * the seamless Nano Banana peach skin swatch, anatomical taper, upward piano
+ * arch enforcement, beveled fingernail, and double-pass charcoal outline.
  */
-function drawArticulatedFingerStrip(
+function drawCurvedCrayonFinger(
   ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement,
-  meta: FingerMeta,
+  skinImg: HTMLImageElement | null,
+  root: Pt2,
   f: Finger2D,
-  thicknessPx: number,
-  mirrorX: boolean,
+  palmLenPx: number,
+  minLenMul: number,
+  mirrorSide: boolean,
+  depthRank: number,
+  seed: number,
 ): void {
-  const iw = img.naturalWidth || img.width;
-  const ih = img.naturalHeight || img.height;
-  if (iw <= 0 || ih <= 0) return;
+  const p = Math.max(0, Math.min(1, f.pressBlend));
+  let tipEnd: Pt2 = { x: f.padTip.x, y: f.padTip.y };
 
-  const r1 = f.isThumb ? 0.4 : 0.52;
-  const r2 = f.isThumb ? 0.4 : 0.31;
-  const spanV = meta.baseV - meta.tipV;
-  const v0 = meta.baseV;
-  const v1 = meta.baseV - spanV * r1;
-  const v2 = meta.baseV - spanV * (r1 + r2);
-  const v3 = meta.tipV;
+  // Smooth minimum visual arc length so strongly foreshortened digits remain legible
+  let dx = tipEnd.x - root.x;
+  let dy = tipEnd.y - root.y;
+  let chordLen = Math.hypot(dx, dy);
+  if (chordLen < 2) {
+    dx = mirrorSide ? -1 : 1;
+    dy = 0.25;
+    chordLen = Math.hypot(dx, dy);
+  }
+  const minLen = palmLenPx * minLenMul;
+  if (chordLen < minLen) {
+    const sc = minLen / chordLen;
+    tipEnd = { x: root.x + dx * sc, y: root.y + dy * sc };
+    dx = tipEnd.x - root.x;
+    dy = tipEnd.y - root.y;
+    chordLen = minLen;
+  }
 
-  const segs: ReadonlyArray<{ a: Pt2; b: Pt2; syBot: number; syTop: number; wMul: number }> = [
-    { a: f.knuckle, b: f.pip, syBot: Math.min(ih, (v0 + 0.05) * ih), syTop: Math.max(0, (v1 - 0.04) * ih), wMul: 1.04 },
-    { a: f.pip, b: f.dip, syBot: Math.min(ih, (v1 + 0.045) * ih), syTop: Math.max(0, (v2 - 0.04) * ih), wMul: 0.96 },
-    { a: f.dip, b: f.tip, syBot: Math.min(ih, (v2 + 0.045) * ih), syTop: Math.max(0, (v3 - 0.03) * ih), wMul: 0.9 },
-  ];
+  const ux = dx / chordLen;
+  const uy = dy / chordLen;
+  // Normal guaranteed to point UPWARD in screen space (ny <= 0)
+  let nx = -uy;
+  let ny = ux;
+  if (ny > 0) {
+    nx = -nx;
+    ny = -ny;
+  }
 
-  if (f.pressBlend > 0.25) {
-    ctx.save();
-    const sr = thicknessPx * 0.62;
-    const sg = ctx.createRadialGradient(f.tip.x, f.tip.y + 1.5, 1, f.tip.x, f.tip.y + 1.5, sr);
-    sg.addColorStop(0, `rgba(28, 18, 14, ${Math.min(0.28, f.pressBlend * 0.28).toFixed(3)})`);
-    sg.addColorStop(1, "rgba(28, 18, 14, 0)");
-    ctx.fillStyle = sg;
-    ctx.beginPath();
-    ctx.ellipse(f.tip.x, f.tip.y + 1.5, sr, sr * 0.48, 0, 0, Math.PI * 2);
+  // Blend real projected PIP/DIP with a graceful convex piano arch (never straight or snapped back)
+  const minArch = palmLenPx * (f.isThumb ? 0.06 : 0.12 + 0.09 * p);
+  const idealPip: Pt2 = {
+    x: root.x + ux * chordLen * 0.36 + nx * minArch * 1.18,
+    y: root.y + uy * chordLen * 0.36 + ny * minArch * 1.18,
+  };
+  const idealDip: Pt2 = {
+    x: root.x + ux * chordLen * 0.72 + nx * minArch * 0.72,
+    y: root.y + uy * chordLen * 0.72 + ny * minArch * 0.72,
+  };
+
+  let p1: Pt2 = {
+    x: f.pip.x * 0.52 + idealPip.x * 0.48,
+    y: f.pip.y * 0.52 + idealPip.y * 0.48,
+  };
+  let p2: Pt2 = {
+    x: f.dip.x * 0.48 + idealDip.x * 0.52,
+    y: f.dip.y * 0.48 + idealDip.y * 0.52,
+  };
+
+  // Clamp control points upward past chord line so arch is always smoothly convex
+  const h1 = (p1.x - root.x) * nx + (p1.y - root.y) * ny;
+  if (h1 < minArch) {
+    const push = minArch - h1;
+    p1 = { x: p1.x + nx * push, y: p1.y + ny * push };
+  }
+  const h2 = (p2.x - root.x) * nx + (p2.y - root.y) * ny;
+  const minDipArch = minArch * 0.52;
+  if (h2 < minDipArch) {
+    const push = minDipArch - h2;
+    p2 = { x: p2.x + nx * push, y: p2.y + ny * push };
+  }
+
+  const thick = Math.max(7.5, palmLenPx * (f.isThumb ? 0.25 : 0.175));
+  const segs = 14;
+  const spine: Pt2[] = [];
+  const radii: number[] = [];
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    spine.push(evalCubicBezier(root, p1, p2, tipEnd, t));
+    radii.push(thick * (0.52 - 0.19 * t));
+  }
+
+  const dorsal: Pt2[] = [];
+  const ventral: Pt2[] = [];
+  for (let i = 0; i <= segs; i++) {
+    const prev = spine[Math.max(0, i - 1)];
+    const next = spine[Math.min(segs, i + 1)];
+    const tx = next.x - prev.x;
+    const ty = next.y - prev.y;
+    const tl = Math.hypot(tx, ty) || 1;
+    let snx = -ty / tl;
+    let sny = tx / tl;
+    // Keep dorsal on the upper side (matching nx, ny)
+    if (snx * nx + sny * ny < 0) {
+      snx = -snx;
+      sny = -sny;
+    }
+    dorsal.push({ x: spine[i].x + snx * radii[i], y: spine[i].y + sny * radii[i] });
+    ventral.push({ x: spine[i].x - snx * radii[i], y: spine[i].y - sny * radii[i] });
+  }
+
+  const tipC = spine[segs];
+  const tipR = radii[segs];
+  const startCapAng = Math.atan2(dorsal[segs].y - tipC.y, dorsal[segs].x - tipC.x);
+  const endCapAng = Math.atan2(ventral[segs].y - tipC.y, ventral[segs].x - tipC.x);
+  // Pick the arc direction sweeping through the forward tip direction `(tipC - spine[segs-1])`
+  const fwdX = tipC.x - spine[segs - 1].x;
+  const fwdY = tipC.y - spine[segs - 1].y;
+  const midCross = (dorsal[segs].x - tipC.x) * fwdY - (dorsal[segs].y - tipC.y) * fwdX;
+  const anticlockwise = midCross < 0;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(dorsal[0].x, dorsal[0].y);
+  for (let i = 1; i <= segs; i++) ctx.lineTo(dorsal[i].x, dorsal[i].y);
+  ctx.arc(tipC.x, tipC.y, tipR, startCapAng, endCapAng, anticlockwise);
+  for (let i = segs - 1; i >= 0; i--) ctx.lineTo(ventral[i].x, ventral[i].y);
+  ctx.closePath();
+
+  // Fill with cached Nano Banana warm peach wax-crayon skin swatch
+  const skinPat = skinImg ? ctx.createPattern(skinImg, "repeat") : null;
+  if (skinPat) {
+    ctx.fillStyle = skinPat;
     ctx.fill();
-    ctx.restore();
+  } else {
+    ctx.fillStyle = "#f2bfa0";
+    ctx.fill();
   }
 
-  for (let i = 0; i < segs.length; i++) {
-    const s = segs[i];
-    const dx = s.b.x - s.a.x;
-    const dy = s.b.y - s.a.y;
-    const len = Math.hypot(dx, dy);
-    if (len < 1.2) continue;
-    const ux = dx / len;
-    const uy = dy / len;
-    const rx = -uy;
-    const ry = ux;
-    const sh = Math.max(2, s.syBot - s.syTop);
-    const halfW = thicknessPx * 0.46 * s.wMul;
-    const ovBot = Math.min(len * 0.14, halfW * 0.45);
-    const ovTop = Math.min(len * (i === 2 ? 0.18 : 0.12), halfW * (i === 2 ? 0.55 : 0.4));
-    const drawLen = len + ovTop + ovBot;
-    const cornerR = Math.min(halfW * 0.85, drawLen * 0.46);
+  // Soft cylindrical peach-to-terracotta shading across dorsal -> ventral
+  const midIdx = Math.floor(segs * 0.45);
+  const cylG = ctx.createLinearGradient(
+    dorsal[midIdx].x,
+    dorsal[midIdx].y,
+    ventral[midIdx].x,
+    ventral[midIdx].y,
+  );
+  cylG.addColorStop(0, "rgba(255, 244, 228, 0.24)");
+  cylG.addColorStop(0.55, "rgba(255, 210, 180, 0.0)");
+  cylG.addColorStop(1, "rgba(145, 76, 48, 0.28)");
+  ctx.fillStyle = cylG;
+  ctx.fill();
 
-    ctx.save();
-    ctx.translate(s.a.x, s.a.y);
-    ctx.transform(rx, ry, -ux, -uy, 0, 0);
-    if (mirrorX) ctx.scale(-1, 1);
+  // Subtle far-to-near depth darkening so all 5 fingers separate cleanly
+  const depthShade = (4 - depthRank) * 0.045;
+  if (depthShade > 0.001) {
+    ctx.fillStyle = `rgba(145, 76, 48, ${depthShade.toFixed(3)})`;
+    ctx.fill();
+  }
 
+  // Beveled pale-cream curved side-profile fingernail along the upper-front tip curve
+  const nailIdx = segs - 1;
+  const nailTx = spine[segs].x - spine[segs - 2].x;
+  const nailTy = spine[segs].y - spine[segs - 2].y;
+  const nailAng = Math.atan2(nailTy, nailTx);
+  const nailCx = dorsal[nailIdx].x * 0.72 + spine[nailIdx].x * 0.28;
+  const nailCy = dorsal[nailIdx].y * 0.72 + spine[nailIdx].y * 0.28;
+  ctx.save();
+  ctx.translate(nailCx, nailCy);
+  ctx.rotate(nailAng);
+  ctx.fillStyle = "rgba(254, 238, 226, 0.86)";
+  ctx.strokeStyle = "rgba(88, 56, 42, 0.56)";
+  ctx.lineWidth = Math.max(0.8, tipR * 0.14);
+  ctx.beginPath();
+  ctx.ellipse(0, 0, tipR * 0.88, tipR * 0.42, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  // Tiny curved PIP & DIP wax-crayon knuckle crease ticks
+  for (const frac of [0.36, 0.68]) {
+    const k = Math.min(segs - 2, Math.max(2, Math.round(segs * frac)));
+    const a = dorsal[k];
+    const b = spine[k];
+    ctx.strokeStyle = "rgba(86, 54, 38, 0.44)";
+    ctx.lineWidth = Math.max(0.85, thick * 0.055);
+    ctx.lineCap = "round";
     ctx.beginPath();
-    ctx.roundRect(-halfW, -(len + ovTop), halfW * 2, drawLen, cornerR);
-    ctx.clip();
-    ctx.drawImage(img, 0, s.syTop, iw, sh, -halfW, -(len + ovTop), halfW * 2, drawLen);
-    ctx.restore();
+    ctx.moveTo(a.x * 0.86 + b.x * 0.14, a.y * 0.86 + b.y * 0.14);
+    ctx.lineTo(a.x * 0.45 + b.x * 0.55, a.y * 0.45 + b.y * 0.55);
+    ctx.stroke();
   }
+
+  // Open-root continuous double-pass charcoal wax-crayon outline (flows seamlessly into palm)
+  const rng1 = makeRng(seed);
+  const traceOpen = (lw: number, alpha: number, amp: number) => {
+    ctx.strokeStyle = `rgba(48, 34, 26, ${alpha.toFixed(2)})`;
+    ctx.lineWidth = lw;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(dorsal[0].x, dorsal[0].y);
+    for (let i = 1; i <= segs; i++) {
+      ctx.lineTo(dorsal[i].x + (rng1() - 0.5) * amp, dorsal[i].y + (rng1() - 0.5) * amp);
+    }
+    ctx.arc(tipC.x, tipC.y, tipR, startCapAng, endCapAng, anticlockwise);
+    for (let i = segs - 1; i >= 0; i--) {
+      ctx.lineTo(ventral[i].x + (rng1() - 0.5) * amp, ventral[i].y + (rng1() - 0.5) * amp);
+    }
+    ctx.stroke();
+  };
+  traceOpen(Math.max(1.35, thick * 0.095), 0.86, 0.55);
+  traceOpen(Math.max(0.95, thick * 0.06), 0.34, 1.0);
+  ctx.restore();
 }
 
 /**
@@ -444,8 +670,7 @@ export class RaccoonPainterlyLayer {
       "/stage/character/raccoon_overhead.webp",
       "/stage/hands_2d/hand_top_palm.webp",
       "/stage/hands_2d/hand_side_palm.webp",
-      "/stage/hands_2d/hand_side_finger.webp",
-      "/stage/hands_2d/hand_side_thumb.webp",
+      "/stage/hands_2d/hand_crayon_skin.webp",
       ...TOP_FINGERS_RH.map((f) => f.url),
       "/stage/backdrops/concert.webp",
       "/stage/backdrops/living_room.webp",
@@ -690,12 +915,17 @@ export class RaccoonPainterlyLayer {
     const wristToMidDy = h.midKnuckle.y - h.wrist.y;
     const palmLenPx = Math.max(18, Math.hypot(wristToMidDx, wristToMidDy));
 
+    const idxK = isLH ? h.fingers[3].knuckle : h.fingers[1].knuckle;
+    const pkyK = isLH ? h.fingers[0].knuckle : h.fingers[4].knuckle;
+    const palmWidthPx = Math.max(22, Math.hypot(pkyK.x - idxK.x, pkyK.y - idxK.y));
+
+    // Pass 1: ALL shadows on piano keys FIRST (zero gray smudges over fingers or palm)
     ctx.save();
     const shCx = (h.wrist.x + h.midKnuckle.x) * 0.5;
-    const shCy = (h.wrist.y + h.midKnuckle.y) * 0.5 + palmLenPx * 0.1;
-    const shR = palmLenPx * 0.65;
+    const shCy = (h.wrist.y + h.midKnuckle.y) * 0.5 + palmLenPx * 0.14;
+    const shR = palmWidthPx * 0.72;
     const shG = ctx.createRadialGradient(shCx, shCy, shR * 0.15, shCx, shCy, shR);
-    shG.addColorStop(0, `rgba(24, 16, 14, ${isLight ? 0.16 : 0.24})`);
+    shG.addColorStop(0, `rgba(24, 16, 14, ${isLight ? 0.15 : 0.22})`);
     shG.addColorStop(1, "rgba(24, 16, 14, 0)");
     ctx.fillStyle = shG;
     ctx.beginPath();
@@ -703,45 +933,66 @@ export class RaccoonPainterlyLayer {
     ctx.fill();
     ctx.restore();
 
-    if (palmImg) {
-      const spanV = TOP_PALM_META.wristUV[1] - TOP_PALM_META.midKnuckleUV[1];
-      const drawH = (palmLenPx / spanV) * 0.96;
-      const drawW = drawH * TOP_PALM_META.aspect;
-      const ang = Math.atan2(wristToMidDy, wristToMidDx) + Math.PI * 0.5;
-      ctx.save();
-      ctx.translate(h.wrist.x, h.wrist.y);
-      ctx.rotate(ang);
-      if (isLH) ctx.scale(-1, 1);
-      ctx.drawImage(
-        palmImg,
-        -TOP_PALM_META.wristUV[0] * drawW,
-        -TOP_PALM_META.wristUV[1] * drawH,
-        drawW,
-        drawH,
-      );
-      ctx.restore();
+    for (let i = 0; i < 5; i++) {
+      const f = h.fingers[i];
+      drawFingerKeyShadow(ctx, f.padTip, f.pressBlend, palmWidthPx * 0.14, isLight);
     }
 
-    // Compute strictly monotonic anatomical splay deltas (left->right) relative to palm forward
+    // Pass 2: Exact 3-point affine-fitted feathered palm (zero blunt stumps or double-hand overlay)
+    const roots: Pt2[] = h.fingers.map((f) => ({ x: f.knuckle.x, y: f.knuckle.y }));
+    if (palmImg) {
+      const pw = palmImg.naturalWidth || 369;
+      const ph = palmImg.naturalHeight || 546;
+      const sWrist = { x: TOP_PALM_META.wristUV[0] * pw, y: TOP_PALM_META.wristUV[1] * ph };
+      const sIdx = { x: TOP_PALM_META.indexKnuckleUV[0] * pw, y: TOP_PALM_META.indexKnuckleUV[1] * ph };
+      const sPky = { x: TOP_PALM_META.pinkyKnuckleUV[0] * pw, y: TOP_PALM_META.pinkyKnuckleUV[1] * ph };
+      const affine = solveAffine3(sWrist, sIdx, sPky, h.wrist, idxK, pkyK);
+      if (affine) {
+        ctx.save();
+        ctx.transform(affine[0], affine[1], affine[2], affine[3], affine[4], affine[5]);
+        ctx.drawImage(palmImg, 0, 0, pw, ph);
+        ctx.restore();
+        for (let i = 0; i < 5; i++) {
+          const specIdx = isLH ? 4 - i : i;
+          const ku = TOP_PALM_META.knuckleUVs[specIdx];
+          roots[i] = applyAffine(affine, ku[0] * pw, ku[1] * ph);
+        }
+      } else {
+        const spanV = TOP_PALM_META.wristUV[1] - TOP_PALM_META.midKnuckleUV[1];
+        const drawH = (palmLenPx / spanV) * 0.96;
+        const drawW = drawH * TOP_PALM_META.aspect;
+        const ang = Math.atan2(wristToMidDy, wristToMidDx) + Math.PI * 0.5;
+        ctx.save();
+        ctx.translate(h.wrist.x, h.wrist.y);
+        ctx.rotate(ang);
+        if (isLH) ctx.scale(-1, 1);
+        ctx.drawImage(
+          palmImg,
+          -TOP_PALM_META.wristUV[0] * drawW,
+          -TOP_PALM_META.wristUV[1] * drawH,
+          drawW,
+          drawH,
+        );
+        ctx.restore();
+      }
+    }
+
+    // Pass 3: 5 seamless fingers rooted exactly on the affine-mapped palm knuckles
     const palmFwd = Math.atan2(wristToMidDy, wristToMidDx);
     const DEG = Math.PI / 180;
     const rhBounds: ReadonlyArray<readonly [number, number]> = [
       [-56 * DEG, -18 * DEG], // thumb
-      [-22 * DEG, 4 * DEG],   // index
-      [-10 * DEG, 10 * DEG],  // middle
-      [-2 * DEG, 18 * DEG],   // ring
-      [6 * DEG, 30 * DEG],    // pinky
+      [-22 * DEG, 4 * DEG], // index
+      [-10 * DEG, 10 * DEG], // middle
+      [-2 * DEG, 18 * DEG], // ring
+      [6 * DEG, 30 * DEG], // pinky
     ];
-    const deltas: number[] = [];
+    const hoverDeltas: number[] = [];
     for (let i = 0; i < 5; i++) {
       const f = h.fingers[i];
       const specIdx = isLH ? 4 - i : i;
-      let dx = f.tip.x - f.knuckle.x;
-      let dy = f.tip.y - f.knuckle.y;
-      if (Math.hypot(dx, dy) < 6) {
-        dx = f.pip.x - f.knuckle.x;
-        dy = f.pip.y - f.knuckle.y;
-      }
+      const dx = f.padTip.x - roots[i].x;
+      const dy = f.padTip.y - roots[i].y;
       const rawAng = Math.hypot(dx, dy) < 4 ? palmFwd : Math.atan2(dy, dx);
       let d = Math.atan2(Math.sin(rawAng - palmFwd), Math.cos(rawAng - palmFwd));
       const [loR, hiR] = rhBounds[specIdx];
@@ -750,11 +1001,11 @@ export class RaccoonPainterlyLayer {
       d = Math.max(lo, Math.min(hi, d));
       if (i > 0) {
         const minGap = (f.isThumb || h.fingers[i - 1].isThumb ? 10 : 6) * DEG;
-        if (d < deltas[i - 1] + minGap) {
-          d = Math.min(hi + 6 * DEG, deltas[i - 1] + minGap);
+        if (d < hoverDeltas[i - 1] + minGap) {
+          d = Math.min(hi + 6 * DEG, hoverDeltas[i - 1] + minGap);
         }
       }
-      deltas.push(d);
+      hoverDeltas.push(d);
     }
 
     for (let i = 0; i < 5; i++) {
@@ -763,7 +1014,39 @@ export class RaccoonPainterlyLayer {
       const meta = TOP_FINGERS_RH[specIdx];
       const img = this.getImg(meta.url);
       if (!img) continue;
-      drawTopDownFinger(ctx, img, meta, f, palmFwd + deltas[i], palmLenPx, isLH);
+
+      const root = roots[i];
+      const dx = f.padTip.x - root.x;
+      const dy = f.padTip.y - root.y;
+      const rawDist = Math.hypot(dx, dy);
+      const drawW = Math.max(9, palmWidthPx * (f.isThumb ? 0.35 : 0.235));
+
+      let dirAngle: number;
+      let targetDist: number;
+      if (f.pressBlend > 0.25) {
+        // Pressing fingers aim straight at the exact depressed key surface pad point
+        dirAngle = rawDist >= 4 ? Math.atan2(dy, dx) : palmFwd + hoverDeltas[i];
+        targetDist = Math.max(rawDist + drawW * 0.14, palmWidthPx * (f.isThumb ? 0.42 : 0.46));
+      } else {
+        // Hovering fingers stay gracefully fanned in the non-crossing anatomical corridor
+        dirAngle = palmFwd + hoverDeltas[i];
+        targetDist = Math.max(rawDist, palmWidthPx * (f.isThumb ? 0.5 : 0.62));
+      }
+
+      const seatBack = palmLenPx * (f.isThumb ? 0.15 : 0.09);
+      drawTopDownFinger(
+        ctx,
+        img,
+        meta,
+        root,
+        dirAngle,
+        targetDist,
+        drawW,
+        seatBack,
+        f.pressBlend,
+        h.side,
+        isLH,
+      );
     }
   }
 
@@ -774,22 +1057,39 @@ export class RaccoonPainterlyLayer {
     isLight: boolean,
   ): void {
     const palmImg = this.getImg("/stage/hands_2d/hand_side_palm.webp");
-    const fImg = this.getImg(SIDE_FINGER_META.url);
-    const tImg = this.getImg(SIDE_THUMB_META.url);
+    const skinImg = this.getImg("/stage/hands_2d/hand_crayon_skin.webp");
 
-    const dx = h.midKnuckle.x - h.wrist.x;
-    const dy = h.midKnuckle.y - h.wrist.y;
-    const palmLenPx = Math.max(16, Math.hypot(dx, dy));
+    const rawDx = h.midKnuckle.x - h.wrist.x;
+    const rawDy = h.midKnuckle.y - h.wrist.y;
+    const palmLenPx = Math.max(16, Math.hypot(rawDx, rawDy));
+    // Subtle cushion wrist bounce on heavy chord strikes
+    const wristPt: Pt2 = {
+      x: h.wrist.x,
+      y: h.wrist.y + h.wristDrop * palmLenPx * 0.16,
+    };
+    const dx = h.midKnuckle.x - wristPt.x;
+    const dy = h.midKnuckle.y - wristPt.y;
+    const fwdSign = mirrorSide ? -1 : 1;
 
+    // Pass 1: ALL shadows on piano keys FIRST
     ctx.save();
-    ctx.globalAlpha = isLight ? 0.14 : 0.22;
-    ctx.fillStyle = "rgba(22, 16, 14, 0.85)";
+    const shG = ctx.createRadialGradient(
+      h.midKnuckle.x,
+      h.midKnuckle.y + palmLenPx * 0.42,
+      palmLenPx * 0.1,
+      h.midKnuckle.x,
+      h.midKnuckle.y + palmLenPx * 0.42,
+      palmLenPx * 0.78,
+    );
+    shG.addColorStop(0, `rgba(22, 16, 14, ${isLight ? 0.15 : 0.23})`);
+    shG.addColorStop(1, "rgba(22, 16, 14, 0)");
+    ctx.fillStyle = shG;
     ctx.beginPath();
     ctx.ellipse(
       h.midKnuckle.x,
-      h.midKnuckle.y + palmLenPx * 0.48,
-      palmLenPx * 0.72,
-      palmLenPx * 0.2,
+      h.midKnuckle.y + palmLenPx * 0.42,
+      palmLenPx * 0.78,
+      palmLenPx * 0.24,
       0,
       0,
       Math.PI * 2,
@@ -797,24 +1097,20 @@ export class RaccoonPainterlyLayer {
     ctx.fill();
     ctx.restore();
 
-    const order = mirrorSide ? [4, 3, 2, 1, 0] : [0, 1, 2, 3, 4];
-    for (let k = 0; k < 2; k++) {
-      const idx = order[k];
-      const f = h.fingers[idx];
-      const img = f.isThumb ? tImg : fImg;
-      if (!img) continue;
-      const meta = f.isThumb ? SIDE_THUMB_META : SIDE_FINGER_META;
-      const thick = Math.max(6, palmLenPx * (f.isThumb ? 0.34 : 0.25));
-      drawArticulatedFingerStrip(ctx, img, meta, f, thick, mirrorSide);
+    for (let i = 0; i < 5; i++) {
+      const f = h.fingers[i];
+      drawFingerKeyShadow(ctx, f.padTip, f.pressBlend, palmLenPx * 0.16, isLight);
     }
 
+    // Pass 2: Slender arched side-profile cuff & palm trimmed cleanly at the knuckle crest
     if (palmImg) {
       const spanU = SIDE_PALM_META.knuckleUV[0] - SIDE_PALM_META.wristUV[0];
       const drawW = palmLenPx / spanU;
-      const drawH = (drawW / SIDE_PALM_META.aspect) * 0.88;
-      const ang = mirrorSide ? Math.atan2(-dy, -dx) : Math.atan2(dy, dx);
+      const drawH = drawW / SIDE_PALM_META.aspect;
+      const rawAng = mirrorSide ? Math.atan2(-dy, -dx) : Math.atan2(dy, dx);
+      const ang = rawAng + (mirrorSide ? -0.055 : 0.055);
       ctx.save();
-      ctx.translate(h.wrist.x, h.wrist.y);
+      ctx.translate(wristPt.x, wristPt.y);
       ctx.rotate(ang);
       if (mirrorSide) ctx.scale(-1, 1);
       ctx.drawImage(
@@ -827,14 +1123,32 @@ export class RaccoonPainterlyLayer {
       ctx.restore();
     }
 
-    for (let k = 2; k < 5; k++) {
-      const idx = order[k];
+    // Pass 3: ALL 5 smooth unbroken curved wax-crayon fingers sorted strictly Far -> Near by depthZ
+    const order = [0, 1, 2, 3, 4].sort((a, b) => h.fingers[b].depthZ - h.fingers[a].depthZ);
+    const isLH = h.side === "LH";
+    const crestX = h.midKnuckle.x - fwdSign * palmLenPx * 0.14;
+    const minLenBySpec = [0.54, 0.72, 0.74, 0.69, 0.62];
+    const staggerBySpec = [0.13, -0.05, -0.03, 0.02, 0.07];
+    for (let rank = 0; rank < 5; rank++) {
+      const idx = order[rank];
       const f = h.fingers[idx];
-      const img = f.isThumb ? tImg : fImg;
-      if (!img) continue;
-      const meta = f.isThumb ? SIDE_THUMB_META : SIDE_FINGER_META;
-      const thick = Math.max(6, palmLenPx * (f.isThumb ? 0.34 : 0.25));
-      drawArticulatedFingerStrip(ctx, img, meta, f, thick, mirrorSide);
+      const specIdx = isLH ? 4 - idx : idx;
+      const staggerY = staggerBySpec[specIdx] * palmLenPx;
+      const root: Pt2 = {
+        x: f.knuckle.x * 0.35 + crestX * 0.65,
+        y: f.knuckle.y * 0.35 + (h.midKnuckle.y + staggerY) * 0.65,
+      };
+      drawCurvedCrayonFinger(
+        ctx,
+        skinImg,
+        root,
+        f,
+        palmLenPx,
+        minLenBySpec[specIdx],
+        mirrorSide,
+        rank,
+        (isLH ? 900 : 500) + idx * 37,
+      );
     }
   }
 
