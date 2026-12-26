@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from io import BytesIO
 from pathlib import Path
 
@@ -13,19 +14,52 @@ def _quantize_quarter(value: float, step: float = 0.25) -> float:
     return round(value / step) * step
 
 
+def _ceil_to_grid(value: float, step: float) -> float:
+    if step <= 0:
+        return max(0.0, value)
+    return math.ceil((max(0.0, value) - 1e-9) / step) * step
+
+
+def _pad_part_to_quarter(part, target_q: float, meas_q: float, min_quarter: float = 0.25) -> None:
+    """Pad a flat `music21.stream.Part` up to `target_q` with bar-aligned expressible rests."""
+    from music21 import note as m21_note
+
+    cur = _quantize_quarter(float(part.highestTime), min_quarter)
+    end = _quantize_quarter(target_q, min_quarter)
+    if end <= cur + 1e-6:
+        return
+
+    bars_done = math.floor((cur + 1e-9) / meas_q)
+    next_bar = (bars_done + 1) * meas_q
+    rem_in_bar = _quantize_quarter(next_bar - cur, min_quarter)
+    if 0.0 < rem_in_bar < meas_q - 1e-6:
+        step = _quantize_quarter(min(rem_in_bar, end - cur), min_quarter)
+        if step >= min_quarter - 1e-6:
+            part.insert(cur, m21_note.Rest(quarterLength=step))
+            cur = _quantize_quarter(cur + step, min_quarter)
+
+    while cur < end - 1e-6:
+        step = _quantize_quarter(min(meas_q, end - cur), min_quarter)
+        if step < min_quarter - 1e-6:
+            break
+        part.insert(cur, m21_note.Rest(quarterLength=step))
+        cur = _quantize_quarter(cur + step, min_quarter)
+
+
 def _populate_voice_notes(
     container,
     notes: list[NoteEvent],
     tempo_bpm: float,
     min_quarter: float = 0.25,
     stem_direction: str | None = None,
+    bar_quarter: float = 4.0,
 ) -> None:
     from music21 import chord as m21_chord
     from music21 import duration as m21_duration
     from music21 import note as m21_note
 
     if not notes:
-        container.append(m21_note.Rest(quarterLength=4.0))
+        container.append(m21_note.Rest(quarterLength=bar_quarter))
         return
 
     q_per_sec = max(20.0, tempo_bpm) / 60.0
@@ -34,7 +68,7 @@ def _populate_voice_notes(
     for cluster in clusters:
         q_start = max(0.0, _quantize_quarter(cluster[0].start * q_per_sec, min_quarter))
         raw_dur = max(n.duration for n in cluster) * q_per_sec
-        q_dur = max(min_quarter, _quantize_quarter(raw_dur, min_quarter))
+        q_dur = min(max(min_quarter, _quantize_quarter(raw_dur, min_quarter)), 16.0)
         pitches = sorted({int(n.pitch) for n in cluster})
         if quantized and abs(quantized[-1][0] - q_start) < 1e-6:
             prev_s, prev_d, prev_p = quantized[-1]
@@ -72,7 +106,7 @@ def _populate_hand_part(
         part.append(m21_note.Rest(quarterLength=bar_quarter))
         return
 
-    _populate_voice_notes(part, notes, tempo_bpm, min_quarter)
+    _populate_voice_notes(part, notes, tempo_bpm, min_quarter, bar_quarter=bar_quarter)
 
 
 def _pad_part_measures(part, target_measures: int, meas_q: float) -> None:
@@ -108,14 +142,18 @@ def _build_two_voice_measures(
     p2 = m21_stream.Part()
     p1.insert(0.0, m21_meter.TimeSignature(ts_str))
     p2.insert(0.0, m21_meter.TimeSignature(ts_str))
-    _populate_voice_notes(p1, vocal_notes, tempo_bpm, min_quarter, stem_direction="up")
-    _populate_voice_notes(p2, other_notes, tempo_bpm, min_quarter, stem_direction="down")
+    _populate_voice_notes(
+        p1, vocal_notes, tempo_bpm, min_quarter, stem_direction="up", bar_quarter=meas_q
+    )
+    _populate_voice_notes(
+        p2, other_notes, tempo_bpm, min_quarter, stem_direction="down", bar_quarter=meas_q
+    )
+    aligned_max_q = max(
+        _ceil_to_grid(max(max_q, float(p1.highestTime), float(p2.highestTime), meas_q), meas_q),
+        meas_q,
+    )
     for p_tmp in (p1, p2):
-        if float(p_tmp.highestTime) < max_q - 1e-6:
-            p_tmp.insert(
-                float(p_tmp.highestTime),
-                m21_note.Rest(quarterLength=max_q - float(p_tmp.highestTime)),
-            )
+        _pad_part_to_quarter(p_tmp, aligned_max_q, meas_q, min_quarter=min_quarter)
         p_tmp.makeMeasures(inPlace=True)
         p_tmp.makeTies(inPlace=True)
 
@@ -151,7 +189,6 @@ def _build_two_voice_measures(
 def arrangement_to_music21_score(arrangement: PianoArrangement):
     """Build a 2-staff Grand Staff `music21.stream.Score` from a `PianoArrangement`."""
     from music21 import clef, instrument, key, layout, metadata, meter, stream, tempo
-    from music21 import note as m21_note
 
     score = stream.Score()
     md = metadata.Metadata()
@@ -192,22 +229,28 @@ def arrangement_to_music21_score(arrangement: PianoArrangement):
     lh_part = stream.Part(id="LH")
     lh_part.partName = ""
 
+    min_q = 0.25 if abs(meas_q / 0.25 - round(meas_q / 0.25)) < 1e-6 else 0.125
+
     lh_part.insert(0.0, instrument.Piano())
     lh_part.insert(0.0, clef.BassClef())
     lh_part.insert(0.0, meter.TimeSignature(ts_str))
     lh_part.insert(0.0, key.Key(ks_obj.tonic.name, ks_obj.mode))
-    _populate_hand_part(lh_part, arrangement.lh_notes, arrangement.tempo_bpm, bar_quarter=meas_q)
+    _populate_hand_part(
+        lh_part, arrangement.lh_notes, arrangement.tempo_bpm, min_quarter=min_q, bar_quarter=meas_q
+    )
 
     if use_two_voice_rh:
         # Estimate combined duration across both RH voices and LH before building measures.
         q_per_sec = max(20.0, arrangement.tempo_bpm) / 60.0
-        rh_max_q = max((n.end * q_per_sec for n in arrangement.rh_notes), default=0.0)
-        max_q = max(rh_max_q, float(lh_part.highestTime), meas_q)
-        if float(lh_part.highestTime) < max_q - 1e-6:
-            lh_part.insert(
-                float(lh_part.highestTime),
-                m21_note.Rest(quarterLength=max_q - float(lh_part.highestTime)),
-            )
+        rh_max_q = max(
+            (_quantize_quarter(n.end * q_per_sec, min_q) for n in arrangement.rh_notes),
+            default=0.0,
+        )
+        target_q = max(
+            _ceil_to_grid(max(rh_max_q, float(lh_part.highestTime), meas_q), meas_q),
+            meas_q,
+        )
+        _pad_part_to_quarter(lh_part, target_q, meas_q, min_quarter=min_q)
         lh_part.makeMeasures(inPlace=True)
         lh_part.makeTies(inPlace=True)
         n_lh_meas = len(list(lh_part.getElementsByClass(stream.Measure)))
@@ -219,9 +262,16 @@ def arrangement_to_music21_score(arrangement: PianoArrangement):
             key.Key(ks_obj.tonic.name, ks_obj.mode),
             tempo.MetronomeMark(number=round(float(arrangement.tempo_bpm), 1)),
         ]
-        target_q = max(max_q, n_lh_meas * meas_q)
+        rh_target_q = max(target_q, n_lh_meas * meas_q)
         rh_measures = _build_two_voice_measures(
-            rh_vocal, rh_other, arrangement.tempo_bpm, ts_str, ks_obj, target_q, rh_header
+            rh_vocal,
+            rh_other,
+            arrangement.tempo_bpm,
+            ts_str,
+            ks_obj,
+            rh_target_q,
+            rh_header,
+            min_quarter=min_q,
         )
         for meas in rh_measures:
             rh_part.append(meas)
@@ -237,15 +287,20 @@ def arrangement_to_music21_score(arrangement: PianoArrangement):
         rh_part.insert(0.0, key.Key(ks_obj.tonic.name, ks_obj.mode))
         rh_part.insert(0.0, tempo.MetronomeMark(number=round(float(arrangement.tempo_bpm), 1)))
         _populate_hand_part(
-            rh_part, arrangement.rh_notes, arrangement.tempo_bpm, bar_quarter=meas_q
+            rh_part,
+            arrangement.rh_notes,
+            arrangement.tempo_bpm,
+            min_quarter=min_q,
+            bar_quarter=meas_q,
         )
-        max_q = max(float(rh_part.highestTime), float(lh_part.highestTime), meas_q)
+        target_q = max(
+            _ceil_to_grid(
+                max(float(rh_part.highestTime), float(lh_part.highestTime), meas_q), meas_q
+            ),
+            meas_q,
+        )
         for part in (rh_part, lh_part):
-            if float(part.highestTime) < max_q - 1e-6:
-                part.insert(
-                    float(part.highestTime),
-                    m21_note.Rest(quarterLength=max_q - float(part.highestTime)),
-                )
+            _pad_part_to_quarter(part, target_q, meas_q, min_quarter=min_q)
         rh_part.makeMeasures(inPlace=True)
         lh_part.makeMeasures(inPlace=True)
         rh_part.makeTies(inPlace=True)
@@ -263,6 +318,14 @@ def arrangement_to_music21_score(arrangement: PianoArrangement):
         0.0,
         layout.StaffGroup([rh_part, lh_part], name="Piano", abbreviation="Pno.", symbol="brace"),
     )
+
+    from music21 import duration as m21_duration
+
+    for el in score.recurse().notesAndRests:
+        if el.duration.type == "inexpressible":
+            snapped = max(min_q, _quantize_quarter(float(el.quarterLength), min_q))
+            el.duration = m21_duration.Duration(min(snapped, 16.0))
+
     return score
 
 

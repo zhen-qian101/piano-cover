@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, m } from "motion/react";
 import {
   ArrowDown,
@@ -29,8 +29,11 @@ import {
 } from "../lib/midi";
 import type { ThemeMode, Track, ViewMode } from "../types";
 import { AcousticStringsCanvas, type ActiveNoteInfo } from "./AcousticStringsCanvas";
-import { InteractivePianoRibbon } from "./InteractivePianoRibbon";
 import { MidiScrubber } from "./MidiScrubber";
+
+const DalmatianPianoStage = lazy(() =>
+  import("./DalmatianPianoStage").then((mod) => ({ default: mod.DalmatianPianoStage })),
+);
 
 interface EntryStageProps {
   track: Track;
@@ -87,7 +90,9 @@ export function EntryStage({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const isSeekingRef = useRef(false);
+  const scrubPreviewTimeRef = useRef(0);
   const activeNotesRef = useRef<Map<number, ActiveNoteInfo>>(new Map());
+  const prevModeRef = useRef<ViewMode>(mode);
 
   const [audioEl, setAudioEl] = useState<HTMLAudioElement | null>(null);
   const [pageIndex, setPageIndex] = useState(0);
@@ -220,12 +225,18 @@ export function EntryStage({
     setRightLoaded(false);
   }, [rightSvgUrl]);
 
-  // Pause both players when switching view modes.
+  // Pause only when crossing between Video and shared Audio modes (Recital <-> Score keeps audio alive!).
   useEffect(() => {
-    videoRef.current?.pause();
-    audioRef.current?.pause();
-    setIsAudioPlaying(false);
-    setIsVideoPlaying(false);
+    const prev = prevModeRef.current;
+    prevModeRef.current = mode;
+    if (prev === mode) return;
+    if (mode === "video") {
+      audioRef.current?.pause();
+      setIsAudioPlaying(false);
+    } else if (prev === "video") {
+      videoRef.current?.pause();
+      setIsVideoPlaying(false);
+    }
   }, [mode]);
 
   // 60fps MIDI-to-keyboard sync loop strictly while audio or video is actively playing.
@@ -265,10 +276,10 @@ export function EntryStage({
     return () => window.cancelAnimationFrame(rafId);
   }, [isAnyPlaying, isAudioPlaying, parsedMidi]);
 
-  // Spacebar play/pause + ArrowLeft/ArrowRight score page turns in Audio & Score mode.
+  // Spacebar play/pause in Recital & Score modes + ArrowLeft/ArrowRight score page turns in Score mode.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (dialogOpen || mode !== "audio") return;
+      if (dialogOpen || mode === "video") return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
       if (
@@ -293,11 +304,11 @@ export function EntryStage({
         } else {
           a.pause();
         }
-      } else if (event.code === "ArrowLeft" && svgPages.length > 1) {
+      } else if (mode === "audio" && event.code === "ArrowLeft" && svgPages.length > 1) {
         event.preventDefault();
         const step = isSpreadMode ? 2 : 1;
         setPageIndex((p) => Math.max(0, p - step));
-      } else if (event.code === "ArrowRight" && svgPages.length > 1) {
+      } else if (mode === "audio" && event.code === "ArrowRight" && svgPages.length > 1) {
         event.preventDefault();
         const step = isSpreadMode ? 2 : 1;
         setPageIndex((p) => {
@@ -310,7 +321,7 @@ export function EntryStage({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [dialogOpen, mode, audioUrl, svgPages.length, isSpreadMode]);
 
-  const toggleAudio = () => {
+  const toggleAudio = useCallback(() => {
     const a = audioRef.current;
     if (!a || !audioUrl) return;
     if (a.paused) {
@@ -318,7 +329,12 @@ export function EntryStage({
     } else {
       a.pause();
     }
-  };
+  }, [audioUrl]);
+
+  const getPlaybackTime = useCallback(() => {
+    if (isSeekingRef.current) return scrubPreviewTimeRef.current;
+    return audioRef.current?.currentTime ?? 0;
+  }, []);
 
   const toggleMute = () => {
     const a = audioRef.current;
@@ -342,9 +358,11 @@ export function EntryStage({
 
   const handleScrubStart = () => {
     isSeekingRef.current = true;
+    scrubPreviewTimeRef.current = audioRef.current?.currentTime ?? currentTime;
   };
 
   const handleScrubPreview = (timeSec: number) => {
+    scrubPreviewTimeRef.current = timeSec;
     setCurrentTime(timeSec);
   };
 
@@ -352,9 +370,14 @@ export function EntryStage({
     const a = audioRef.current;
     if (a && Number.isFinite(timeSec)) {
       const maxT = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : activeDuration;
-      a.currentTime = Math.min(maxT || timeSec, Math.max(0, timeSec));
+      const clamped = Math.min(maxT || timeSec, Math.max(0, timeSec));
+      a.currentTime = clamped;
+      scrubPreviewTimeRef.current = clamped;
+      setCurrentTime(clamped);
+    } else {
+      scrubPreviewTimeRef.current = timeSec;
+      setCurrentTime(timeSec);
     }
-    setCurrentTime(timeSec);
     isSeekingRef.current = false;
   };
 
@@ -392,10 +415,10 @@ export function EntryStage({
       <button
         type="button"
         className="mode-btn"
-        aria-pressed={mode === "video"}
-        onClick={() => onModeChange("video")}
+        aria-pressed={mode === "recital"}
+        onClick={() => onModeChange("recital")}
       >
-        {mode === "video" ? (
+        {mode === "recital" ? (
           <m.span
             layoutId={`${idPrefix}-mode-pill`}
             className="mode-pill-bg"
@@ -403,7 +426,7 @@ export function EntryStage({
             aria-hidden="true"
           />
         ) : null}
-        <span className="mode-btn-label">Video</span>
+        <span className="mode-btn-label">Dalmatian</span>
       </button>
       <button
         type="button"
@@ -419,7 +442,70 @@ export function EntryStage({
             aria-hidden="true"
           />
         ) : null}
-        <span className="mode-btn-label">Audio &amp; Score</span>
+        <span className="mode-btn-label">Score</span>
+      </button>
+      <button
+        type="button"
+        className="mode-btn"
+        aria-pressed={mode === "video"}
+        onClick={() => onModeChange("video")}
+      >
+        {mode === "video" ? (
+          <m.span
+            layoutId={`${idPrefix}-mode-pill`}
+            className="mode-pill-bg"
+            transition={{ type: "spring", stiffness: 440, damping: 36, mass: 0.75 }}
+            aria-hidden="true"
+          />
+        ) : null}
+        <span className="mode-btn-label">Video</span>
+      </button>
+    </div>
+  );
+
+  const renderAudioConsole = () => (
+    <div className="audio-console">
+      <button
+        type="button"
+        className="play-btn"
+        disabled={!audioUrl}
+        aria-label={isAudioPlaying ? "Pause audio" : "Play audio"}
+        onClick={toggleAudio}
+      >
+        {isAudioPlaying ? (
+          <Pause size={14} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />
+        ) : (
+          <Play size={14} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />
+        )}
+      </button>
+
+      <MidiScrubber
+        density={densityProfile}
+        currentTime={currentTime}
+        duration={activeDuration}
+        disabled={!audioUrl}
+        onScrubStart={handleScrubStart}
+        onScrubPreview={handleScrubPreview}
+        onScrubCommit={handleScrubCommit}
+      />
+
+      <div className="timecode">
+        <strong>{formatTime(currentTime)}</strong>
+        <span className="timecode-sep">/</span>
+        <span>{formatTime(activeDuration)}</span>
+      </div>
+
+      <button
+        type="button"
+        className="mute-btn"
+        aria-label={isMuted ? "Unmute audio" : "Mute audio"}
+        onClick={toggleMute}
+      >
+        {isMuted ? (
+          <VolumeX size={15} strokeWidth={1.5} aria-hidden="true" />
+        ) : (
+          <Volume2 size={15} strokeWidth={1.5} aria-hidden="true" />
+        )}
       </button>
     </div>
   );
@@ -608,6 +694,59 @@ export function EntryStage({
             </div>
           ) : null}
 
+          {/* Shared <audio> element stays mounted across Dalmatian & Score modes for seamless playback */}
+          <audio
+            ref={(node) => {
+              audioRef.current = node;
+              setAudioEl((prev) => (prev === node ? prev : node));
+            }}
+            preload="metadata"
+            src={audioUrl || undefined}
+            onLoadedMetadata={(e) => {
+              const d = e.currentTarget.duration;
+              if (Number.isFinite(d) && d > 0) setDuration(d);
+            }}
+            onTimeUpdate={(e) => {
+              if (!isSeekingRef.current) setCurrentTime(e.currentTarget.currentTime || 0);
+            }}
+            onPlay={() => {
+              videoRef.current?.pause();
+              setIsVideoPlaying(false);
+              setIsAudioPlaying(true);
+            }}
+            onPause={() => setIsAudioPlaying(false)}
+            onEnded={() => {
+              setIsAudioPlaying(false);
+              setCurrentTime(activeDuration);
+            }}
+          />
+
+          {/* Dalmatian 3D Concert Recital mode (default) */}
+          <div className="recital-panel" hidden={mode !== "recital"}>
+            {mode === "recital" ? (
+              <Suspense
+                fallback={
+                  <div className="dalmatian-stage dalmatian-loading" aria-busy="true">
+                    <span className="eyebrow">Preparing 3D Concert Grand Stage…</span>
+                  </div>
+                }
+              >
+                <DalmatianPianoStage
+                  parsedMidi={parsedMidi}
+                  getPlaybackTime={getPlaybackTime}
+                  isPlaying={isAudioPlaying}
+                  hasAudio={Boolean(audioUrl)}
+                  tempoBpm={clampedBpm}
+                  theme={theme}
+                  focusMode={focusMode}
+                  onTogglePlay={toggleAudio}
+                />
+              </Suspense>
+            ) : null}
+
+            <div className="recital-console-wrap">{renderAudioConsole()}</div>
+          </div>
+
           {/* Video mode */}
           <div className="video-stage" hidden={mode !== "video"}>
             <div className="media-frame video-frame">
@@ -632,47 +771,21 @@ export function EntryStage({
             <div className="video-caption-bar">
               <span className="video-caption-left">
                 {isVideoPlaying
-                  ? "LIVE SYNC · FALLING-NOTES THEATER + 88-KEY RIBBON"
+                  ? "LIVE SYNC · FALLING-NOTES THEATER"
                   : "FALLING-NOTES PERFORMANCE · 16:9 HIGH-CONTRAST RENDER"}
               </span>
               <button
                 type="button"
                 className="video-switch-hint"
-                onClick={() => onModeChange("audio")}
+                onClick={() => onModeChange("recital")}
               >
-                Open Acoustic Strings &amp; Grand Staff Score →
+                Watch Dalmatian 3D Recital →
               </button>
             </div>
           </div>
 
           {/* Audio & Score mode */}
           <div className="audio-panel" hidden={mode !== "audio"}>
-            <audio
-              ref={(node) => {
-                audioRef.current = node;
-                setAudioEl((prev) => (prev === node ? prev : node));
-              }}
-              preload="metadata"
-              src={audioUrl || undefined}
-              onLoadedMetadata={(e) => {
-                const d = e.currentTarget.duration;
-                if (Number.isFinite(d) && d > 0) setDuration(d);
-              }}
-              onTimeUpdate={(e) => {
-                if (!isSeekingRef.current) setCurrentTime(e.currentTarget.currentTime || 0);
-              }}
-              onPlay={() => {
-                videoRef.current?.pause();
-                setIsVideoPlaying(false);
-                setIsAudioPlaying(true);
-              }}
-              onPause={() => setIsAudioPlaying(false)}
-              onEnded={() => {
-                setIsAudioPlaying(false);
-                setCurrentTime(activeDuration);
-              }}
-            />
-
             {/* 1. Acoustic Strings Canvas (5-wire Web Audio / pointer resonance) */}
             <AcousticStringsCanvas
               audioEl={audioEl}
@@ -683,50 +796,7 @@ export function EntryStage({
             />
 
             {/* 2. Architectural Transport Console + MIDI Note-Density Scrubber */}
-            <div className="audio-console">
-              <button
-                type="button"
-                className="play-btn"
-                disabled={!audioUrl}
-                aria-label={isAudioPlaying ? "Pause audio" : "Play audio"}
-                onClick={toggleAudio}
-              >
-                {isAudioPlaying ? (
-                  <Pause size={14} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />
-                ) : (
-                  <Play size={14} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />
-                )}
-              </button>
-
-              <MidiScrubber
-                density={densityProfile}
-                currentTime={currentTime}
-                duration={activeDuration}
-                disabled={!audioUrl}
-                onScrubStart={handleScrubStart}
-                onScrubPreview={handleScrubPreview}
-                onScrubCommit={handleScrubCommit}
-              />
-
-              <div className="timecode">
-                <strong>{formatTime(currentTime)}</strong>
-                <span className="timecode-sep">/</span>
-                <span>{formatTime(activeDuration)}</span>
-              </div>
-
-              <button
-                type="button"
-                className="mute-btn"
-                aria-label={isMuted ? "Unmute audio" : "Mute audio"}
-                onClick={toggleMute}
-              >
-                {isMuted ? (
-                  <VolumeX size={15} strokeWidth={1.5} aria-hidden="true" />
-                ) : (
-                  <Volume2 size={15} strokeWidth={1.5} aria-hidden="true" />
-                )}
-              </button>
-            </div>
+            {renderAudioConsole()}
 
             {/* 3. Open-Book Concert Score Spread */}
             <div className="score-frame">
@@ -858,14 +928,6 @@ export function EntryStage({
           </div>
         </section>
       </div>
-
-      {/* Full-Bleed Edge-to-Edge Interactive 88-Key Monochrome Grand Piano Ribbon */}
-      <InteractivePianoRibbon
-        activePlaybackNotes={activePlaybackNotes}
-        isPlaybackActive={isAnyPlaying}
-        dialogOpen={dialogOpen}
-        midiNoteCount={parsedMidi?.notes.length ?? 0}
-      />
     </article>
   );
 }

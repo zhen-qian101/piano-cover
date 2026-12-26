@@ -200,6 +200,70 @@ def test_sheet_handles_malformed_signatures_and_matches_measure_counts() -> None
     assert len(rh_meas) == len(lh_meas) >= 2
 
 
+def test_sheet_two_voice_unquantized_rh_tail_exports_musicxml_and_pdf(tmp_path: Path) -> None:
+    from music21 import stream as m21_stream
+
+    from piano_cover.render.sheet import arrangement_to_music21_score
+
+    cases = [
+        ("bpm_76_9_4_4", 76.9, "4/4", 99.8983, 100.2246),
+        ("bpm_65_2_4_4", 65.2, "4/4", 98.1234, 102.8457),
+        ("long_lh_tail", 76.9, "4/4", 1.0, 60.2246),
+        ("meter_3_4", 76.9, "3/4", 10.37, 14.91),
+        ("meter_6_8", 65.2, "6/8", 8.13, 12.67),
+    ]
+    for name, bpm, ts, lh_end, rh_end in cases:
+        arr = PianoArrangement(
+            tempo_bpm=bpm,
+            time_signature=ts,
+            key_signature="D",
+            rh_notes=[
+                NoteEvent(
+                    pitch=74, start=0.35, end=1.2, velocity=94, hand="RH", voice="vocal_lead"
+                ),
+                NoteEvent(
+                    pitch=66, start=0.35, end=1.0, velocity=62, hand="RH", voice="rh_harmony"
+                ),
+                NoteEvent(
+                    pitch=76,
+                    start=rh_end - 0.85,
+                    end=rh_end,
+                    velocity=96,
+                    hand="RH",
+                    voice="vocal_lead",
+                ),
+            ],
+            lh_notes=[
+                NoteEvent(pitch=50, start=0.35, end=min(lh_end, 1.0), velocity=60, hand="LH"),
+                NoteEvent(
+                    pitch=38,
+                    start=max(0.35, lh_end - 0.6),
+                    end=lh_end,
+                    velocity=62,
+                    hand="LH",
+                ),
+            ],
+        )
+        score = arrangement_to_music21_score(arr)
+        parts = list(score.parts)
+        assert len(parts) == 2
+        rh_meas = list(parts[0].getElementsByClass(m21_stream.Measure))
+        lh_meas = list(parts[1].getElementsByClass(m21_stream.Measure))
+        assert len(rh_meas) == len(lh_meas) >= 1
+        assert all(el.duration.type != "inexpressible" for el in score.recurse().notesAndRests)
+
+        xml_path, svg_paths, pdf_path = render_sheet_music(
+            arr, output_dir=tmp_path / name, stem=name, render_svg=True, render_pdf=True
+        )
+        assert xml_path.exists() and "<score-partwise" in xml_path.read_text(encoding="utf-8")
+        assert len(svg_paths) >= 1 and all(
+            "<svg" in p.read_text(encoding="utf-8") for p in svg_paths
+        )
+        assert (
+            pdf_path is not None and pdf_path.exists() and pdf_path.read_bytes().startswith(b"%PDF")
+        )
+
+
 def test_gpu_video_bitrate_budget_fits_r2_cap() -> None:
     from piano_cover.render.gpu_video import _compute_video_bitrate_budget
 

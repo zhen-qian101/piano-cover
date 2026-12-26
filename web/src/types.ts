@@ -20,7 +20,7 @@ export interface Track {
   description: string;
 }
 
-export type ViewMode = "video" | "audio";
+export type ViewMode = "recital" | "video" | "audio";
 export type ThemeMode = "light" | "dark";
 
 export type RequestStatus =

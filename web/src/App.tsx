@@ -39,7 +39,7 @@ export function App() {
   const [tracks, setTracks] = useState<Track[]>([]);
   const [tracksState, setTracksState] = useState<"loading" | "ready" | "error">("loading");
   const [activeTrackId, setActiveTrackId] = useState<string>("");
-  const [mode, setMode] = useState<ViewMode>("video");
+  const [mode, setMode] = useState<ViewMode>("recital");
   const [focusMode, setFocusMode] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
 
@@ -112,8 +112,6 @@ export function App() {
       }
 
       if (event.code !== "KeyF") return;
-      // Do not hijack `F` when computer-keyboard piano play mode is explicitly active.
-      if (document.querySelector('[data-piano-qwerty="true"]')) return;
 
       const target = event.target as HTMLElement | null;
       if (

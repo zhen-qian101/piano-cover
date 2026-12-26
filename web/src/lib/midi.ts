@@ -12,9 +12,22 @@ export interface MidiNote {
   hand: "RH" | "LH";
 }
 
+export interface MidiPedalInterval {
+  start: number;
+  end: number;
+  value: number;
+}
+
 export interface ParsedMidi {
   notes: MidiNote[];
   durationSec: number;
+  sustainIntervals: MidiPedalInterval[];
+}
+
+interface RawPedalInterval {
+  startTick: number;
+  endTick: number;
+  value: number;
 }
 
 interface RawTrackNote {
@@ -27,6 +40,7 @@ interface RawTrackNote {
 interface ParsedTrack {
   name: string;
   notes: RawTrackNote[];
+  sustain: RawPedalInterval[];
 }
 
 interface TempoEvent {
@@ -230,7 +244,9 @@ function parseTrackChunk(
   let runningStatus = 0;
   let trackName = "";
   const notes: RawTrackNote[] = [];
+  const sustain: RawPedalInterval[] = [];
   const activeNotes = new Map<number, Array<{ startTick: number; velocity: number }>>();
+  const activeSustainByChannel = new Map<number, { startTick: number; value: number }>();
 
   while (pos < end) {
     const delta = readVlq(bytes, pos, end);
@@ -343,6 +359,27 @@ function parseTrackChunk(
           velocity: started.velocity,
         });
       }
+    } else if (eventType === 0xb0 && data1 === 64) {
+      if (data2 >= 64) {
+        if (!activeSustainByChannel.has(channel)) {
+          activeSustainByChannel.set(channel, { startTick: tick, value: data2 });
+        } else {
+          const cur = activeSustainByChannel.get(channel)!;
+          if (data2 > cur.value) cur.value = data2;
+        }
+      } else {
+        const open = activeSustainByChannel.get(channel);
+        if (open) {
+          activeSustainByChannel.delete(channel);
+          if (tick > open.startTick) {
+            sustain.push({
+              startTick: open.startTick,
+              endTick: tick,
+              value: open.value,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -359,7 +396,17 @@ function parseTrackChunk(
     }
   }
 
-  return { name: trackName, notes };
+  for (const open of activeSustainByChannel.values()) {
+    if (tick > open.startTick) {
+      sustain.push({
+        startTick: open.startTick,
+        endTick: tick,
+        value: open.value,
+      });
+    }
+  }
+
+  return { name: trackName, notes, sustain };
 }
 
 function inferTrackHand(
@@ -385,18 +432,18 @@ function clampVelocity(velocity: number): number {
  */
 export function parseMidiArrayBuffer(buffer: ArrayBuffer): ParsedMidi {
   if (!buffer || buffer.byteLength < 14) {
-    return { notes: [], durationSec: 0 };
+    return { notes: [], durationSec: 0, sustainIntervals: [] };
   }
 
   const bytes = new Uint8Array(buffer);
   const headerOffset = findHeaderOffset(bytes);
   if (headerOffset < 0 || headerOffset + 14 > bytes.length) {
-    return { notes: [], durationSec: 0 };
+    return { notes: [], durationSec: 0, sustainIntervals: [] };
   }
 
   const headerLength = readUint32BE(bytes, headerOffset + 4);
   if (headerLength < 6) {
-    return { notes: [], durationSec: 0 };
+    return { notes: [], durationSec: 0, sustainIntervals: [] };
   }
 
   // Bytes [8..10): format, [10..12): track count, [12..14): division
@@ -437,7 +484,7 @@ export function parseMidiArrayBuffer(buffer: ArrayBuffer): ParsedMidi {
 
   const noteBearingTracks = parsedTracks.filter((t) => t.notes.length > 0);
   if (noteBearingTracks.length === 0) {
-    return { notes: [], durationSec: 0 };
+    return { notes: [], durationSec: 0, sustainIntervals: [] };
   }
 
   const tickToSec = createTickToSeconds(division, tempoEvents);
@@ -477,7 +524,30 @@ export function parseMidiArrayBuffer(buffer: ArrayBuffer): ParsedMidi {
 
   notes.sort((a, b) => a.start - b.start || a.pitch - b.pitch || a.track - b.track);
 
-  return { notes, durationSec };
+  const rawSustainSec: MidiPedalInterval[] = [];
+  for (const track of parsedTracks) {
+    for (const iv of track.sustain) {
+      const start = tickToSec(iv.startTick);
+      const end = tickToSec(iv.endTick);
+      if (end > start + 0.01) {
+        rawSustainSec.push({ start, end, value: clampVelocity(iv.value) });
+      }
+    }
+  }
+  rawSustainSec.sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const sustainIntervals: MidiPedalInterval[] = [];
+  for (const iv of rawSustainSec) {
+    const prev = sustainIntervals[sustainIntervals.length - 1];
+    if (prev && iv.start <= prev.end + 0.02) {
+      if (iv.end > prev.end) prev.end = iv.end;
+      if (iv.value > prev.value) prev.value = iv.value;
+    } else {
+      sustainIntervals.push({ start: iv.start, end: iv.end, value: iv.value });
+    }
+  }
+
+  return { notes, durationSec, sustainIntervals };
 }
 
 /**
@@ -737,4 +807,38 @@ export async function fetchAndParseMidi(
   }
 
   return waitWithSignal(pending, signal);
+}
+
+const NOTE_NAMES = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"] as const;
+
+export function formatMidiPitch(midi: number): string {
+  const pc = ((Math.round(midi) % 12) + 12) % 12;
+  const oct = Math.floor(Math.round(midi) / 12) - 1;
+  return `${NOTE_NAMES[pc]}${oct}`;
+}
+
+/**
+ * Binary-search whether the sustain pedal (CC64) is depressed at `timeSec`.
+ */
+export function isSustainActiveAtTime(
+  intervals: readonly MidiPedalInterval[],
+  timeSec: number,
+): boolean {
+  if (intervals.length === 0 || !Number.isFinite(timeSec) || timeSec < 0) {
+    return false;
+  }
+  let lo = 0;
+  let hi = intervals.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const iv = intervals[mid];
+    if (timeSec < iv.start) {
+      hi = mid - 1;
+    } else if (timeSec >= iv.end) {
+      lo = mid + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
 }
