@@ -62,7 +62,7 @@ interface ArmRig {
   palmGroup: THREE.Group;
   palmMesh: THREE.Mesh;
   knuckleMounds: THREE.Mesh[];
-  thumbBridge: THREE.Mesh;
+  thenarPad: THREE.Mesh;
   fingers: FingerRig[];
 }
 
@@ -682,8 +682,8 @@ function solveRigidTwoBoneIK(
 function placeSleeveMesh(mesh: THREE.Mesh, a: THREE.Vector3, b: THREE.Vector3): void {
   const len = a.distanceTo(b);
   if (len < 1e-4) return;
-  _tmpMid.addVectors(a, b).multiplyScalar(0.5);
   _tmpDir.subVectors(b, a).multiplyScalar(1.0 / len);
+  _tmpMid.addVectors(a, b).multiplyScalar(0.5);
   _tmpQuat.setFromUnitVectors(_upY, _tmpDir);
   mesh.position.copy(_tmpMid);
   mesh.quaternion.copy(_tmpQuat);
@@ -1610,10 +1610,14 @@ export class RaccoonPianoScene {
         knuckleMounds.push(kn);
       }
 
-      // Seamless thumb metacarpal thenar bridge connecting wrist edge straight to thumb MCP
-      const thumbBridge = new THREE.Mesh(createHumanPhalanxGeometry(1.0, 0.44, 0.36, false), skinMat);
-      thumbBridge.castShadow = true;
-      this.scene.add(thumbBridge);
+      // Subtle local thumb-base thenar cushion tucked smoothly inside palm on thumb side
+      const thumbSign = side === "RH" ? -1 : 1;
+      const thenarPad = new THREE.Mesh(new THREE.SphereGeometry(0.95, 16, 12), skinMat);
+      thenarPad.position.set(thumbSign * 1.02, -0.1, -0.02);
+      thenarPad.scale.set(0.85, 0.45, 0.95);
+      thenarPad.castShadow = true;
+      thenarPad.receiveShadow = true;
+      palmGroup.add(thenarPad);
       this.scene.add(palmGroup);
 
       // 5 slender articulated human pianist digits (`MCP->PIP->DIP->Tip` + neat glossy nails!)
@@ -1711,7 +1715,7 @@ export class RaccoonPianoScene {
         palmGroup,
         palmMesh,
         knuckleMounds,
-        thumbBridge,
+        thenarPad,
         fingers,
       };
     };
@@ -1934,29 +1938,16 @@ export class RaccoonPianoScene {
     arm.wristCuff.position.copy(this._targetWorld);
     arm.wristCuff.lookAt(this._jointWorld);
 
-    // Scale human palm width organically with knuckleSpread so fingers NEVER float detached!
+    // Scale human palm width organically with knuckleSpread so fingers stay seamlessly attached
+    const thumbSign = arm.side === "RH" ? -1 : 1;
     arm.palmGroup.position.copy(this._palmPos);
     arm.palmGroup.rotation.set(pose.palmPitch, 0, pose.palmRoll);
     arm.palmMesh.scale.set(0.96 + (pose.knuckleSpread - 1.0) * 0.88, 1.0, 1.0);
+    arm.thenarPad.position.x = thumbSign * (0.98 + (pose.knuckleSpread - 1.0) * 0.55);
     for (let i = 0; i < 5; i++) {
       arm.knuckleMounds[i].position.x = arm.fingers[i].knuckleLocal.x * pose.knuckleSpread;
     }
     arm.palmGroup.updateMatrixWorld(true);
-
-    // Connect thumb metacarpal bridge seamlessly from palm wrist-side to live thumb MCP!
-    const thumbIdx = arm.side === "RH" ? 0 : 4;
-    const thumbRig = arm.fingers[thumbIdx];
-    _tmpMid
-      .set(sign * 0.58, -0.1, 0.72)
-      .applyMatrix4(arm.palmGroup.matrixWorld);
-    this._knuckleWorld
-      .set(
-        thumbRig.knuckleLocal.x * pose.knuckleSpread,
-        thumbRig.knuckleLocal.y,
-        thumbRig.knuckleLocal.z,
-      )
-      .applyMatrix4(arm.palmGroup.matrixWorld);
-    placeSleeveMesh(arm.thumbBridge, _tmpMid, this._knuckleWorld);
 
     // 5 strictly rigid articulated human pianist digits (zero gap, zero stretch, forward arch!)
     for (let i = 0; i < 5; i++) {
