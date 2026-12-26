@@ -1,13 +1,21 @@
 /**
- * Real-time Three.js 3D WebGL scene featuring a charming stylized raccoon in a
- * tailored tuxedo performing on an 88-key Concert Grand Piano.
+ * Real-time Three.js 3D WebGL scene featuring a plush, vertex-sculpted stylized
+ * raccoon in a tailored tuxedo playing an 88-key Concert Grand Piano with
+ * slender articulated 3-phalanx human pianist hands and physical 4-phase
+ * key-pressing animation.
  *
- * All 88 keys, all 10 articulated rigid-bone raccoon fingers (with plush furry
- * pads & curved ivory claws), and `pianoFingering.ts` share the exact same
- * geometry single source of truth — zero rubber stretching, zero key drift.
+ * Upgraded visuals:
+ * - Studio IBL via `RoomEnvironment` + `PMREMGenerator`
+ * - `MeshPhysicalMaterial` velvet fur sheen, lacquered grand piano clearcoat,
+ *   glossy eyes/nose, and translucent rose-ivory fingernails
+ * - Single continuous vertex-sculpted raccoon head mesh + cupped 3D shell ears
+ *   + curved-ribbon silk bow-tie (zero primitive sphere/cone seams)
+ * - Exact zero-stretch 3-phalanx human hand IK (`MCP -> PIP -> DIP -> Tip`)
+ *   sharing `FINGER_SPECS_BY_HAND` & `computeDistalAndDip` with `pianoFingering.ts`
  */
 
 import * as THREE from "three";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import {
   KEYBOARD_HALF_WIDTH,
   KEY_BACK_Z,
@@ -16,6 +24,7 @@ import {
 } from "./pianoGeometry";
 import {
   FINGER_SPECS_BY_HAND,
+  computeDistalAndDip,
   type FingerGeomSpec,
   type HandSide,
   type PianistFrame,
@@ -38,6 +47,8 @@ interface FingerRig {
   knuckleLocal: THREE.Vector3;
   proximal: THREE.Mesh;
   pipJoint: THREE.Mesh;
+  middle: THREE.Mesh | null; // null for 2-phalanx thumb
+  dipJoint: THREE.Mesh | null;
   distalGroup: THREE.Group;
 }
 
@@ -49,6 +60,9 @@ interface ArmRig {
   forearm: THREE.Mesh;
   wristCuff: THREE.Group;
   palmGroup: THREE.Group;
+  palmMesh: THREE.Mesh;
+  knuckleMounds: THREE.Mesh[];
+  thumbBridge: THREE.Mesh;
   fingers: FingerRig[];
 }
 
@@ -58,8 +72,8 @@ interface KeyVisual {
   mesh: THREE.Mesh;
   material: THREE.MeshStandardMaterial;
   baseColor: THREE.Color;
-  ring: THREE.Mesh;
-  ringMat: THREE.MeshBasicMaterial;
+  glow: THREE.Mesh;
+  glowMat: THREE.MeshBasicMaterial;
 }
 
 function makeSeededRng(seed: number): () => number {
@@ -89,7 +103,7 @@ function addFurStrokes(
     const len = 4 + rng() * maxLen;
     const ang = -0.35 + rng() * 0.7 + Math.PI * 0.5;
     ctx.strokeStyle = colors[Math.floor(rng() * colors.length)];
-    ctx.lineWidth = 0.9 + rng() * 1.4;
+    ctx.lineWidth = 0.8 + rng() * 1.3;
     ctx.beginPath();
     ctx.moveTo(x, y);
     ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
@@ -98,10 +112,104 @@ function addFurStrokes(
   ctx.restore();
 }
 
+function gauss(d2: number, sigma: number): number {
+  return Math.exp(-d2 / (2 * sigma * sigma));
+}
+
 /**
- * SphereGeometry with `rotation.y = +PI/2` places u = 0.5 dead-center on `-Z`
- * (front face toward the piano) and hides the UV seam at `+Z` (back of head).
+ * Single continuous vertex-sculpted plush raccoon head facing `-Z`,
+ * with UV seam hidden cleanly at `+Z` (`u = 0.5` dead-center on `-Z`).
  */
+function createSculptedRaccoonHeadGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.SphereGeometry(3.38, 48, 36);
+  // Rotate first so u=0.5 faces -Z while keeping UV coordinates intact
+  geo.rotateY(Math.PI / 2);
+
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    let z = pos.getZ(i);
+
+    // Base adorable wide rounded silhouette
+    x *= 1.15;
+    y *= 0.94;
+    z *= 0.96;
+
+    // Gentle plush heart-shaped lower cheek fullness (no stuck-on balls!)
+    const cheekDistL = (x + 2.55) ** 2 + (y + 0.95) ** 2 + (z + 1.0) ** 2;
+    const cheekDistR = (x - 2.55) ** 2 + (y + 0.95) ** 2 + (z + 1.0) ** 2;
+    const cL = gauss(cheekDistL, 1.55);
+    const cR = gauss(cheekDistR, 1.55);
+    x += (cR - cL) * 0.72;
+    y -= (cL + cR) * 0.24;
+    z -= (cL + cR) * 0.28;
+
+    // Soft forehead dome above brow
+    const dome = gauss(x * x + (y - 2.05) ** 2 + (z + 1.65) ** 2, 1.9);
+    y += dome * 0.25;
+    z -= dome * 0.14;
+
+    // Gentle brow sockets so large sparkling eyes nestle warmly inside the mask
+    const eyeSockL = gauss((x + 1.48) ** 2 + (y - 0.36) ** 2 + (z + 2.85) ** 2, 0.85);
+    const eyeSockR = gauss((x - 1.48) ** 2 + (y - 0.36) ** 2 + (z + 2.85) ** 2, 0.85);
+    z += (eyeSockL + eyeSockR) * 0.26;
+
+    // Seamless cute short upturned raccoon snout emerging organically from lower front face
+    const snoutW = gauss(x * x * 1.1 + (y + 0.82) ** 2 * 1.45 + (z + 2.95) ** 2 * 0.7, 1.32);
+    z -= snoutW * 1.36;
+    y += snoutW * 0.22; // slight adorable button-upturn
+
+    // Soft rounded upper-lip muzzle puffs flanking nose
+    const puffL = gauss((x + 0.56) ** 2 + (y + 1.05) ** 2 + (z + 3.85) ** 2, 0.65);
+    const puffR = gauss((x - 0.56) ** 2 + (y + 1.05) ** 2 + (z + 3.85) ** 2, 0.65);
+    z -= (puffL + puffR) * 0.22;
+    y -= (puffL + puffR) * 0.06;
+
+    // Taper chin gently back so profile reads delicate and cuddly
+    const chinTaper = gauss(x * x * 0.8 + (y + 2.45) ** 2 + (z + 1.8) ** 2, 1.4);
+    z += chinTaper * 0.28;
+    y += chinTaper * 0.18;
+
+    pos.setXYZ(i, x, y, z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Smooth cupped 3D raccoon shell ear (concave front `-Z`, plush convex back `+Z`). */
+function createCuppedEarGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.SphereGeometry(1.38, 22, 16);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    let z = pos.getZ(i);
+
+    // Tall rounded-triangle teardrop silhouette
+    y = (y + 1.15) * 1.06 - 0.6;
+    const hNorm = Math.max(0, Math.min(1, (y + 0.8) / 2.9));
+    const widthScale = 1.06 - Math.pow(hNorm, 1.35) * 0.52;
+    x *= widthScale;
+    z *= 0.34 * (1.0 - hNorm * 0.25);
+
+    // Scoop front (-Z) slightly concave while curving rim forward
+    const edgeDist = Math.min(1, (Math.abs(x) / Math.max(0.2, widthScale * 1.3)) ** 2 + (hNorm - 0.42) ** 2 * 1.4);
+    if (z < 0) {
+      z += (1.0 - edgeDist) * 0.36;
+    } else {
+      z += (1.0 - edgeDist) * 0.18;
+    }
+    // Slight forward curl near apex
+    z -= hNorm * hNorm * 0.22;
+
+    pos.setXYZ(i, x, y, z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Soft, expressive fur head texture aligned to sculpted mask, eyebrows & cheeks (`u = 0.5` on `-Z`). */
 function createRaccoonHeadTexture(): THREE.CanvasTexture {
   const w = 1024;
   const h = 512;
@@ -111,21 +219,28 @@ function createRaccoonHeadTexture(): THREE.CanvasTexture {
   const ctx = c.getContext("2d")!;
   const rng = makeSeededRng(7007);
 
-  // Soft warm silver-taupe base fur
+  // Soft warm silver-taupe base fur (slightly richer crown for contrast)
   const baseGrad = ctx.createLinearGradient(0, 0, 0, h);
-  baseGrad.addColorStop(0.0, "#756e65");
-  baseGrad.addColorStop(0.28, "#8c8478");
-  baseGrad.addColorStop(0.56, "#a49c90");
-  baseGrad.addColorStop(1.0, "#6c655c");
+  baseGrad.addColorStop(0.0, "#686058");
+  baseGrad.addColorStop(0.28, "#8e8579");
+  baseGrad.addColorStop(0.56, "#aea598");
+  baseGrad.addColorStop(1.0, "#756d63");
   ctx.fillStyle = baseGrad;
   ctx.fillRect(0, 0, w, h);
 
-  // Lighter silver-cream cheeks & muzzle frame centered at u = 0.5
-  const cheek = (cx: number, cy: number, rx: number, ry: number, alpha: number) => {
-    const g = ctx.createRadialGradient(cx, cy, rx * 0.1, cx, cy, rx);
-    g.addColorStop(0, `rgba(242, 236, 224, ${alpha})`);
-    g.addColorStop(0.68, `rgba(222, 214, 200, ${alpha * 0.65})`);
-    g.addColorStop(1, "rgba(222, 214, 200, 0)");
+  const radialGlow = (
+    cx: number,
+    cy: number,
+    rx: number,
+    ry: number,
+    rgbaInner: string,
+    rgbaMid: string,
+    rgbaOuter: string,
+  ) => {
+    const g = ctx.createRadialGradient(cx, cy, rx * 0.12, cx, cy, rx);
+    g.addColorStop(0, rgbaInner);
+    g.addColorStop(0.65, rgbaMid);
+    g.addColorStop(1, rgbaOuter);
     ctx.save();
     ctx.translate(cx, cy);
     ctx.scale(1, ry / rx);
@@ -136,54 +251,54 @@ function createRaccoonHeadTexture(): THREE.CanvasTexture {
     ctx.restore();
   };
 
-  // Bright creamy cheek ruffs & forehead highlight brow arcs framing the bandit mask
-  cheek(w * 0.5, h * 0.64, 175, 118, 0.92);
-  cheek(w * 0.38, h * 0.6, 95, 76, 0.85);
-  cheek(w * 0.62, h * 0.6, 95, 76, 0.85);
-  cheek(w * 0.43, h * 0.33, 66, 32, 0.9);
-  cheek(w * 0.57, h * 0.33, 66, 32, 0.9);
+  // Creamy plush muzzle, lower cheeks, and fluffy bright eyebrow arcs
+  radialGlow(w * 0.5, h * 0.62, 165, 110, "rgba(248,243,233,0.96)", "rgba(232,225,212,0.72)", "rgba(232,225,212,0)");
+  radialGlow(w * 0.37, h * 0.59, 108, 76, "rgba(244,238,226,0.92)", "rgba(222,214,200,0.58)", "rgba(222,214,200,0)");
+  radialGlow(w * 0.63, h * 0.59, 108, 76, "rgba(244,238,226,0.92)", "rgba(222,214,200,0.58)", "rgba(222,214,200,0)");
+  radialGlow(w * 0.43, h * 0.35, 62, 28, "rgba(250,245,235,0.92)", "rgba(234,226,214,0.5)", "rgba(234,226,214,0)");
+  radialGlow(w * 0.57, h * 0.35, 62, 28, "rgba(250,245,235,0.92)", "rgba(234,226,214,0.5)", "rgba(234,226,214,0)");
 
-  // Signature espresso-black bandit eye mask (soft feathered oval patches)
+  // Subtle adorable rosy-peach cheek blush beneath bandit mask
+  radialGlow(w * 0.365, h * 0.565, 42, 22, "rgba(218,142,134,0.34)", "rgba(218,142,134,0.12)", "rgba(218,142,134,0)");
+  radialGlow(w * 0.635, h * 0.565, 42, 22, "rgba(218,142,134,0.34)", "rgba(218,142,134,0.12)", "rgba(218,142,134,0)");
+
+  // Feathered dark espresso bandit eye mask
   const maskPatch = (cx: number, cy: number, rx: number, ry: number, rot: number) => {
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(rot);
     ctx.scale(1, ry / rx);
     const g = ctx.createRadialGradient(0, 0, rx * 0.25, 0, 0, rx);
-    g.addColorStop(0.0, "rgba(22, 19, 18, 0.98)");
-    g.addColorStop(0.72, "rgba(28, 24, 22, 0.95)");
-    g.addColorStop(0.92, "rgba(44, 38, 34, 0.52)");
-    g.addColorStop(1.0, "rgba(44, 38, 34, 0)");
+    g.addColorStop(0.0, "rgba(22, 18, 17, 0.98)");
+    g.addColorStop(0.7, "rgba(32, 26, 24, 0.94)");
+    g.addColorStop(0.92, "rgba(52, 44, 39, 0.45)");
+    g.addColorStop(1.0, "rgba(52, 44, 39, 0)");
     ctx.fillStyle = g;
     ctx.beginPath();
     ctx.arc(0, 0, rx, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   };
+  maskPatch(w * 0.425, h * 0.465, 82, 50, -0.14);
+  maskPatch(w * 0.575, h * 0.465, 82, 50, 0.14);
+  maskPatch(w * 0.5, h * 0.485, 50, 28, 0);
 
-  // Left & right eye mask lobes connected gently across nose bridge
-  maskPatch(w * 0.425, h * 0.455, 86, 56, -0.18);
-  maskPatch(w * 0.575, h * 0.455, 86, 56, 0.18);
-  maskPatch(w * 0.5, h * 0.485, 56, 34, 0);
-
-  // Dark central forehead stripe running upward between the cream eyebrows
-  const stripe = ctx.createLinearGradient(0, h * 0.14, 0, h * 0.52);
-  stripe.addColorStop(0, "rgba(38, 33, 30, 0)");
-  stripe.addColorStop(0.35, "rgba(32, 28, 25, 0.78)");
-  stripe.addColorStop(1, "rgba(22, 19, 18, 0.95)");
+  // Soft dark central forehead stripe
+  const stripe = ctx.createLinearGradient(0, h * 0.15, 0, h * 0.52);
+  stripe.addColorStop(0, "rgba(42, 36, 32, 0)");
+  stripe.addColorStop(0.4, "rgba(34, 29, 26, 0.72)");
+  stripe.addColorStop(1, "rgba(24, 20, 18, 0.9)");
   ctx.fillStyle = stripe;
   ctx.beginPath();
-  ctx.moveTo(w * 0.48, h * 0.15);
-  ctx.lineTo(w * 0.52, h * 0.15);
-  ctx.lineTo(w * 0.532, h * 0.52);
-  ctx.lineTo(w * 0.468, h * 0.52);
+  ctx.moveTo(w * 0.482, h * 0.16);
+  ctx.lineTo(w * 0.518, h * 0.16);
+  ctx.lineTo(w * 0.528, h * 0.52);
+  ctx.lineTo(w * 0.472, h * 0.52);
   ctx.closePath();
   ctx.fill();
 
-  // Tactile dappled fur strokes across entire head
-  addFurStrokes(ctx, w, h, rng, 2800, ["#5e574e", "#b8afa2", "#3a342f", "#d7cfc2"], 13, 0.19);
-  // Subtle dark fur sheen right over mask edges so it looks painted in fur, not stickers
-  addFurStrokes(ctx, w, h, rng, 420, ["#1d1917", "#2b2522"], 11, 0.14);
+  addFurStrokes(ctx, w, h, rng, 3400, ["#5c544b", "#c8bfb2", "#3a332e", "#e2dacd"], 12, 0.2);
+  addFurStrokes(ctx, w, h, rng, 500, ["#1f1a18", "#312925"], 10, 0.14);
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -197,35 +312,9 @@ function createRaccoonFurTexture(baseHex: string, lightHex: string, darkHex: str
   c.height = size;
   const ctx = c.getContext("2d")!;
   const rng = makeSeededRng(seed);
-
   ctx.fillStyle = baseHex;
   ctx.fillRect(0, 0, size, size);
-  addFurStrokes(ctx, size, size, rng, 2200, [lightHex, darkHex, baseHex], 15, 0.25);
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-function createRaccoonPawTexture(): THREE.CanvasTexture {
-  const size = 512;
-  const c = document.createElement("canvas");
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext("2d")!;
-  const rng = makeSeededRng(3311);
-
-  // Soft velvety charcoal-brown raccoon paw fur with frosty silver guard hairs
-  const g = ctx.createLinearGradient(0, 0, 0, size);
-  g.addColorStop(0.0, "#2f2a27");
-  g.addColorStop(0.45, "#423b36");
-  g.addColorStop(0.82, "#544c45");
-  g.addColorStop(1.0, "#6b6258");
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, size, size);
-
-  addFurStrokes(ctx, size, size, rng, 3200, ["#221e1b", "#6e645b", "#92877a"], 14, 0.3);
-
+  addFurStrokes(ctx, size, size, rng, 2400, [lightHex, darkHex, baseHex], 14, 0.26);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
@@ -240,7 +329,6 @@ function createRaccoonTailTexture(): THREE.CanvasTexture {
   const ctx = c.getContext("2d")!;
   const rng = makeSeededRng(9123);
 
-  // TubeGeometry runs U = 0 (tail base) -> U = 1 (tail tip): paint 5 crisp alternating rings
   const bands = 10;
   for (let i = 0; i < bands; i++) {
     const x0 = (i / bands) * w;
@@ -249,17 +337,51 @@ function createRaccoonTailTexture(): THREE.CanvasTexture {
     const grad = ctx.createLinearGradient(x0, 0, x0 + bw, 0);
     if (isDark) {
       grad.addColorStop(0, "#24201e");
-      grad.addColorStop(0.5, "#171514");
+      grad.addColorStop(0.5, "#161413");
       grad.addColorStop(1, "#24201e");
     } else {
-      grad.addColorStop(0, "#8f887d");
-      grad.addColorStop(0.5, "#b7afa2");
-      grad.addColorStop(1, "#8f887d");
+      grad.addColorStop(0, "#938b80");
+      grad.addColorStop(0.5, "#bfb7aa");
+      grad.addColorStop(1, "#938b80");
     }
     ctx.fillStyle = grad;
     ctx.fillRect(x0 - 2, 0, bw + 4, h);
   }
-  addFurStrokes(ctx, w, h, rng, 2400, ["#181615", "#c8c0b3", "#6d665d"], 18, 0.22);
+  addFurStrokes(ctx, w, h, rng, 2600, ["#181615", "#ccc4b7", "#70695f"], 18, 0.24);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Warm natural human pianist skin texture with subtle rosy knuckle depth (never washed out!). */
+function createHumanSkinTexture(): THREE.CanvasTexture {
+  const size = 512;
+  const c = document.createElement("canvas");
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext("2d")!;
+  const rng = makeSeededRng(6120);
+
+  const g = ctx.createLinearGradient(0, 0, 0, size);
+  g.addColorStop(0.0, "#cc9674");
+  g.addColorStop(0.45, "#daa887");
+  g.addColorStop(0.85, "#d29d7b");
+  g.addColorStop(1.0, "#bd8666");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+
+  for (let i = 0; i < 18; i++) {
+    const x = rng() * size;
+    const y = rng() * size;
+    const r = 34 + rng() * 64;
+    const rg = ctx.createRadialGradient(x, y, 4, x, y, r);
+    rg.addColorStop(0, rng() > 0.4 ? "rgba(196, 114, 96, 0.14)" : "rgba(246, 206, 182, 0.08)");
+    rg.addColorStop(1, "rgba(196, 114, 96, 0)");
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -276,9 +398,7 @@ function createTuxedoWoolTexture(): THREE.CanvasTexture {
 
   ctx.fillStyle = "#292c36";
   ctx.fillRect(0, 0, size, size);
-
-  // Fine diagonal twill worsted-wool weave
-  ctx.strokeStyle = "rgba(255,255,255,0.035)";
+  ctx.strokeStyle = "rgba(255,255,255,0.032)";
   ctx.lineWidth = 1;
   for (let i = -size; i < size * 2; i += 6) {
     ctx.beginPath();
@@ -287,10 +407,9 @@ function createTuxedoWoolTexture(): THREE.CanvasTexture {
     ctx.stroke();
   }
   for (let i = 0; i < 1600; i++) {
-    ctx.fillStyle = rng() > 0.5 ? "rgba(255,255,255,0.025)" : "rgba(0,0,0,0.08)";
+    ctx.fillStyle = rng() > 0.5 ? "rgba(255,255,255,0.024)" : "rgba(0,0,0,0.08)";
     ctx.fillRect(rng() * size, rng() * size, 3, 2);
   }
-
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
@@ -352,17 +471,63 @@ function createScoreTexture(): THREE.CanvasTexture {
   };
   drawPage(0, w * 0.5);
   drawPage(w * 0.5, w * 0.5);
-
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
-/**
- * Smooth organic tapered phalanx segment extending along +Y from y=0 to y=length.
- * Zero harsh cylinder caps!
- */
-function createTaperedPhalanxGeometry(
+function createSoftKeyGlowTexture(): THREE.CanvasTexture {
+  const size = 64;
+  const c = document.createElement("canvas");
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext("2d")!;
+  const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  g.addColorStop(0, "rgba(255,255,255,0.95)");
+  g.addColorStop(0.5, "rgba(255,255,255,0.42)");
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Graceful vertex-sculpted human metacarpus palm (wrist at +Z -> knuckles at -Z). */
+function createHumanPalmGeometry(side: HandSide): THREE.BufferGeometry {
+  const sign = side === "RH" ? -1 : 1; // thumb side X sign
+  const geo = new THREE.SphereGeometry(1.0, 28, 20);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    let z = pos.getZ(i);
+
+    // Taper smoothly narrower toward wrist (+Z), broader across MCP knuckles (-Z)
+    const wristT = Math.max(0, Math.min(1, (z + 1.0) * 0.5));
+    const widthScale = 1.66 * (1.0 - wristT * 0.34);
+    x *= widthScale;
+    y *= 0.42 * (1.0 - wristT * 0.12);
+    z *= 1.32;
+
+    // Gentle arched back of hand across middle knuckle (higher center, softer edges)
+    const arch = Math.max(0, 1.0 - (x / 1.65) ** 2) * 0.14;
+    if (y > 0) y += arch;
+    else y *= 0.68; // flatter comfortable underside palm
+
+    // Anatomical thenar muscle eminence curving into thumb base
+    const thenar = gauss((x - sign * 0.96) ** 2 + (y + 0.1) ** 2 + (z + 0.05) ** 2, 0.72);
+    x += sign * thenar * 0.42;
+    y -= thenar * 0.1;
+
+    pos.setXYZ(i, x, y, z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Smooth tapered slender human phalanx along +Y from y=0 to y=length. */
+function createHumanPhalanxGeometry(
   length: number,
   rBase: number,
   rTip: number,
@@ -370,90 +535,27 @@ function createTaperedPhalanxGeometry(
 ): THREE.LatheGeometry {
   const pts: THREE.Vector2[] = isDistal
     ? [
-        new THREE.Vector2(0.0, 0.0),
-        new THREE.Vector2(rBase * 0.88, length * 0.04),
-        new THREE.Vector2(rBase * 1.0, length * 0.2),
-        new THREE.Vector2(rBase * 0.96, length * 0.45),
-        new THREE.Vector2(rTip * 1.05, length * 0.72), // soft plump fleshy tip bulb
-        new THREE.Vector2(rTip * 0.96, length * 0.88),
-        new THREE.Vector2(rTip * 0.62, length * 0.97),
-        new THREE.Vector2(0.0, length * 1.03),
+        new THREE.Vector2(0.0, -rBase * 0.2),
+        new THREE.Vector2(rBase * 0.96, length * 0.06),
+        new THREE.Vector2(rBase * 0.98, length * 0.34),
+        new THREE.Vector2(rTip * 1.04, length * 0.68), // soft fleshy pad cushion
+        new THREE.Vector2(rTip * 0.92, length * 0.88),
+        new THREE.Vector2(rTip * 0.58, length * 1.0),
+        new THREE.Vector2(0.0, length * 1.08),
       ]
     : [
-        new THREE.Vector2(0.0, -rBase * 0.14),
-        new THREE.Vector2(rBase * 0.92, length * 0.03),
-        new THREE.Vector2(rBase * 1.12, length * 0.2),
-        new THREE.Vector2(rBase * 1.04, length * 0.5),
-        new THREE.Vector2(rTip * 1.02, length * 0.82),
-        new THREE.Vector2(rTip * 0.92, length * 0.98),
-        new THREE.Vector2(0.0, length * 1.06),
+        new THREE.Vector2(0.0, -rBase * 0.18),
+        new THREE.Vector2(rBase * 0.96, length * 0.04),
+        new THREE.Vector2(rBase * 1.05, length * 0.22),
+        new THREE.Vector2((rBase + rTip) * 0.52, length * 0.56),
+        new THREE.Vector2(rTip * 1.02, length * 0.92),
+        new THREE.Vector2(rTip * 0.88, length * 1.0),
+        new THREE.Vector2(0.0, length * 1.1),
       ];
   return new THREE.LatheGeometry(pts, 14);
 }
 
-/**
- * Sculpted curved ivory-horn raccoon nail/claw tapered smoothly from base to neat tip.
- * Built along +Y (forward past fingertip) curling gently toward -Z (palmar/downward).
- */
-function createCurvedClawGeometry(baseR: number, clawLen: number): THREE.BufferGeometry {
-  const segs = 12;
-  const radial = 10;
-  const curve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0, 0, 0),
-    new THREE.Vector3(0, clawLen * 0.36, baseR * 0.16),
-    new THREE.Vector3(0, clawLen * 0.72, -clawLen * 0.08),
-    new THREE.Vector3(0, clawLen * 1.0, -clawLen * 0.34),
-  ]);
-  const geo = new THREE.BufferGeometry();
-  const positions: number[] = [];
-  const uvs: number[] = [];
-  const indices: number[] = [];
-
-  const center = new THREE.Vector3();
-  const tan = new THREE.Vector3();
-  const right = new THREE.Vector3(1, 0, 0);
-  const up = new THREE.Vector3();
-
-  for (let i = 0; i <= segs; i++) {
-    const t = i / segs;
-    curve.getPointAt(t, center);
-    curve.getTangentAt(t, tan).normalize();
-    up.crossVectors(right, tan).normalize();
-
-    const taper = Math.max(0.06, Math.pow(1 - t * 0.88, 0.65));
-    const rx = baseR * taper * 1.05;
-    const rz = baseR * taper * 0.74;
-
-    for (let j = 0; j <= radial; j++) {
-      const a = (j / radial) * Math.PI * 2;
-      const cx = Math.cos(a) * rx;
-      const cz = Math.sin(a) * rz;
-      positions.push(
-        center.x + right.x * cx + up.x * cz,
-        center.y + right.y * cx + up.y * cz,
-        center.z + right.z * cx + up.z * cz,
-      );
-      uvs.push(t, j / radial);
-    }
-  }
-
-  for (let i = 0; i < segs; i++) {
-    for (let j = 0; j < radial; j++) {
-      const a = i * (radial + 1) + j;
-      const b = a + radial + 1;
-      indices.push(a, b, a + 1);
-      indices.push(a + 1, b, b + 1);
-    }
-  }
-
-  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  return geo;
-}
-
-/** Smooth tapered wool sleeve extending along +Y from -0.5 to +0.5 (scales by segment length). */
+/** Smooth tapered wool sleeve extending along +Y from -0.5 to +0.5. */
 function createTaperedSleeveGeometry(rBottom: number, rTop: number): THREE.LatheGeometry {
   const pts = [
     new THREE.Vector2(0.0, -0.52),
@@ -467,7 +569,26 @@ function createTaperedSleeveGeometry(rBottom: number, rTop: number): THREE.Lathe
   return new THREE.LatheGeometry(pts, 20);
 }
 
-/** Smooth tapered fluffy raccoon tail TubeGeometry along a CatmullRomCurve3. */
+/** Sculpted plump rounded-ribbon silk bow-tie wing (replaces harsh cones!). */
+function createRibbonWingGeometry(side: -1 | 1): THREE.ExtrudeGeometry {
+  const s = new THREE.Shape();
+  s.moveTo(0, -0.24);
+  s.bezierCurveTo(side * 0.72, -0.55, side * 1.65, -0.92, side * 2.02, -0.62);
+  s.bezierCurveTo(side * 2.25, -0.35, side * 2.22, 0.42, side * 1.98, 0.68);
+  s.bezierCurveTo(side * 1.58, 0.95, side * 0.7, 0.55, 0, 0.24);
+  s.closePath();
+  const g = new THREE.ExtrudeGeometry(s, {
+    depth: 0.34,
+    bevelEnabled: true,
+    bevelSize: 0.12,
+    bevelThickness: 0.12,
+    bevelSegments: 3,
+  });
+  g.center();
+  return g;
+}
+
+/** Smooth tapered fluffy raccoon tail TubeGeometry. */
 function createFluffyTailGeometry(): THREE.BufferGeometry {
   const curve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(0, 0, 0),
@@ -486,7 +607,6 @@ function createFluffyTailGeometry(): THREE.BufferGeometry {
   for (let i = 0; i <= tubularSegs; i++) {
     const t = i / tubularSegs;
     curve.getPointAt(t, center);
-    // Classic plump raccoon tail silhouette: slender base, big fluffy mid, soft tapered round tip
     const r =
       t > 0.92
         ? (1.0 - (t - 0.92) / 0.08) * 1.42
@@ -501,8 +621,9 @@ function createFluffyTailGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-// Reusable scratch math objects (zero per-frame heap allocations!)
-const _tmpA = new THREE.Vector3();
+// Reusable scratch vectors (zero per-frame allocations)
+const _tmpTipCenter = new THREE.Vector3();
+const _tmpDipWorld = new THREE.Vector3();
 const _tmpDir = new THREE.Vector3();
 const _tmpSide = new THREE.Vector3();
 const _tmpBend = new THREE.Vector3();
@@ -514,11 +635,7 @@ const _tmpQuat = new THREE.Quaternion();
 const _tmpMat4 = new THREE.Matrix4();
 const _upY = new THREE.Vector3(0, 1, 0);
 
-/**
- * STRICT RIGID zero-stretch 2-bone IK solver:
- * NEVER alters `l1` or `l2`! Clamps distance inside [|l1-l2|+0.05, (l1+l2)*0.992]
- * so fingers keep a graceful curved arch without ever stretching.
- */
+/** STRICT rigid zero-stretch 2-bone IK solver (`l1`, `l2` NEVER scaled!). */
 function solveRigidTwoBoneIK(
   root: THREE.Vector3,
   target: THREE.Vector3,
@@ -562,7 +679,6 @@ function solveRigidTwoBoneIK(
     .addScaledVector(outBend, l1 * sinAngle);
 }
 
-/** Place sleeve segment strictly between `a` and `b` (for arms/forearms). */
 function placeSleeveMesh(mesh: THREE.Mesh, a: THREE.Vector3, b: THREE.Vector3): void {
   const len = a.distanceTo(b);
   if (len < 1e-4) return;
@@ -574,11 +690,7 @@ function placeSleeveMesh(mesh: THREE.Mesh, a: THREE.Vector3, b: THREE.Vector3): 
   mesh.scale.set(1, len, 1);
 }
 
-/**
- * Orient a rigid bone object starting at `start` along `+Y = normalize(end - start)`,
- * with `+Z` aligned to the dorsal bend direction (`dorsalRef`).
- * Guarantees `scale` stays `(1, 1, 1)` forever AND curved claws always stay on top!
- */
+/** Orient rigid phalanx from `start` toward `end` with `+Z` dorsal (`dorsalRef`). */
 function orientRigidDorsalBone(
   obj: THREE.Object3D,
   start: THREE.Vector3,
@@ -612,6 +724,7 @@ export class RaccoonPianoScene {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly renderer: THREE.WebGLRenderer;
+  private readonly envRT: THREE.WebGLRenderTarget;
   private readonly resizeObserver: ResizeObserver;
   private readonly envManager: RaccoonEnvironmentManager;
 
@@ -621,7 +734,7 @@ export class RaccoonPianoScene {
   private readonly rimLight: THREE.DirectionalLight;
   private readonly fillLight: THREE.DirectionalLight;
 
-  private readonly pianoCaseMat: THREE.MeshStandardMaterial;
+  private readonly pianoCaseMat: THREE.MeshPhysicalMaterial;
   private readonly benchMat: THREE.MeshStandardMaterial;
   private readonly keyVisuals: KeyVisual[] = [];
   private readonly keyMeshes: THREE.Mesh[] = [];
@@ -705,12 +818,20 @@ export class RaccoonPianoScene {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = lc.exposure;
 
+    // Studio IBL via RoomEnvironment for silky fur sheen, lacquered piano & fingernails
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const roomEnv = new RoomEnvironment();
+    this.envRT = pmrem.fromScene(roomEnv, 0.04);
+    roomEnv.dispose();
+    pmrem.dispose();
+    this.scene.environment = this.envRT.texture;
+    this.scene.environmentIntensity = initialTheme === "light" ? 0.42 : 0.28;
+
     const dom = this.renderer.domElement;
     dom.className = "raccoon-canvas";
     dom.setAttribute("aria-label", "3D suited raccoon playing an 88-key concert grand piano");
     container.appendChild(dom);
 
-    // Three-point + hemisphere studio concert lighting
     this.ambientLight = new THREE.AmbientLight(0xffffff, lc.ambient);
     this.scene.add(this.ambientLight);
 
@@ -739,20 +860,24 @@ export class RaccoonPianoScene {
     this.fillLight.position.set(-18, 14, 28);
     this.scene.add(this.fillLight);
 
-    // Shared textures & materials
+    // Procedural textures
     const scoreTex = createScoreTexture();
+    const glowTex = createSoftKeyGlowTexture();
     const headTex = createRaccoonHeadTexture();
-    const cheekFurTex = createRaccoonFurTexture("#c9c0b2", "#eee7da", "#9a9183", 1421);
-    const earRimTex = createRaccoonFurTexture("#eae3d6", "#faf6ee", "#beb5a6", 2203);
-    const pawTex = createRaccoonPawTexture();
+    const cheekFurTex = createRaccoonFurTexture("#cfc7b9", "#f4eee2", "#9e9587", 1421);
+    const earRimTex = createRaccoonFurTexture("#ebe4d8", "#fbf7ef", "#c2b9aa", 2203);
     const tailTex = createRaccoonTailTexture();
     const suitTex = createTuxedoWoolTexture();
-    this.textures.push(scoreTex, headTex, cheekFurTex, earRimTex, pawTex, tailTex, suitTex);
+    const skinTex = createHumanSkinTexture();
+    this.textures.push(scoreTex, glowTex, headTex, cheekFurTex, earRimTex, tailTex, suitTex, skinTex);
 
-    this.pianoCaseMat = new THREE.MeshStandardMaterial({
+    // Glossy concert grand lacquer clearcoat
+    this.pianoCaseMat = new THREE.MeshPhysicalMaterial({
       color: lc.pianoCase,
-      roughness: lc.pianoCaseRough,
-      metalness: 0.16,
+      roughness: 0.16,
+      metalness: 0.1,
+      clearcoat: 0.92,
+      clearcoatRoughness: 0.12,
     });
     this.benchMat = new THREE.MeshStandardMaterial({
       color: lc.benchLeather,
@@ -760,17 +885,15 @@ export class RaccoonPianoScene {
       metalness: 0.08,
     });
 
-    // Build 88-key Concert Grand Piano
-    this.sustainPedalMesh = this.buildGrandPiano(scoreTex, lc);
+    this.sustainPedalMesh = this.buildGrandPiano(scoreTex, glowTex, lc);
 
-    // Build charming stylized 3D Raccoon in a tailored tuxedo
-    const built = this.buildRaccoon({
+    const built = this.buildRaccoonWithHumanHands({
       headTex,
       cheekFurTex,
       earRimTex,
-      pawTex,
       tailTex,
       suitTex,
+      skinTex,
     });
     this.eyelidL = built.eyelidL;
     this.eyelidR = built.eyelidR;
@@ -788,6 +911,7 @@ export class RaccoonPianoScene {
 
   private buildGrandPiano(
     scoreTex: THREE.CanvasTexture,
+    glowTex: THREE.CanvasTexture,
     lc: ReturnType<RaccoonEnvironmentManager["getLightingConfig"]>,
   ): THREE.Mesh {
     const piano = new THREE.Group();
@@ -809,7 +933,6 @@ export class RaccoonPianoScene {
       metalness: 0.0,
     });
 
-    // Authentic curved grand piano rim
     const rimShape = new THREE.Shape();
     rimShape.moveTo(-27.8, -3.5);
     rimShape.lineTo(27.8, -3.5);
@@ -859,7 +982,6 @@ export class RaccoonPianoScene {
       piano.add(s);
     }
 
-    // Open raised lid hinged along bass side (-X)
     const lidPivot = new THREE.Group();
     lidPivot.position.set(-27.6, 3.35, 0);
     lidPivot.rotation.z = 0.56;
@@ -884,7 +1006,6 @@ export class RaccoonPianoScene {
     stick.castShadow = true;
     piano.add(stick);
 
-    // Keybed, cheek blocks, nameboard, red felt strip, music desk + score
     const keybed = new THREE.Mesh(new THREE.BoxGeometry(56.0, 2.2, 11.4), this.pianoCaseMat);
     keybed.position.set(0, -1.78, -0.4);
     keybed.castShadow = true;
@@ -930,7 +1051,6 @@ export class RaccoonPianoScene {
     logo.position.set(0, 1.4, -3.08);
     piano.add(logo);
 
-    // Tapered legs with brass casters
     for (const [lx, lz] of [
       [-23.0, 0.8],
       [23.0, 0.8],
@@ -944,7 +1064,6 @@ export class RaccoonPianoScene {
       piano.add(leg, caster);
     }
 
-    // 3-pedal brass lyre
     const lyreBox = new THREE.Mesh(new THREE.BoxGeometry(9.2, 1.8, 1.9), this.pianoCaseMat);
     lyreBox.position.set(0, -18.8, -1.8);
     piano.add(lyreBox);
@@ -968,7 +1087,6 @@ export class RaccoonPianoScene {
     sustainPedal.position.set(2.3, -18.7, 0.2);
     piano.add(softPedal, sostPedal, sustainPedal);
 
-    // Tufted concert piano bench
     const bench = new THREE.Group();
     const benchSeat = new THREE.Mesh(new THREE.BoxGeometry(27.0, 1.9, 10.6), this.benchMat);
     benchSeat.position.set(0, -8.2, 15.6);
@@ -990,9 +1108,9 @@ export class RaccoonPianoScene {
     }
     piano.add(bench);
 
-    // 88 individually pivoting 3D keys derived strictly from `PIANO_KEYS`
-    const ringGeo = new THREE.RingGeometry(0.18, 0.34, 18);
-    ringGeo.rotateX(-Math.PI / 2);
+    // 88 individually pivoting 3D keys + soft radial press-contact glow patches
+    const glowGeo = new THREE.PlaneGeometry(0.92, 1.25);
+    glowGeo.rotateX(-Math.PI / 2);
 
     for (const spec of PIANO_KEYS) {
       const pivot = new THREE.Group();
@@ -1001,7 +1119,7 @@ export class RaccoonPianoScene {
       const baseColor = new THREE.Color(spec.isBlack ? lc.blackKey : lc.whiteKey);
       const material = new THREE.MeshStandardMaterial({
         color: baseColor.clone(),
-        roughness: spec.isBlack ? 0.36 : 0.26,
+        roughness: spec.isBlack ? 0.34 : 0.22,
         metalness: spec.isBlack ? 0.08 : 0.02,
       });
 
@@ -1012,135 +1130,165 @@ export class RaccoonPianoScene {
       mesh.userData = { midi: spec.midi };
       pivot.add(mesh);
 
-      const ringMat = new THREE.MeshBasicMaterial({
+      const glowMat = new THREE.MeshBasicMaterial({
+        map: glowTex,
         color: lc.rhRing,
         transparent: true,
         opacity: 0,
         depthWrite: false,
       });
-      const ring = new THREE.Mesh(ringGeo, ringMat);
-      ring.position.set(0, 0.032, spec.strikeZ - KEY_BACK_Z);
-      pivot.add(ring);
+      const glow = new THREE.Mesh(glowGeo, glowMat);
+      glow.position.set(0, 0.026, spec.strikeZ - KEY_BACK_Z);
+      pivot.add(glow);
 
       piano.add(pivot);
-      this.keyVisuals.push({ spec, pivot, mesh, material, baseColor, ring, ringMat });
+      this.keyVisuals.push({ spec, pivot, mesh, material, baseColor, glow, glowMat });
       this.keyMeshes.push(mesh);
     }
 
     return sustainPedal;
   }
 
-  private buildRaccoon(tex: {
+  private buildRaccoonWithHumanHands(tex: {
     headTex: THREE.CanvasTexture;
     cheekFurTex: THREE.CanvasTexture;
     earRimTex: THREE.CanvasTexture;
-    pawTex: THREE.CanvasTexture;
     tailTex: THREE.CanvasTexture;
     suitTex: THREE.CanvasTexture;
+    skinTex: THREE.CanvasTexture;
   }): {
     eyelidL: THREE.Mesh;
     eyelidR: THREE.Mesh;
     arms: Record<HandSide, ArmRig>;
   } {
-    const suitMat = new THREE.MeshStandardMaterial({
+    // Plush velvet sheen on raccoon fur & tailored tuxedo wool!
+    const suitMat = new THREE.MeshPhysicalMaterial({
       map: tex.suitTex,
       roughness: 0.72,
-      metalness: 0.05,
-    });
-    const trouserMat = new THREE.MeshStandardMaterial({
-      color: 0x191b22,
-      roughness: 0.74,
       metalness: 0.04,
+      sheen: 0.45,
+      sheenRoughness: 0.8,
+      sheenColor: new THREE.Color(0x565b6c),
     });
-    const satinMat = new THREE.MeshStandardMaterial({
+    const trouserMat = new THREE.MeshPhysicalMaterial({
+      color: 0x1c1e26,
+      roughness: 0.74,
+      sheen: 0.35,
+      sheenColor: new THREE.Color(0x4a4f5e),
+    });
+    const satinMat = new THREE.MeshPhysicalMaterial({
       color: 0x111216,
       roughness: 0.28,
-      metalness: 0.24,
+      metalness: 0.18,
+      clearcoat: 0.55,
+      clearcoatRoughness: 0.26,
     });
     const shirtMat = new THREE.MeshStandardMaterial({
-      color: 0xf6f2e9,
-      roughness: 0.62,
+      color: 0xf7f3ea,
+      roughness: 0.58,
       metalness: 0.0,
     });
-    const bowTieMat = new THREE.MeshStandardMaterial({
-      color: 0x7d222e,
+    const bowTieMat = new THREE.MeshPhysicalMaterial({
+      color: 0x8a2230,
       roughness: 0.34,
-      metalness: 0.14,
+      sheen: 0.85,
+      sheenRoughness: 0.38,
+      sheenColor: new THREE.Color(0xd96674),
     });
     const brassMat = new THREE.MeshStandardMaterial({
       color: 0xd9b86c,
-      roughness: 0.24,
+      roughness: 0.22,
       metalness: 0.88,
     });
-    const headMat = new THREE.MeshStandardMaterial({
+    const headMat = new THREE.MeshPhysicalMaterial({
       map: tex.headTex,
-      roughness: 0.82,
-      metalness: 0.0,
+      roughness: 0.84,
+      sheen: 0.74,
+      sheenRoughness: 0.76,
+      sheenColor: new THREE.Color(0xd9d2c5),
     });
-    const cheekFurMat = new THREE.MeshStandardMaterial({
+    const cheekFurMat = new THREE.MeshPhysicalMaterial({
       map: tex.cheekFurTex,
       roughness: 0.86,
-      metalness: 0.0,
+      sheen: 0.72,
+      sheenRoughness: 0.78,
+      sheenColor: new THREE.Color(0xf4eee2),
     });
-    const earRimMat = new THREE.MeshStandardMaterial({
+    const earOuterMat = new THREE.MeshPhysicalMaterial({
       map: tex.earRimTex,
       roughness: 0.84,
-      metalness: 0.0,
+      sheen: 0.7,
+      sheenColor: new THREE.Color(0xfbf6ec),
     });
-    const earBackMat = new THREE.MeshStandardMaterial({
-      color: 0x2a2523,
+    const earBackMat = new THREE.MeshPhysicalMaterial({
+      color: 0x2b2523,
       roughness: 0.86,
+      sheen: 0.55,
+      sheenColor: new THREE.Color(0x6e625a),
     });
     const earInnerMat = new THREE.MeshStandardMaterial({
-      color: 0xb78e86,
+      color: 0xc2938c,
       roughness: 0.82,
     });
-    const pawFurMat = new THREE.MeshStandardMaterial({
-      map: tex.pawTex,
-      roughness: 0.84,
-      metalness: 0.0,
-    });
-    const padLeatherMat = new THREE.MeshStandardMaterial({
-      color: 0x191414,
-      roughness: 0.44,
-      metalness: 0.06,
-    });
-    const clawMat = new THREE.MeshStandardMaterial({
-      color: 0xf1e7d0,
-      roughness: 0.22,
-      metalness: 0.08,
-    });
-    const tailMat = new THREE.MeshStandardMaterial({
+    const tailMat = new THREE.MeshPhysicalMaterial({
       map: tex.tailTex,
-      roughness: 0.88,
+      roughness: 0.86,
+      sheen: 0.68,
+      sheenRoughness: 0.8,
+      sheenColor: new THREE.Color(0xcfc7b8),
     });
-    const irisMat = new THREE.MeshStandardMaterial({
-      color: 0x5c3620,
-      roughness: 0.14,
-      metalness: 0.08,
+    const eyeIrisMat = new THREE.MeshPhysicalMaterial({
+      color: 0x6e4226,
+      roughness: 0.08,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
     });
-    const eyeMat = new THREE.MeshStandardMaterial({
-      color: 0x110c0a,
+    const eyePupilMat = new THREE.MeshPhysicalMaterial({
+      color: 0x0e0a08,
       roughness: 0.05,
-      metalness: 0.16,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
     });
-    const noseMat = new THREE.MeshStandardMaterial({
-      color: 0x0d0c0c,
-      roughness: 0.18,
-      metalness: 0.16,
+    const noseMat = new THREE.MeshPhysicalMaterial({
+      color: 0x100e0d,
+      roughness: 0.16,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
     });
     const lidMat = new THREE.MeshStandardMaterial({
-      color: 0x241f1c,
+      color: 0x231d1a,
       roughness: 0.85,
     });
     const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-    const whiskerMat = new THREE.MeshStandardMaterial({ color: 0xf1ece2, roughness: 0.55 });
+    const whiskerMat = new THREE.MeshStandardMaterial({ color: 0xf4eee4, roughness: 0.52 });
 
-    // Seated firmly on the player's side of the 88-key grand piano, facing -Z!
+    // Natural warm sculpted human pianist hands + glossy rose-ivory fingernails
+    const skinMat = new THREE.MeshPhysicalMaterial({
+      map: tex.skinTex,
+      roughness: 0.64,
+      metalness: 0.0,
+      sheen: 0.08,
+      sheenRoughness: 0.72,
+      sheenColor: new THREE.Color(0xe6a88c),
+    });
+    const nailMat = new THREE.MeshPhysicalMaterial({
+      color: 0xf5dfd4,
+      roughness: 0.22,
+      metalness: 0.02,
+      clearcoat: 0.86,
+      clearcoatRoughness: 0.14,
+    });
+    const darkFurMat = new THREE.MeshPhysicalMaterial({
+      color: 0x38322e,
+      roughness: 0.86,
+      sheen: 0.6,
+      sheenColor: new THREE.Color(0x887d73),
+    });
+
+    // Seated firmly on the player's side of the grand piano, facing -Z!
     this.torsoGroup.position.set(0, -4.5, 14.8);
     this.scene.add(this.torsoGroup);
 
-    // Tailored charcoal wool tuxedo torso
     const torsoProfile = [
       new THREE.Vector2(0.0, -3.0),
       new THREE.Vector2(3.9, -2.85),
@@ -1158,34 +1306,34 @@ export class RaccoonPianoScene {
     torsoMesh.receiveShadow = true;
     this.torsoGroup.add(torsoMesh);
 
-    // Broad softly padded tuxedo shoulders
     for (const sx of [-4.0, 4.0]) {
-      const sh = new THREE.Mesh(new THREE.SphereGeometry(2.15, 18, 16), suitMat);
+      const sh = new THREE.Mesh(new THREE.SphereGeometry(2.1, 20, 16), suitMat);
       sh.position.set(sx, 6.0, -0.35);
-      sh.scale.set(0.98, 0.94, 0.92);
+      sh.scale.set(0.96, 0.94, 0.92);
       sh.castShadow = true;
       this.torsoGroup.add(sh);
     }
 
-    // Crisp ivory pleated dress shirt V-front & standing shirt collar
+    // Ivory pleated dress shirt V-front, gold studs, brass button & satin peak lapels
     const shirtShape = new THREE.Shape();
     shirtShape.moveTo(0, 1.8);
     shirtShape.lineTo(-1.85, 8.85);
     shirtShape.lineTo(1.85, 8.85);
     shirtShape.closePath();
-    const shirtGeo = new THREE.ExtrudeGeometry(shirtShape, {
-      depth: 0.45,
-      bevelEnabled: true,
-      bevelSize: 0.1,
-      bevelThickness: 0.08,
-      bevelSegments: 2,
-    });
-    const shirtFront = new THREE.Mesh(shirtGeo, shirtMat);
+    const shirtFront = new THREE.Mesh(
+      new THREE.ExtrudeGeometry(shirtShape, {
+        depth: 0.45,
+        bevelEnabled: true,
+        bevelSize: 0.1,
+        bevelThickness: 0.08,
+        bevelSegments: 2,
+      }),
+      shirtMat,
+    );
     shirtFront.position.set(0, 0.0, -4.35);
     shirtFront.rotation.x = 0.08;
     this.torsoGroup.add(shirtFront);
 
-    // Tiny vertical pleats & brushed-gold tuxedo studs on dress shirt
     for (const py of [5.1, 3.85]) {
       const stud = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 8), brassMat);
       stud.position.set(0, py, -4.5);
@@ -1196,7 +1344,6 @@ export class RaccoonPianoScene {
     jacketBtn.position.set(0, 1.55, -4.45);
     this.torsoGroup.add(jacketBtn);
 
-    // Glossy jet-black satin peak lapels framing the ivory shirt V-front
     for (const side of [-1, 1] as const) {
       const lapelShape = new THREE.Shape();
       lapelShape.moveTo(0, 1.75);
@@ -1206,21 +1353,22 @@ export class RaccoonPianoScene {
       lapelShape.lineTo(side * 2.6, 4.9);
       lapelShape.lineTo(side * 0.35, 1.5);
       lapelShape.closePath();
-      const lapelGeo = new THREE.ExtrudeGeometry(lapelShape, {
-        depth: 0.38,
-        bevelEnabled: true,
-        bevelSize: 0.08,
-        bevelThickness: 0.06,
-        bevelSegments: 2,
-      });
-      const lapel = new THREE.Mesh(lapelGeo, satinMat);
+      const lapel = new THREE.Mesh(
+        new THREE.ExtrudeGeometry(lapelShape, {
+          depth: 0.38,
+          bevelEnabled: true,
+          bevelSize: 0.08,
+          bevelThickness: 0.06,
+          bevelSegments: 2,
+        }),
+        satinMat,
+      );
       lapel.position.set(0, 0.0, -4.42);
       lapel.rotation.x = 0.06;
       lapel.castShadow = true;
       this.torsoGroup.add(lapel);
     }
 
-    // Crisp folded ivory pocket square on left chest (+X side of viewer, raccoon's left!)
     const sqShape = new THREE.Shape();
     sqShape.moveTo(-0.75, 0);
     sqShape.lineTo(0.75, 0);
@@ -1236,55 +1384,55 @@ export class RaccoonPianoScene {
     pocketSq.rotation.y = -0.35;
     this.torsoGroup.add(pocketSq);
 
-    // Classic ivory shirt collar + deep burgundy silk bow-tie
-    const neck = new THREE.Mesh(new THREE.CylinderGeometry(2.15, 2.55, 2.9, 18), cheekFurMat);
+    // Plush furry neck ruff peeking above crisp wing-tip collar + sculpted curved silk bow-tie!
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(2.1, 2.55, 2.9, 20), cheekFurMat);
     neck.position.set(0, 9.65, -0.45);
     neck.rotation.x = 0.12;
     this.torsoGroup.add(neck);
 
-    const collar = new THREE.Mesh(new THREE.TorusGeometry(2.25, 0.42, 12, 26), shirtMat);
-    collar.position.set(0, 8.75, -0.5);
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(2.25, 0.42, 14, 28), shirtMat);
+    collar.position.set(0, 8.78, -0.52);
     collar.rotation.x = Math.PI / 2 + 0.14;
     this.torsoGroup.add(collar);
 
     const bowGroup = new THREE.Group();
-    bowGroup.position.set(0, 8.2, -3.72);
+    bowGroup.position.set(0, 8.22, -3.82);
     bowGroup.rotation.x = -0.14;
-    const knot = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.9, 0.68), bowTieMat);
-    const wingGeo = new THREE.ConeGeometry(0.95, 2.05, 4);
-    const wingL = new THREE.Mesh(wingGeo, bowTieMat);
-    wingL.rotation.z = -Math.PI / 2;
-    wingL.scale.set(1, 1, 0.48);
-    wingL.position.x = -1.1;
-    const wingR = new THREE.Mesh(wingGeo, bowTieMat);
-    wingR.rotation.z = Math.PI / 2;
-    wingR.scale.set(1, 1, 0.48);
-    wingR.position.x = 1.1;
+    const knot = new THREE.Mesh(new THREE.SphereGeometry(0.52, 14, 12), bowTieMat);
+    knot.scale.set(0.92, 1.04, 0.82);
+    const wingL = new THREE.Mesh(createRibbonWingGeometry(-1), bowTieMat);
+    wingL.position.set(-1.12, 0, 0.08);
+    wingL.rotation.y = -0.18;
+    const wingR = new THREE.Mesh(createRibbonWingGeometry(1), bowTieMat);
+    wingR.position.set(1.12, 0, 0.08);
+    wingR.rotation.y = 0.18;
     bowGroup.add(knot, wingL, wingR);
     this.torsoGroup.add(bowGroup);
 
-    // Graceful split tuxedo coat-tails draping down over the back of the piano bench
+    // Split tuxedo coat-tails draping over bench edge
     for (const side of [-1, 1] as const) {
       const tailCoat = new THREE.Shape();
       tailCoat.moveTo(side * 0.25, 0);
       tailCoat.lineTo(side * 3.2, -0.2);
       tailCoat.bezierCurveTo(side * 3.6, -3.4, side * 3.0, -7.8, side * 1.4, -8.8);
       tailCoat.bezierCurveTo(side * 0.4, -8.4, side * 0.2, -4.4, side * 0.25, 0);
-      const tcGeo = new THREE.ExtrudeGeometry(tailCoat, {
-        depth: 0.42,
-        bevelEnabled: true,
-        bevelSize: 0.12,
-        bevelThickness: 0.1,
-        bevelSegments: 2,
-      });
-      const tc = new THREE.Mesh(tcGeo, suitMat);
+      const tc = new THREE.Mesh(
+        new THREE.ExtrudeGeometry(tailCoat, {
+          depth: 0.42,
+          bevelEnabled: true,
+          bevelSize: 0.12,
+          bevelThickness: 0.1,
+          bevelSegments: 2,
+        }),
+        suitMat,
+      );
       tc.position.set(0, -1.6, 3.65);
       tc.rotation.x = 0.26;
       tc.castShadow = true;
       this.torsoGroup.add(tc);
     }
 
-    // Seated trousered hind legs (right leg pivots cleanly onto brass sustain pedal!)
+    // Seated trousered legs (right foot presses brass sustain pedal!)
     for (const side of [-1, 1] as const) {
       const hip = side === 1 ? this.rightHindLegPivot : new THREE.Group();
       hip.position.set(side * 3.0, -1.8, -0.4);
@@ -1301,12 +1449,11 @@ export class RaccoonPianoScene {
 
       const pawContainer = side === 1 ? this.rightHindPawPivot : new THREE.Group();
       pawContainer.position.set(0, side === 1 ? -11.3 : -11.6, side === 1 ? -8.7 : -6.6);
-      const hindPaw = new THREE.Mesh(new THREE.SphereGeometry(1.22, 14, 12), pawFurMat);
+      const hindPaw = new THREE.Mesh(new THREE.SphereGeometry(1.22, 14, 12), darkFurMat);
       hindPaw.scale.set(0.96, 0.58, 1.55);
       pawContainer.add(hindPaw);
-      // Cute dark front toes on hind paw
       for (let ti = -1; ti <= 1; ti++) {
-        const toe = new THREE.Mesh(new THREE.SphereGeometry(0.32, 8, 8), pawFurMat);
+        const toe = new THREE.Mesh(new THREE.SphereGeometry(0.32, 8, 8), darkFurMat);
         toe.position.set(ti * 0.42, -0.12, -1.62);
         pawContainer.add(toe);
       }
@@ -1321,80 +1468,31 @@ export class RaccoonPianoScene {
     this.tailPivot.add(tailMesh);
     this.torsoGroup.add(this.tailPivot);
 
-    // Adorable Pixar/Animal-Crossing-proportioned Raccoon Head (facing -Z!)
+    // SINGLE CONTINUOUS VERTEX-SCULPTED ADORABLE RACCOON HEAD
     this.headGroup.position.set(0, 11.95, -0.95);
     this.torsoGroup.add(this.headGroup);
 
-    const cranium = new THREE.Mesh(new THREE.SphereGeometry(3.45, 32, 24), headMat);
-    cranium.scale.set(1.14, 0.96, 0.98);
-    // Rotate +PI/2 around Y so UV u = 0.5 sits dead-center on -Z (no seam on face!)
-    cranium.rotation.y = Math.PI / 2;
+    const cranium = new THREE.Mesh(createSculptedRaccoonHeadGeometry(), headMat);
     cranium.castShadow = true;
     cranium.receiveShadow = true;
     this.headGroup.add(cranium);
 
-    // Soft rounded lower cheek fur tufts blending gently into jaw (no sharp spikes or earmuffs!)
-    for (const side of [-1, 1] as const) {
-      const ruff = new THREE.Mesh(new THREE.SphereGeometry(1.18, 16, 12), cheekFurMat);
-      ruff.position.set(side * 2.55, -1.48, -0.95);
-      ruff.scale.set(1.12, 0.56, 0.85);
-      ruff.rotation.z = side * 0.16;
-      ruff.castShadow = true;
-      this.headGroup.add(ruff);
-
-      const ruffLo = new THREE.Mesh(new THREE.SphereGeometry(1.02, 14, 12), cheekFurMat);
-      ruffLo.position.set(side * 1.95, -1.62, -1.62);
-      ruffLo.scale.set(1.1, 0.62, 0.88);
-      ruffLo.castShadow = true;
-      this.headGroup.add(ruffLo);
-    }
-
-    // Short, cute cream upturned raccoon snout (NOT a long dog muzzle!)
-    const snoutProfile = [
-      new THREE.Vector2(1.9, 0.0),
-      new THREE.Vector2(1.52, 0.68),
-      new THREE.Vector2(1.18, 1.48),
-      new THREE.Vector2(0.84, 2.08),
-      new THREE.Vector2(0.45, 2.34),
-      new THREE.Vector2(0.0, 2.42),
-    ];
-    const snoutGeo = new THREE.LatheGeometry(snoutProfile, 22);
-    snoutGeo.rotateX(-Math.PI / 2);
-    const snout = new THREE.Mesh(snoutGeo, cheekFurMat);
-    snout.position.set(0, -0.82, -2.18);
-    snout.rotation.x = -0.09; // gentle cute upturned button profile
-    snout.scale.set(1.08, 0.86, 1.0);
-    snout.castShadow = true;
-    this.headGroup.add(snout);
-
-    // Soft muzzle cheek puffs & delicate smile line under nose
-    for (const side of [-1, 1] as const) {
-      const puff = new THREE.Mesh(new THREE.SphereGeometry(0.62, 14, 12), shirtMat);
-      puff.position.set(side * 0.48, -1.08, -3.72);
-      puff.scale.set(1.05, 0.78, 0.92);
-      this.headGroup.add(puff);
-    }
-    const chin = new THREE.Mesh(new THREE.SphereGeometry(0.75, 14, 10), cheekFurMat);
-    chin.position.set(0, -1.52, -3.28);
-    chin.scale.set(1.0, 0.56, 1.15);
-    this.headGroup.add(chin);
-
-    // Glossy heart-oval obsidian button nose
-    const nose = new THREE.Mesh(new THREE.SphereGeometry(0.56, 18, 14), noseMat);
-    nose.position.set(0, -0.52, -4.52);
-    nose.scale.set(1.26, 0.88, 0.84);
+    // Cute glossy obsidian button nose tucked right on the sculpted snout tip
+    const nose = new THREE.Mesh(new THREE.SphereGeometry(0.54, 18, 14), noseMat);
+    nose.position.set(0, -0.46, -4.42);
+    nose.scale.set(1.24, 0.86, 0.82);
     nose.castShadow = true;
     this.headGroup.add(nose);
 
     // Delicate curved ivory whiskers (3 per cheek)
     for (const side of [-1, 1] as const) {
       for (let wi = 0; wi < 3; wi++) {
-        const yOff = -0.82 - wi * 0.24;
-        const spreadY = (wi - 1) * -0.28;
+        const yOff = -0.78 - wi * 0.24;
+        const spreadY = (wi - 1) * -0.26;
         const wCurve = new THREE.CatmullRomCurve3([
-          new THREE.Vector3(side * 0.88, yOff, -3.65),
-          new THREE.Vector3(side * 2.15, yOff + spreadY * 0.35, -3.55),
-          new THREE.Vector3(side * 3.18, yOff + spreadY - 0.14, -3.1),
+          new THREE.Vector3(side * 0.85, yOff, -3.65),
+          new THREE.Vector3(side * 2.15, yOff + spreadY * 0.35, -3.52),
+          new THREE.Vector3(side * 3.18, yOff + spreadY - 0.14, -3.05),
         ]);
         const whisker = new THREE.Mesh(
           new THREE.TubeGeometry(wCurve, 10, 0.032, 5, false),
@@ -1404,33 +1502,33 @@ export class RaccoonPianoScene {
       }
     }
 
-    // Large expressive glossy chestnut-dark eyes with vivid double catchlights
+    // Large, bright, ultra-cute Pixar eyes nestled smoothly in the sculpted brow sockets!
     const createEye = (side: -1 | 1): THREE.Mesh => {
-      const ex = side * 1.48;
-      const ey = 0.52;
-      const ez = -2.86;
-      const iris = new THREE.Mesh(new THREE.SphereGeometry(0.68, 18, 16), irisMat);
+      const ex = side * 1.44;
+      const ey = 0.42;
+      const ez = -2.74;
+      const iris = new THREE.Mesh(new THREE.SphereGeometry(0.72, 20, 16), eyeIrisMat);
       iris.position.set(ex, ey, ez);
-      iris.scale.set(1.0, 1.06, 0.84);
+      iris.scale.set(1.0, 1.08, 0.84);
       this.headGroup.add(iris);
 
-      const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.5, 16, 14), eyeMat);
-      pupil.position.set(ex, ey, ez - 0.14);
-      pupil.scale.set(1.0, 1.05, 0.84);
+      const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.52, 16, 14), eyePupilMat);
+      pupil.position.set(ex, ey, ez - 0.16);
+      pupil.scale.set(1.0, 1.06, 0.84);
       this.headGroup.add(pupil);
 
-      const glint1 = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 10), glintMat);
-      glint1.position.set(ex + side * 0.16, ey + 0.25, ez - 0.52);
-      const glint2 = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 8), glintMat);
-      glint2.position.set(ex - side * 0.16, ey - 0.16, ez - 0.54);
+      const glint1 = new THREE.Mesh(new THREE.SphereGeometry(0.24, 12, 10), glintMat);
+      glint1.position.set(ex + side * 0.17, ey + 0.26, ez - 0.56);
+      const glint2 = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), glintMat);
+      glint2.position.set(ex - side * 0.17, ey - 0.18, ez - 0.56);
       this.headGroup.add(glint1, glint2);
 
       const lid = new THREE.Mesh(
-        new THREE.SphereGeometry(0.72, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.56),
+        new THREE.SphereGeometry(0.76, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.56),
         lidMat,
       );
       lid.position.set(ex, ey, ez);
-      lid.rotation.x = -0.9;
+      lid.rotation.x = -0.92;
       lid.visible = false;
       this.headGroup.add(lid);
       return lid;
@@ -1438,181 +1536,169 @@ export class RaccoonPianoScene {
     const eyelidL = createEye(-1);
     const eyelidR = createEye(1);
 
-    // Upright rounded-triangular raccoon ears with creamy white rims & soft inner shell
-    const earShape = new THREE.Shape();
-    earShape.moveTo(-1.15, -0.3);
-    earShape.quadraticCurveTo(-1.35, 1.45, -0.15, 2.45);
-    earShape.quadraticCurveTo(0.25, 2.75, 0.65, 2.2);
-    earShape.quadraticCurveTo(1.38, 1.25, 1.15, -0.3);
-    earShape.closePath();
-
-    const outerEarGeo = new THREE.ExtrudeGeometry(earShape, {
-      depth: 0.48,
-      bevelEnabled: true,
-      bevelThickness: 0.2,
-      bevelSize: 0.18,
-      bevelSegments: 2,
-    });
-    outerEarGeo.center();
-
-    const darkBackEarGeo = new THREE.ExtrudeGeometry(earShape, {
-      depth: 0.36,
-      bevelEnabled: true,
-      bevelThickness: 0.14,
-      bevelSize: 0.12,
-      bevelSegments: 2,
-    });
-    darkBackEarGeo.center();
-    darkBackEarGeo.scale(0.84, 0.86, 0.9);
-
-    const innerEarShape = new THREE.Shape();
-    innerEarShape.moveTo(-0.68, -0.2);
-    innerEarShape.quadraticCurveTo(-0.78, 0.95, -0.05, 1.65);
-    innerEarShape.quadraticCurveTo(0.22, 1.85, 0.48, 1.48);
-    innerEarShape.quadraticCurveTo(0.82, 0.85, 0.68, -0.2);
-    innerEarShape.closePath();
-    const innerEarGeo = new THREE.ExtrudeGeometry(innerEarShape, {
-      depth: 0.2,
-      bevelEnabled: true,
-      bevelThickness: 0.08,
-      bevelSize: 0.06,
-      bevelSegments: 2,
-    });
-    innerEarGeo.center();
-
+    // Sculpted 3D cupped rounded-triangle shell ears (no boxy extruded slabs!)
+    const cuppedEarGeo = createCuppedEarGeometry();
     const buildEar = (side: -1 | 1): THREE.Group => {
       const g = new THREE.Group();
-      const rim = new THREE.Mesh(outerEarGeo, earRimMat);
-      rim.scale.set(0.95, 0.92, 0.52);
-      rim.castShadow = true;
-      const back = new THREE.Mesh(darkBackEarGeo, earBackMat);
-      back.scale.set(0.98, 0.98, 0.65);
-      back.position.set(0, -0.04, 0.2);
-      const inner = new THREE.Mesh(innerEarGeo, earInnerMat);
-      inner.scale.set(0.92, 0.92, 0.55);
-      inner.position.set(0, -0.04, -0.2);
-      g.add(rim, back, inner);
-      g.rotation.set(0.06, side * 0.42, side * -0.34);
+      const shell = new THREE.Mesh(cuppedEarGeo, earOuterMat);
+      shell.castShadow = true;
+      const backCup = new THREE.Mesh(cuppedEarGeo, earBackMat);
+      backCup.scale.set(0.84, 0.84, 0.72);
+      backCup.position.set(0, -0.06, 0.18);
+      const innerHollow = new THREE.Mesh(cuppedEarGeo, earInnerMat);
+      innerHollow.scale.set(0.68, 0.72, 0.55);
+      innerHollow.position.set(0, -0.08, -0.18);
+      g.add(shell, backCup, innerHollow);
+      g.rotation.set(0.08, side * 0.36, side * -0.36);
       return g;
     };
-    this.earPivotL.position.set(-2.35, 2.75, 0.25);
+    this.earPivotL.position.set(-2.35, 2.55, 0.25);
     this.earPivotL.add(buildEar(-1));
-    this.earPivotR.position.set(2.35, 2.75, 0.25);
+    this.earPivotR.position.set(2.35, 2.55, 0.25);
     this.earPivotR.add(buildEar(1));
     this.headGroup.add(this.earPivotL, this.earPivotR);
 
-    // Tailored Tuxedo Sleeves, French Cuffs & Sculpted 3D Raccoon Paws + Curved Claws
-    const buildArm = (side: HandSide): ArmRig => {
+    // Tailored Tuxedo Sleeves, Non-Clipping French Cuffs & Graceful 3-Phalanx Human Hands!
+    const buildHumanArm = (side: HandSide): ArmRig => {
       const sign = side === "LH" ? -1 : 1;
       const specs = FINGER_SPECS_BY_HAND[side];
 
-      // Seamless tapered matte wool sleeves (matched joint radii, smooth LatheGeometry)
       const upperArm = new THREE.Mesh(createTaperedSleeveGeometry(1.56, 1.18), suitMat);
       upperArm.castShadow = true;
       const elbowJoint = new THREE.Mesh(new THREE.SphereGeometry(1.18, 16, 16), suitMat);
       elbowJoint.castShadow = true;
-      const forearm = new THREE.Mesh(createTaperedSleeveGeometry(1.18, 0.94), suitMat);
+      const forearm = new THREE.Mesh(createTaperedSleeveGeometry(1.18, 0.92), suitMat);
       forearm.castShadow = true;
       this.scene.add(upperArm, elbowJoint, forearm);
 
-      // Crisp ivory French shirt cuff cleanly wrapping forearm behind paw back (zero clipping!)
+      // Zero-overlap Savile Row French shirt cuff: jacket sleeve ends cleanly at `z = 2.15`,
+      // crisp white shirt cuff extends `z = 1.15..2.22`, slender human wrist `z = -0.1..1.25`!
       const wristCuff = new THREE.Group();
-      const cuffBand = new THREE.Mesh(new THREE.CylinderGeometry(0.98, 1.02, 0.95, 22), shirtMat);
+      const sleeveCap = new THREE.Mesh(new THREE.CylinderGeometry(1.02, 1.0, 0.28, 22), suitMat);
+      sleeveCap.rotation.x = Math.PI / 2;
+      sleeveCap.position.set(0, 0.0, 2.26);
+      const cuffBand = new THREE.Mesh(new THREE.CylinderGeometry(0.84, 0.88, 1.08, 22), shirtMat);
       cuffBand.rotation.x = Math.PI / 2;
-      cuffBand.position.set(0, 0.0, 1.62);
-      const cufflink = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.22, 14), brassMat);
+      cuffBand.position.set(0, 0.0, 1.66);
+      const cufflink = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.22, 14), brassMat);
       cufflink.rotation.z = Math.PI / 2;
-      cufflink.position.set(sign * 1.0, 0.0, 1.62);
-      const furryWrist = new THREE.Mesh(new THREE.SphereGeometry(1.06, 16, 14), pawFurMat);
-      furryWrist.scale.set(1.22, 0.66, 1.48);
-      furryWrist.position.set(0, -0.02, 0.62);
-      wristCuff.add(cuffBand, cufflink, furryWrist);
+      cufflink.position.set(sign * 0.88, 0.0, 1.6);
+      const humanWrist = new THREE.Mesh(new THREE.CylinderGeometry(0.72, 0.8, 1.4, 18), skinMat);
+      humanWrist.rotation.x = Math.PI / 2;
+      humanWrist.scale.set(1.24, 1.0, 0.68);
+      humanWrist.position.set(0, -0.02, 0.68);
+      wristCuff.add(sleeveCap, cuffBand, cufflink, humanWrist);
       this.scene.add(wristCuff);
 
-      // Sculpted organic furry raccoon paw back (wider/flatter bridging smoothly to thumb!)
+      // Graceful vertex-sculpted human metacarpus palm (widens smoothly with knuckleSpread!)
       const palmGroup = new THREE.Group();
-      const pawCore = new THREE.Mesh(new THREE.SphereGeometry(1.55, 24, 18), pawFurMat);
-      pawCore.scale.set(1.48, 0.44, 1.18);
-      pawCore.position.set(0, 0.04, -0.35);
-      pawCore.castShadow = true;
-      pawCore.receiveShadow = true;
-      palmGroup.add(pawCore);
+      const palmMesh = new THREE.Mesh(createHumanPalmGeometry(side), skinMat);
+      palmMesh.position.set(0, 0.02, -0.2);
+      palmMesh.castShadow = true;
+      palmMesh.receiveShadow = true;
+      palmGroup.add(palmMesh);
 
-      // Broad thumb-side thenar bridge so thumb blends organically into palm
-      const thumbSpec = specs[side === "RH" ? 0 : 4];
-      const thenar = new THREE.Mesh(new THREE.SphereGeometry(1.02, 16, 12), pawFurMat);
-      thenar.scale.set(1.08, 0.56, 1.38);
-      thenar.position.set(thumbSpec.knuckleX * 0.68, -0.08, -0.25);
-      thenar.castShadow = true;
-      palmGroup.add(thenar);
-
-      // Soft webbed knuckle mounds blending seamlessly into each finger base
+      // Subtle MCP knuckle mounds synced live to `knuckleSpread`
+      const knuckleMounds: THREE.Mesh[] = [];
       for (let i = 0; i < 5; i++) {
         const sp = specs[i];
-        const mound = new THREE.Mesh(
-          new THREE.SphereGeometry(sp.radius * 1.48, 12, 10),
-          pawFurMat,
-        );
-        mound.scale.set(1.12, 0.72, 1.32);
-        mound.position.set(sp.knuckleX * 0.94, sp.knuckleY + 0.04, sp.knuckleZ + 0.26);
-        mound.castShadow = true;
-        palmGroup.add(mound);
+        const kn = new THREE.Mesh(new THREE.SphereGeometry(sp.radius * 1.28, 12, 10), skinMat);
+        kn.position.set(sp.knuckleX, sp.knuckleY, sp.knuckleZ + 0.12);
+        kn.scale.set(1.12, 0.84, 1.2);
+        kn.castShadow = true;
+        palmGroup.add(kn);
+        knuckleMounds.push(kn);
       }
 
-      // Dark satin-leather central palmar pad underneath paw
-      const palmarPad = new THREE.Mesh(new THREE.SphereGeometry(0.98, 16, 12), padLeatherMat);
-      palmarPad.scale.set(1.36, 0.32, 0.92);
-      palmarPad.position.set(0, -0.32, -0.38);
-      palmGroup.add(palmarPad);
+      // Seamless thumb metacarpal thenar bridge connecting wrist edge straight to thumb MCP
+      const thumbBridge = new THREE.Mesh(createHumanPhalanxGeometry(1.0, 0.44, 0.36, false), skinMat);
+      thumbBridge.castShadow = true;
+      this.scene.add(thumbBridge);
       this.scene.add(palmGroup);
 
-      // 5 rigid, plump, non-stretching sculpted raccoon digits + clearly visible curved ivory claws!
+      // 5 slender articulated human pianist digits (`MCP->PIP->DIP->Tip` + neat glossy nails!)
       const fingers: FingerRig[] = [];
       for (let i = 0; i < 5; i++) {
         const sp = specs[i];
         const r = sp.radius;
 
-        const proximal = new THREE.Mesh(
-          createTaperedPhalanxGeometry(sp.len1, r * 1.1, r * 0.9, false),
-          pawFurMat,
-        );
-        proximal.castShadow = true;
+        if (sp.isThumb) {
+          const proximal = new THREE.Mesh(
+            createHumanPhalanxGeometry(sp.len1, r * 1.14, r * 0.96, false),
+            skinMat,
+          );
+          proximal.castShadow = true;
+          const pipJoint = new THREE.Mesh(new THREE.SphereGeometry(r * 0.94, 12, 10), skinMat);
+          pipJoint.castShadow = true;
 
-        const pipJoint = new THREE.Mesh(new THREE.SphereGeometry(r * 0.87, 12, 10), pawFurMat);
-        pipJoint.castShadow = true;
+          const distalGroup = new THREE.Group();
+          const distalMesh = new THREE.Mesh(
+            createHumanPhalanxGeometry(sp.len2, r * 0.94, r * 0.78, true),
+            skinMat,
+          );
+          distalMesh.castShadow = true;
+          distalGroup.add(distalMesh);
 
-        const distalGroup = new THREE.Group();
-        const distalMesh = new THREE.Mesh(
-          createTaperedPhalanxGeometry(sp.len2, r * 0.9, r * 0.76, true),
-          pawFurMat,
-        );
-        distalMesh.castShadow = true;
-        distalGroup.add(distalMesh);
+          // Neat glossy oval human thumbnail mounted flush on dorsal (+Z) tip
+          const nail = new THREE.Mesh(new THREE.SphereGeometry(r * 0.68, 12, 10), nailMat);
+          nail.scale.set(0.92, 1.08, 0.25);
+          nail.position.set(0, sp.len2 * 0.7, r * 0.66);
+          nail.rotation.x = 0.08;
+          distalGroup.add(nail);
 
-        // Soft glossy dark satin-leather underside fingertip pad (-Z is palmar side!)
-        const tipPad = new THREE.Mesh(new THREE.SphereGeometry(r * 0.74, 12, 10), padLeatherMat);
-        tipPad.scale.set(1.06, 1.1, 0.64);
-        tipPad.position.set(0, sp.len2 - r * 0.32, -r * 0.36);
-        tipPad.castShadow = true;
-        distalGroup.add(tipPad);
+          this.scene.add(proximal, pipJoint, distalGroup);
+          fingers.push({
+            spec: sp,
+            knuckleLocal: new THREE.Vector3(sp.knuckleX, sp.knuckleY, sp.knuckleZ),
+            proximal,
+            pipJoint,
+            middle: null,
+            dipJoint: null,
+            distalGroup,
+          });
+        } else {
+          const proximal = new THREE.Mesh(
+            createHumanPhalanxGeometry(sp.len1, r * 1.08, r * 0.9, false),
+            skinMat,
+          );
+          proximal.castShadow = true;
+          const pipJoint = new THREE.Mesh(new THREE.SphereGeometry(r * 0.89, 12, 10), skinMat);
+          pipJoint.castShadow = true;
 
-        // Clearly visible curved glossy ivory raccoon nail/claw on dorsal (+Z) tip edge!
-        const clawLen = sp.isThumb ? 0.62 : 0.72;
-        const clawGeo = createCurvedClawGeometry(r * 0.56, clawLen);
-        const clawMesh = new THREE.Mesh(clawGeo, clawMat);
-        clawMesh.position.set(0, sp.len2 * 0.68, r * 0.5);
-        clawMesh.castShadow = true;
-        distalGroup.add(clawMesh);
+          const middle = new THREE.Mesh(
+            createHumanPhalanxGeometry(sp.len2, r * 0.88, r * 0.78, false),
+            skinMat,
+          );
+          middle.castShadow = true;
+          const dipJoint = new THREE.Mesh(new THREE.SphereGeometry(r * 0.77, 12, 10), skinMat);
+          dipJoint.castShadow = true;
 
-        this.scene.add(proximal, pipJoint, distalGroup);
+          const distalGroup = new THREE.Group();
+          const distalMesh = new THREE.Mesh(
+            createHumanPhalanxGeometry(sp.len3, r * 0.76, r * 0.68, true),
+            skinMat,
+          );
+          distalMesh.castShadow = true;
+          distalGroup.add(distalMesh);
 
-        fingers.push({
-          spec: sp,
-          knuckleLocal: new THREE.Vector3(sp.knuckleX, sp.knuckleY, sp.knuckleZ),
-          proximal,
-          pipJoint,
-          distalGroup,
-        });
+          // Neat flush oval translucent rose-ivory human fingernail (NO animal claws!)
+          const nail = new THREE.Mesh(new THREE.SphereGeometry(r * 0.62, 12, 10), nailMat);
+          nail.scale.set(0.86, 1.05, 0.24);
+          nail.position.set(0, sp.len3 * 0.68, r * 0.56);
+          nail.rotation.x = 0.08;
+          distalGroup.add(nail);
+
+          this.scene.add(proximal, pipJoint, middle, dipJoint, distalGroup);
+          fingers.push({
+            spec: sp,
+            knuckleLocal: new THREE.Vector3(sp.knuckleX, sp.knuckleY, sp.knuckleZ),
+            proximal,
+            pipJoint,
+            middle,
+            dipJoint,
+            distalGroup,
+          });
+        }
       }
 
       return {
@@ -1623,13 +1709,16 @@ export class RaccoonPianoScene {
         forearm,
         wristCuff,
         palmGroup,
+        palmMesh,
+        knuckleMounds,
+        thumbBridge,
         fingers,
       };
     };
 
     const arms: Record<HandSide, ArmRig> = {
-      LH: buildArm("LH"),
-      RH: buildArm("RH"),
+      LH: buildHumanArm("LH"),
+      RH: buildHumanArm("RH"),
     };
 
     return { eyelidL, eyelidR, arms };
@@ -1654,8 +1743,8 @@ export class RaccoonPianoScene {
     this.fillLight.color.setHex(lc.fillColor);
     this.fillLight.intensity = lc.fillIntensity;
     this.renderer.toneMappingExposure = lc.exposure;
+    this.scene.environmentIntensity = lc.bg > 0x606060 ? 0.24 : 0.2;
     this.pianoCaseMat.color.setHex(lc.pianoCase);
-    this.pianoCaseMat.roughness = lc.pianoCaseRough;
     this.benchMat.color.setHex(lc.benchLeather);
 
     for (const kv of this.keyVisuals) {
@@ -1708,8 +1797,8 @@ export class RaccoonPianoScene {
     switch (this.angle) {
       case "hands": {
         const hx = Math.max(-18, Math.min(18, handCenterX));
-        this.desiredCamPos.set(hx * 0.45, 18.8, 12.6);
-        this.desiredCamTarget.set(hx * 0.65, 0.3, 0.4);
+        this.desiredCamPos.set(hx * 0.45, 17.6, 12.2);
+        this.desiredCamTarget.set(hx * 0.65, 0.35, 0.45);
         break;
       }
       case "overhead": {
@@ -1724,7 +1813,6 @@ export class RaccoonPianoScene {
       }
       case "stage":
       default: {
-        // Beloved 3/4 side-stage framing showcasing suited raccoon, paws, keys & hero backdrop!
         this.desiredCamPos.set(32.8, 16.8, 2.2);
         this.desiredCamTarget.set(-1.5, 2.2, 6.2);
         break;
@@ -1744,7 +1832,7 @@ export class RaccoonPianoScene {
 
     this.envManager.update(timeSec, frame.energy, reducedMotion);
 
-    // 1. Update all 88 pivoting 3D keys & subtle active contact rings
+    // 1. Update all 88 deeply pivoting keys & soft bloom contact glow
     for (let i = 0; i < this.keyVisuals.length; i++) {
       const kv = this.keyVisuals[i];
       const dep = frame.keyDepressions[i];
@@ -1753,38 +1841,37 @@ export class RaccoonPianoScene {
 
       if (owner === 1) {
         this._colorTmp.setHex(kv.spec.isBlack ? lc.rhBlack : lc.rhWhite);
-        kv.material.color.lerpColors(kv.baseColor, this._colorTmp, Math.min(1, dep * 1.15));
-        kv.ringMat.color.setHex(lc.rhRing);
-        kv.ringMat.opacity = Math.min(1, dep * 1.1) * lc.ringOpacity;
+        kv.material.color.lerpColors(kv.baseColor, this._colorTmp, Math.min(1, dep * 1.18));
+        kv.glowMat.color.setHex(lc.rhRing);
+        kv.glowMat.opacity = Math.min(1, dep * 1.15) * lc.ringOpacity * 0.72;
       } else if (owner === 2) {
         this._colorTmp.setHex(kv.spec.isBlack ? lc.lhBlack : lc.lhWhite);
-        kv.material.color.lerpColors(kv.baseColor, this._colorTmp, Math.min(1, dep * 1.15));
-        kv.ringMat.color.setHex(lc.lhRing);
-        kv.ringMat.opacity = Math.min(1, dep * 1.1) * lc.ringOpacity;
+        kv.material.color.lerpColors(kv.baseColor, this._colorTmp, Math.min(1, dep * 1.18));
+        kv.glowMat.color.setHex(lc.lhRing);
+        kv.glowMat.opacity = Math.min(1, dep * 1.15) * lc.ringOpacity * 0.72;
       } else if (owner === 3) {
         this._colorTmp.setHex(lc.userKey);
-        kv.material.color.lerpColors(kv.baseColor, this._colorTmp, Math.min(1, dep * 1.15));
-        kv.ringMat.color.setHex(lc.rhRing);
-        kv.ringMat.opacity = Math.min(1, dep * 1.1) * lc.ringOpacity;
+        kv.material.color.lerpColors(kv.baseColor, this._colorTmp, Math.min(1, dep * 1.18));
+        kv.glowMat.color.setHex(lc.rhRing);
+        kv.glowMat.opacity = Math.min(1, dep * 1.15) * lc.ringOpacity * 0.72;
       } else {
         kv.material.color.copy(kv.baseColor);
-        kv.ringMat.opacity = 0;
+        kv.glowMat.opacity = 0;
       }
     }
 
-    // 2. Sustain pedal + right hind paw pressing cleanly in sync
+    // 2. Sustain pedal + right hind foot sync
     this.sustainPedalMesh.rotation.x = frame.sustainPedal * 0.24;
     this.rightHindPawPivot.rotation.x = frame.sustainPedal * 0.22;
     this.rightHindPawPivot.position.y = -11.3 - frame.sustainPedal * 0.65;
 
-    // 3. Raccoon torso, head, blinking eyelids, ears & swaying ringed tail
+    // 3. Expressive raccoon torso, head, blinking eyelids, cupped ears & swaying tail
     this.torsoGroup.position.set(frame.torsoX, -4.5, 14.8);
     this.torsoGroup.rotation.set(-frame.torsoLean, frame.torsoYaw, 0);
-
     this.headGroup.rotation.set(-frame.headPitch, frame.headYaw, frame.headTilt);
 
     const showLid = frame.blink > 0.03;
-    const lidRotX = -0.9 + frame.blink * 1.5;
+    const lidRotX = -0.92 + frame.blink * 1.5;
     this.eyelidL.visible = showLid;
     this.eyelidR.visible = showLid;
     this.eyelidL.rotation.x = lidRotX;
@@ -1798,7 +1885,7 @@ export class RaccoonPianoScene {
     this.tailPivot.rotation.z = frame.tailWag;
     this.torsoGroup.updateMatrixWorld(true);
 
-    // 4. Both tailored arms, French cuffs & 10 rigid non-stretching raccoon digits with curved claws
+    // 4. Both tailored sleeves, French cuffs & 10 rigid 3-phalanx human pianist digits
     this.updateArm(this.arms.LH, frame.hands.LH);
     this.updateArm(this.arms.RH, frame.hands.RH);
 
@@ -1837,21 +1924,45 @@ export class RaccoonPianoScene {
 
     placeSleeveMesh(arm.upperArm, this._rootWorld, this._jointWorld);
     arm.elbowJoint.position.copy(this._jointWorld);
-    placeSleeveMesh(arm.forearm, this._jointWorld, this._targetWorld);
 
-    // Align French shirt cuff seamlessly along forearm axis ending at wrist
+    // Stop dark jacket sleeve cleanly behind the white French shirt cuff (`2.26` units from palm)
+    _tmpDir.subVectors(this._jointWorld, this._targetWorld).normalize();
+    _tmpTipCenter.copy(this._targetWorld).addScaledVector(_tmpDir, 2.26);
+    placeSleeveMesh(arm.forearm, this._jointWorld, _tmpTipCenter);
+
+    // Align crisp zero-overlap French shirt cuff + human wrist
     arm.wristCuff.position.copy(this._targetWorld);
     arm.wristCuff.lookAt(this._jointWorld);
 
-    // Orient sculpted furry raccoon paw back above keys
+    // Scale human palm width organically with knuckleSpread so fingers NEVER float detached!
     arm.palmGroup.position.copy(this._palmPos);
     arm.palmGroup.rotation.set(pose.palmPitch, 0, pose.palmRoll);
+    arm.palmMesh.scale.set(0.96 + (pose.knuckleSpread - 1.0) * 0.88, 1.0, 1.0);
+    for (let i = 0; i < 5; i++) {
+      arm.knuckleMounds[i].position.x = arm.fingers[i].knuckleLocal.x * pose.knuckleSpread;
+    }
     arm.palmGroup.updateMatrixWorld(true);
 
-    // 5 strictly rigid, non-stretching arched raccoon digits + dorsal curved ivory claws
+    // Connect thumb metacarpal bridge seamlessly from palm wrist-side to live thumb MCP!
+    const thumbIdx = arm.side === "RH" ? 0 : 4;
+    const thumbRig = arm.fingers[thumbIdx];
+    _tmpMid
+      .set(sign * 0.58, -0.1, 0.72)
+      .applyMatrix4(arm.palmGroup.matrixWorld);
+    this._knuckleWorld
+      .set(
+        thumbRig.knuckleLocal.x * pose.knuckleSpread,
+        thumbRig.knuckleLocal.y,
+        thumbRig.knuckleLocal.z,
+      )
+      .applyMatrix4(arm.palmGroup.matrixWorld);
+    placeSleeveMesh(arm.thumbBridge, _tmpMid, this._knuckleWorld);
+
+    // 5 strictly rigid articulated human pianist digits (zero gap, zero stretch, forward arch!)
     for (let i = 0; i < 5; i++) {
       const rig = arm.fingers[i];
       const fTarget = pose.fingers[i];
+      const sp = rig.spec;
 
       this._knuckleWorld
         .set(
@@ -1861,28 +1972,54 @@ export class RaccoonPianoScene {
         )
         .applyMatrix4(arm.palmGroup.matrixWorld);
 
-      // Slight +0.16 Y lift places fleshy underside pad flush ON the exact key surface
-      _tmpA.set(fTarget.tip.x, fTarget.tip.y + 0.16, fTarget.tip.z);
+      const rTip = sp.radius * (sp.isThumb ? 0.78 : 0.68);
+      // Center of fleshy fingertip pad sits just above exact key surface -> ZERO floating gap!
+      _tmpTipCenter.set(fTarget.tip.x, fTarget.tip.y + rTip * 0.72, fTarget.tip.z);
 
-      if (rig.spec.isThumb) {
-        this._fingerPole.set(arm.side === "RH" ? -0.34 : 0.34, 0.92, 0.22).normalize();
+      if (sp.isThumb) {
+        // 2-phalanx opposable human thumb curving softly forward-and-outward
+        this._fingerPole.set(arm.side === "RH" ? -0.38 : 0.38, 0.86, -0.32).normalize();
+        solveRigidTwoBoneIK(
+          this._knuckleWorld,
+          _tmpTipCenter,
+          this._fingerPole,
+          sp.len1,
+          sp.len2,
+          this._jointWorld,
+          _tmpBend,
+        );
+        orientRigidDorsalBone(rig.proximal, this._knuckleWorld, this._jointWorld, _tmpBend);
+        rig.pipJoint.position.copy(this._jointWorld);
+        orientRigidDorsalBone(rig.distalGroup, this._jointWorld, _tmpTipCenter, _tmpBend);
       } else {
-        this._fingerPole.set(0.0, 1.0, 0.18).normalize();
+        // 3-phalanx slender human finger: MCP -> forward-up PIP -> DIP -> flush TipCenter!
+        const { dip } = computeDistalAndDip(
+          { x: _tmpTipCenter.x, y: _tmpTipCenter.y, z: _tmpTipCenter.z },
+          { x: this._knuckleWorld.x, y: this._knuckleWorld.y, z: this._knuckleWorld.z },
+          sp,
+          fTarget.pressBlend,
+          fTarget.strikeImpulse,
+        );
+        _tmpDipWorld.set(dip.x, dip.y, dip.z);
+
+        // Forward-up dorsal pole (-Z toward keys!) produces natural graceful pianistic arch
+        this._fingerPole.set(0.0, 0.88, -0.47).normalize();
+        solveRigidTwoBoneIK(
+          this._knuckleWorld,
+          _tmpDipWorld,
+          this._fingerPole,
+          sp.len1,
+          sp.len2,
+          this._jointWorld,
+          _tmpBend,
+        );
+
+        orientRigidDorsalBone(rig.proximal, this._knuckleWorld, this._jointWorld, _tmpBend);
+        rig.pipJoint.position.copy(this._jointWorld);
+        orientRigidDorsalBone(rig.middle!, this._jointWorld, _tmpDipWorld, _tmpBend);
+        rig.dipJoint!.position.copy(_tmpDipWorld);
+        orientRigidDorsalBone(rig.distalGroup, _tmpDipWorld, _tmpTipCenter, _tmpBend);
       }
-
-      solveRigidTwoBoneIK(
-        this._knuckleWorld,
-        _tmpA,
-        this._fingerPole,
-        rig.spec.len1,
-        rig.spec.len2,
-        this._jointWorld,
-        _tmpBend,
-      );
-
-      orientRigidDorsalBone(rig.proximal, this._knuckleWorld, this._jointWorld, _tmpBend);
-      rig.pipJoint.position.copy(this._jointWorld);
-      orientRigidDorsalBone(rig.distalGroup, this._jointWorld, _tmpA, _tmpBend);
     }
   }
 
@@ -1906,7 +2043,6 @@ export class RaccoonPianoScene {
     this.pointerStartX = e.clientX;
     this.pointerStartY = e.clientY;
     this.activePointerId = e.pointerId;
-
     const hit = this.raycastKey(e.clientX, e.clientY);
     this.pressedMidi = hit ? hit.midi : null;
   };
@@ -1987,6 +2123,7 @@ export class RaccoonPianoScene {
     dom.removeEventListener("wheel", this.handleWheel);
 
     this.envManager.dispose();
+    this.envRT.dispose();
 
     this.scene.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {

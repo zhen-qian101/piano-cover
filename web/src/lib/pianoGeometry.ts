@@ -19,7 +19,7 @@ export const WHITE_KEY_HEIGHT = 0.72;
 export const WHITE_KEY_TOP_Y = 0.0;
 export const WHITE_KEY_CENTER_Z = 0.0;
 export const WHITE_KEY_STRIKE_Z = 1.72;
-export const WHITE_KEY_MAX_DIP_RAD = 0.056;
+export const WHITE_KEY_MAX_DIP_RAD = 0.095;
 
 export const BLACK_KEY_WIDTH = 0.58;
 export const BLACK_KEY_LENGTH = 3.95;
@@ -27,7 +27,7 @@ export const BLACK_KEY_HEIGHT = 0.54;
 export const BLACK_KEY_TOP_Y = 0.52;
 export const BLACK_KEY_CENTER_Z = -1.125;
 export const BLACK_KEY_STRIKE_Z = 0.25;
-export const BLACK_KEY_MAX_DIP_RAD = 0.052;
+export const BLACK_KEY_MAX_DIP_RAD = 0.088;
 
 const BLACK_CLASSES = new Set([1, 3, 6, 8, 10]);
 
