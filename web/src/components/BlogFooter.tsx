@@ -19,7 +19,7 @@ export function BlogFooter() {
           <dl className="colophon-specs">
             <div className="colophon-spec-row">
               <dt>Playback</dt>
-              <dd>Live MIDI-synced 2D suited raccoon pianist &amp; 5-wire acoustic strings</dd>
+              <dd>Live MIDI-synced 3D suited raccoon pianist &amp; 5-wire acoustic strings</dd>
             </div>
             <div className="colophon-spec-row">
               <dt>Synth</dt>

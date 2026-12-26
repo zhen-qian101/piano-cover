@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, m } from "motion/react";
 import {
   ArrowDown,
@@ -30,7 +30,10 @@ import {
 import type { ThemeMode, Track, ViewMode } from "../types";
 import { AcousticStringsCanvas, type ActiveNoteInfo } from "./AcousticStringsCanvas";
 import { MidiScrubber } from "./MidiScrubber";
-import { RaccoonPianoStage } from "./RaccoonPianoStage";
+
+const RaccoonPianoStage = lazy(() =>
+  import("./RaccoonPianoStage").then((mod) => ({ default: mod.RaccoonPianoStage })),
+);
 
 interface EntryStageProps {
   track: Track;
@@ -691,7 +694,7 @@ export function EntryStage({
             </div>
           ) : null}
 
-          {/* Shared <audio> element stays mounted across Dalmatian & Score modes for seamless playback */}
+          {/* Shared <audio> element stays mounted across Raccoon & Score modes for seamless playback */}
           <audio
             ref={(node) => {
               audioRef.current = node;
@@ -718,19 +721,27 @@ export function EntryStage({
             }}
           />
 
-          {/* Raccoon 2D Concert Recital mode (default) */}
+          {/* Raccoon 3D Concert Recital mode (default) */}
           <div className="recital-panel" hidden={mode !== "recital"}>
             {mode === "recital" ? (
-              <RaccoonPianoStage
-                parsedMidi={parsedMidi}
-                getPlaybackTime={getPlaybackTime}
-                isPlaying={isAudioPlaying}
-                hasAudio={Boolean(audioUrl)}
-                tempoBpm={clampedBpm}
-                theme={theme}
-                focusMode={focusMode}
-                onTogglePlay={toggleAudio}
-              />
+              <Suspense
+                fallback={
+                  <div className="raccoon-stage raccoon-loading" aria-busy="true">
+                    <span className="eyebrow">Preparing 3D Raccoon Recital Stage…</span>
+                  </div>
+                }
+              >
+                <RaccoonPianoStage
+                  parsedMidi={parsedMidi}
+                  getPlaybackTime={getPlaybackTime}
+                  isPlaying={isAudioPlaying}
+                  hasAudio={Boolean(audioUrl)}
+                  tempoBpm={clampedBpm}
+                  theme={theme}
+                  focusMode={focusMode}
+                  onTogglePlay={toggleAudio}
+                />
+              </Suspense>
             ) : null}
 
             <div className="recital-console-wrap">{renderAudioConsole()}</div>

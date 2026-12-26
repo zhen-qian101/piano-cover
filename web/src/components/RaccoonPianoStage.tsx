@@ -1,15 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Building2, Coffee, Home, Lamp, Play, Sparkles } from "lucide-react";
+import { Building2, Coffee, Home, Lamp, Play, RotateCcw, Sparkles } from "lucide-react";
 import { formatMidiPitch, type ParsedMidi } from "../lib/midi";
-import { PianistAnimator, buildFingeringPlan } from "../lib/pianoFingering";
+import { PianistAnimator, buildFingeringPlan, type PianistFrame } from "../lib/pianoFingering";
+import { BLACK_KEYS, KEYBOARD_HALF_WIDTH, WHITE_KEYS } from "../lib/pianoGeometry";
 import { FeltPianoSynth } from "../lib/pianoSynth";
 import {
   BACKDROP_OPTIONS,
   BACKDROP_STORAGE_KEY,
   type BackdropId,
   type CameraAngle,
-} from "../lib/raccoonBackgrounds";
-import { RaccoonPianoRenderer } from "../lib/raccoonRenderer";
+} from "../lib/raccoonEnvironments";
+import { RaccoonPianoScene } from "../lib/raccoonScene";
 import type { ThemeMode } from "../types";
 
 interface RaccoonPianoStageProps {
@@ -63,6 +64,83 @@ function renderBackdropIcon(id: BackdropId) {
   }
 }
 
+/** Graceful 2D Canvas fallback only if WebGL cannot be initialized. */
+function renderFallback2D(
+  canvas: HTMLCanvasElement,
+  frame: PianistFrame,
+  theme: ThemeMode,
+): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, canvas.clientWidth);
+  const h = Math.max(1, canvas.clientHeight);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  ctx.save();
+  ctx.scale(dpr, dpr);
+
+  const isDark = theme === "dark";
+  ctx.fillStyle = isDark ? "#120d10" : "#e8e1d5";
+  ctx.fillRect(0, 0, w, h);
+
+  const padX = Math.max(14, w * 0.04);
+  const kbW = w - padX * 2;
+  const kbH = Math.min(130, h * 0.42);
+  const kbY = h - kbH - Math.max(24, h * 0.12);
+  const scaleX = kbW / (KEYBOARD_HALF_WIDTH * 2);
+  const worldToX = (wx: number) => padX + (wx + KEYBOARD_HALF_WIDTH) * scaleX;
+
+  for (const wk of WHITE_KEYS) {
+    const dep = frame.keyDepressions[wk.index];
+    const owner = frame.keyHandOwner[wk.index];
+    const x = worldToX(wk.centerX - wk.width * 0.5);
+    const kw = wk.width * scaleX;
+    ctx.fillStyle =
+      owner === 1
+        ? isDark
+          ? "#f0c263"
+          : "#d8a84a"
+        : owner === 2
+          ? isDark
+            ? "#889cb0"
+            : "#6f7e8d"
+          : isDark
+            ? "#ece8df"
+            : "#fcfaf4";
+    ctx.fillRect(x, kbY + dep * 4, kw, kbH - dep * 2);
+    ctx.strokeStyle = isDark ? "#232320" : "#cfc9bc";
+    ctx.lineWidth = 0.7;
+    ctx.strokeRect(x, kbY + dep * 4, kw, kbH - dep * 2);
+  }
+
+  for (const bk of BLACK_KEYS) {
+    const dep = frame.keyDepressions[bk.index];
+    const owner = frame.keyHandOwner[bk.index];
+    const x = worldToX(bk.centerX - bk.width * 0.5);
+    const kw = bk.width * scaleX;
+    ctx.fillStyle =
+      owner === 1
+        ? isDark
+          ? "#f6d383"
+          : "#e8c16c"
+        : owner === 2
+          ? isDark
+            ? "#a4b8cc"
+            : "#8da0b2"
+          : "#141413";
+    ctx.fillRect(x, kbY + dep * 3.5, kw, kbH * 0.62);
+  }
+
+  ctx.fillStyle = isDark ? "rgba(244,243,238,0.7)" : "rgba(11,11,11,0.7)";
+  ctx.font = "11px 'IBM Plex Mono', monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("2D keyboard fallback active (WebGL unavailable)", w * 0.5, 28);
+  ctx.restore();
+}
+
 export function RaccoonPianoStage({
   parsedMidi,
   getPlaybackTime,
@@ -73,13 +151,12 @@ export function RaccoonPianoStage({
   focusMode,
   onTogglePlay,
 }: RaccoonPianoStageProps) {
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const rendererRef = useRef<RaccoonPianoRenderer | null>(null);
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const fallbackCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sceneRef = useRef<RaccoonPianoScene | null>(null);
   const animatorRef = useRef<PianistAnimator | null>(null);
   const synthRef = useRef<FeltPianoSynth | null>(null);
   const userKeysRef = useRef<Map<number, number>>(new Map());
-  const pressedKeyRef = useRef<number | null>(null);
   const getTimeRef = useRef(getPlaybackTime);
   const isPlayingRef = useRef(isPlaying);
   const tempoRef = useRef(tempoBpm);
@@ -89,19 +166,19 @@ export function RaccoonPianoStage({
 
   const [angle, setAngle] = useState<CameraAngle>("stage");
   const [backdrop, setBackdrop] = useState<BackdropId>(readInitialBackdrop);
+  const [isManualOrbit, setIsManualOrbit] = useState(false);
+  const [webglFailed, setWebglFailed] = useState(false);
   const [hud, setHud] = useState<{ rh: string; lh: string; pedal: boolean }>({
     rh: "",
     lh: "",
     pedal: false,
   });
 
-  const angleRef = useRef(angle);
   const backdropRef = useRef(backdrop);
   getTimeRef.current = getPlaybackTime;
   isPlayingRef.current = isPlaying;
   tempoRef.current = tempoBpm;
   themeRef.current = theme;
-  angleRef.current = angle;
   backdropRef.current = backdrop;
 
   const plan = useMemo(() => buildFingeringPlan(parsedMidi), [parsedMidi]);
@@ -135,33 +212,48 @@ export function RaccoonPianoStage({
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
+  // Sync theme, backdrop, and camera angle into live WebGL scene without recreating context
   useEffect(() => {
-    const wrap = wrapRef.current;
-    const canvas = canvasRef.current;
-    if (!wrap || !canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    sceneRef.current?.setTheme(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    sceneRef.current?.setBackdrop(backdrop);
+  }, [backdrop]);
+
+  useEffect(() => {
+    sceneRef.current?.setCameraPreset(angle);
+  }, [angle]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
 
     if (!animatorRef.current) animatorRef.current = new PianistAnimator(plan);
-    if (!rendererRef.current) rendererRef.current = new RaccoonPianoRenderer();
 
-    const syncCanvasSize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const cw = Math.max(1, wrap.clientWidth);
-      const ch = Math.max(1, wrap.clientHeight);
-      const pw = Math.round(cw * dpr);
-      const ph = Math.round(ch * dpr);
-      if (canvas.width !== pw || canvas.height !== ph) {
-        canvas.width = pw;
-        canvas.height = ph;
-      }
-      return { cw, ch, dpr };
-    };
-
-    const ro = new ResizeObserver(() => {
-      syncCanvasSize();
-    });
-    ro.observe(wrap);
+    let scene: RaccoonPianoScene | null = null;
+    try {
+      scene = new RaccoonPianoScene(host, themeRef.current, backdropRef.current, {
+        onKeyDown: (midi, vel) => {
+          if (!synthRef.current) synthRef.current = new FeltPianoSynth();
+          synthRef.current.noteOn(midi, vel);
+          userKeysRef.current.set(midi, vel);
+        },
+        onKeyUp: (midi) => {
+          synthRef.current?.noteOff(midi);
+          userKeysRef.current.delete(midi);
+        },
+        onManualOrbitChange: (manual) => {
+          setIsManualOrbit(manual);
+        },
+      });
+      scene.snapCameraNow();
+      sceneRef.current = scene;
+      setWebglFailed(false);
+    } catch {
+      sceneRef.current = null;
+      setWebglFailed(true);
+    }
 
     let rafId = 0;
     let lastNow = performance.now();
@@ -184,18 +276,11 @@ export function RaccoonPianoStage({
         userKeys: userKeysRef.current,
       });
 
-      const { cw, ch, dpr } = syncCanvasSize();
-      ctx.save();
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      rendererRef.current!.render(ctx, cw, ch, frame, {
-        angle: angleRef.current,
-        backdrop: backdropRef.current,
-        theme: themeRef.current,
-        timeSec: now / 1000,
-        dt,
-        reducedMotion: reducedMotionRef.current,
-      });
-      ctx.restore();
+      if (sceneRef.current) {
+        sceneRef.current.render(frame, dt, now / 1000, reducedMotionRef.current);
+      } else if (fallbackCanvasRef.current) {
+        renderFallback2D(fallbackCanvasRef.current, frame, themeRef.current);
+      }
 
       const rhSig = frame.activeRhPitches.slice(0, 5).join(",");
       const lhSig = frame.activeLhPitches.slice(0, 5).join(",");
@@ -232,33 +317,13 @@ export function RaccoonPianoStage({
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
       if (rafId) window.cancelAnimationFrame(rafId);
-      ro.disconnect();
+      sceneRef.current?.dispose();
+      sceneRef.current = null;
       synthRef.current?.dispose();
       synthRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  const releasePressedKey = () => {
-    const prev = pressedKeyRef.current;
-    if (prev !== null) {
-      pressedKeyRef.current = null;
-      synthRef.current?.noteOff(prev);
-      userKeysRef.current.delete(prev);
-    }
-  };
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0 && e.pointerType === "mouse") return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const hit = rendererRef.current?.hitTestKey(e.clientX - rect.left, e.clientY - rect.top);
-    if (hit === null || hit === undefined) return;
-    if (!synthRef.current) synthRef.current = new FeltPianoSynth();
-    releasePressedKey();
-    pressedKeyRef.current = hit;
-    synthRef.current.noteOn(hit, 0.8);
-    userKeysRef.current.set(hit, 0.8);
-  };
 
   const midiCount = parsedMidi?.notes.length ?? 0;
 
@@ -266,7 +331,7 @@ export function RaccoonPianoStage({
     <section
       className={`raccoon-stage${focusMode ? " is-focus" : ""}`}
       data-testid="raccoon-piano-stage"
-      aria-label="2D illustrated raccoon in a suit playing 88-key concert grand piano"
+      aria-label="3D suited raccoon playing 88-key concert grand piano"
     >
       <div className="raccoon-toolbar">
         <div className="raccoon-hud-left">
@@ -311,12 +376,30 @@ export function RaccoonPianoStage({
                 key={a.id}
                 type="button"
                 className="raccoon-cam-btn"
-                aria-pressed={angle === a.id}
-                onClick={() => setAngle(a.id)}
+                aria-pressed={angle === a.id && !isManualOrbit}
+                onClick={() => {
+                  setAngle(a.id);
+                  setIsManualOrbit(false);
+                  sceneRef.current?.setCameraPreset(a.id);
+                }}
               >
                 {a.label}
               </button>
             ))}
+            {isManualOrbit ? (
+              <button
+                type="button"
+                className="raccoon-cam-btn raccoon-reset-btn"
+                aria-label="Reset camera view"
+                onClick={() => {
+                  setIsManualOrbit(false);
+                  sceneRef.current?.resetCamera();
+                }}
+              >
+                <RotateCcw size={11} strokeWidth={1.7} aria-hidden="true" />
+                <span>Reset</span>
+              </button>
+            ) : null}
           </div>
         </div>
       </div>
@@ -339,16 +422,14 @@ export function RaccoonPianoStage({
         </div>
       </div>
 
-      <div ref={wrapRef} className="raccoon-canvas-wrap">
-        <canvas
-          ref={canvasRef}
-          className="raccoon-canvas"
-          aria-label="Animated raccoon in a suit playing 88 piano keys in sync with MIDI"
-          onPointerDown={handlePointerDown}
-          onPointerUp={releasePressedKey}
-          onPointerCancel={releasePressedKey}
-          onPointerLeave={releasePressedKey}
-        />
+      <div ref={hostRef} className="raccoon-canvas-wrap">
+        {webglFailed ? (
+          <canvas
+            ref={fallbackCanvasRef}
+            className="raccoon-canvas"
+            aria-label="2D fallback piano keyboard"
+          />
+        ) : null}
 
         {hasAudio && !isPlaying ? (
           <button
@@ -365,7 +446,7 @@ export function RaccoonPianoStage({
         ) : null}
 
         <div className="raccoon-hint" aria-hidden="true">
-          Click keys to play · 88-key MIDI sync
+          Drag to orbit · Click keys to play
         </div>
       </div>
     </section>

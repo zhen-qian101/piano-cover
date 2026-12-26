@@ -1482,6 +1482,19 @@ html[data-theme="dark"] .score-spread.is-two-page .score-leaf--right {
   color: var(--bg);
 }
 
+.raccoon-reset-btn {
+  border-style: dashed;
+}
+
+.raccoon-loading {
+  min-height: 360px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  color: var(--ink-secondary);
+}
+
 /* Scene background selector strip */
 .raccoon-backdrop-bar {
   display: flex;
@@ -1568,7 +1581,11 @@ html[data-theme="dark"] .score-spread.is-two-page .score-leaf--right {
   display: block;
   width: 100%;
   height: 100%;
-  cursor: pointer;
+  cursor: grab;
+}
+
+.raccoon-canvas:active {
+  cursor: grabbing;
 }
 
 .raccoon-play-overlay {
