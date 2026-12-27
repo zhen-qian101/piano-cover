@@ -63,5 +63,5 @@ jobs:
       - name: Smoke test live site
         if: steps.cf_auth.outputs.ready == 'true'
         run: |
-          curl -fsSI https://piano-cover.qianzhen0203.workers.dev/ >/dev/null
-          curl -fsS https://piano-cover.qianzhen0203.workers.dev/api/tracks >/dev/null
+          curl -fsSI https://piano-cover.theoddssinging.workers.dev/ >/dev/null
+          curl -fsS https://piano-cover.theoddssinging.workers.dev/api/tracks >/dev/null

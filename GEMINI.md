@@ -26,7 +26,7 @@ pip install -e ".[ml,stems,omr]"
 
 ## Live Showcase & Request Queue
 
-- **URL:** `https://piano-cover.qianzhen0203.workers.dev` (Vite + React + TypeScript black-and-white minimalist personal blog under `web/`, deployed on Cloudflare Workers with Static Assets, D1, and R2).
+- **URL:** `https://piano-cover.theoddssinging.workers.dev` (Vite + React + TypeScript black-and-white minimalist personal blog under `web/`, deployed on Cloudflare Workers with Static Assets, D1, and R2).
 - **Request workflow:** Login-gated submission stored in D1 (`POST /api/requests`), fulfilled locally by the 1-minute cron poller (`scripts/run_request_poller.sh` -> `scripts/request_daemon.py`) spawning a scoped headless `agy -p` session per request (with direct fallback), uploading artifacts to R2, and registering the track in D1. See [docs/REQUEST_QUEUE.md](./docs/REQUEST_QUEUE.md).
 - **Media hygiene:** `web/public/media/` is git-ignored so derived copyrighted MIDI/MusicXML/SVG/PDF/audio/video stay local and on Cloudflare Assets/R2 rather than the public GitHub repo.
 

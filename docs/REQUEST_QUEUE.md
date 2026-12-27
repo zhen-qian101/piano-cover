@@ -1,7 +1,7 @@
 # Request Queue & Local Worker Architecture
 
 This document describes the end-to-end song-request pipeline connecting the public
-Cloudflare Worker (`https://piano-cover.qianzhen0203.workers.dev`) to the local
+Cloudflare Worker (`https://piano-cover.theoddssinging.workers.dev`) to the local
 RTX 5090 fulfillment runner.
 
 ## Architecture

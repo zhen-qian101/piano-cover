@@ -4,7 +4,7 @@
 [![Deploy Web](https://github.com/zhen-qian101/piano-cover/actions/workflows/deploy-web.yml/badge.svg)](https://github.com/zhen-qian101/piano-cover/actions/workflows/deploy-web.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-black.svg)](./LICENSE)
-[![Live Showcase](https://img.shields.io/badge/live-piano--cover.qianzhen0203.workers.dev-111111)](https://piano-cover.qianzhen0203.workers.dev)
+[![Live Showcase](https://img.shields.io/badge/live-piano--cover.theoddssinging.workers.dev-111111)](https://piano-cover.theoddssinging.workers.dev)
 
 Convert songs into playable, expressive **piano covers** — producing **2-track MIDI (with CC64 sustain pedal)**, **studio-rendered piano WAV/MP3**, **engraved Grand Staff MusicXML / SVG / PDF sheet music**, and optional **1080p60 HDR GPU or CPU falling-notes MP4 video** — from:
 
@@ -12,7 +12,7 @@ Convert songs into playable, expressive **piano covers** — producing **2-track
 - **Audio & video** (`.mp3`, `.wav`, `.flac`, `.m4a`, `.ogg`, `.mp4`, `.mkv`, `.webm`, and user-supplied URLs via `ffmpeg` / `yt-dlp`)
 - **Live Spotify playback** (ToS- & DRM-compliant PKCE metadata + local PipeWire loopback recording)
 
-> **Live Showcase — *Piano Notes / zhen*:** **[piano-cover.qianzhen0203.workers.dev](https://piano-cover.qianzhen0203.workers.dev)**
+> **Live Showcase — *Piano Notes / zhen*:** **[piano-cover.theoddssinging.workers.dev](https://piano-cover.theoddssinging.workers.dev)**
 > Monochrome personal monograph built with Vite + React 19 + TypeScript + Motion + Three.js, featuring a wax-crayon **Raccoon Recital** stage synced to real MIDI fingering, Verovio score spreads, downloadable archive bundles, and a login-gated song-request queue backed by Cloudflare D1 + R2.
 >
 > **Docs:** [AGENTS.md](./AGENTS.md) · [RESEARCH.md](./docs/RESEARCH.md) · [VIDEO_AND_AUDIO_RENDERING.md](./docs/VIDEO_AND_AUDIO_RENDERING.md) · [GOOGLE_FLOW_FEASIBILITY.md](./docs/GOOGLE_FLOW_FEASIBILITY.md) · [REQUEST_QUEUE.md](./docs/REQUEST_QUEUE.md) · [HUMAN_EXPRESSIVE_PIANO_RESEARCH.md](./docs/HUMAN_EXPRESSIVE_PIANO_RESEARCH.md) · [SPOTIFY_SETUP.md](./docs/SPOTIFY_SETUP.md)
@@ -45,7 +45,7 @@ flowchart LR
 
 ## Live Showcase & Raccoon Recital Stage (`web/`)
 
-Explore the deployed site at **[https://piano-cover.qianzhen0203.workers.dev](https://piano-cover.qianzhen0203.workers.dev)** — a full-page minimalist monochrome concert monograph built with **Vite + React 19 + TypeScript + Motion + Three.js**:
+Explore the deployed site at **[https://piano-cover.theoddssinging.workers.dev](https://piano-cover.theoddssinging.workers.dev)** — a full-page minimalist monochrome concert monograph built with **Vite + React 19 + TypeScript + Motion + Three.js**:
 
 - **Editorial monograph UX:** Light/dark **Invert** toggle, Concert-Hall **Focus** mode (`[F]`), interactive MIDI note-density scrubber, acoustic-string canvas visualizer, and responsive desktop + mobile (portrait & landscape) layouts.
 - **Wax-Crayon Raccoon Recital Stage (`RaccoonPianoStage`):**

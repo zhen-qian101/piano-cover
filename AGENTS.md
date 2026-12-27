@@ -49,7 +49,7 @@ web/                     # Vite + React + TS minimalist B&W personal blog + Clou
 scripts/                 # Showcase renderers, Cloudflare API client & local `agy` request poller
 ```
 
-Live showcase: `https://piano-cover.qianzhen0203.workers.dev` (public streaming/downloads + login-gated song-request workflow backed by Cloudflare D1, R2, and `scripts/request_daemon.py`).
+Live showcase: `https://piano-cover.theoddssinging.workers.dev` (public streaming/downloads + login-gated song-request workflow backed by Cloudflare D1, R2, and `scripts/request_daemon.py`).
 
 ## Hard Invariants
 
