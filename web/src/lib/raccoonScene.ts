@@ -1,16 +1,20 @@
 /**
- * Hybrid static-angle wax-crayon storybook stage rendering:
- * - Real 3D Three.js Concert Grand Piano textured entirely with seamless
- *   Nano Banana wax-crayon surfaces (ebony case, ivory keys, wood/brass harp,
- *   open hand-drawn sheet music book), matte Lambert shading (zero plastic
- *   gloss), chunky backface outer contours, and jittered hand-sketched crayon
- *   edge outlines.
- * - Full Nano Banana wax-crayon raccoon & articulated human hands composited
- *   via `RaccoonPainterlyLayer` in exact lockstep with the biomechanical FK solver.
- * - Curated static angles (`Stage`, `Hands`, `Overhead`, `Side`) with NO 360° orbit.
+ * Hybrid static-angle wax-crayon storybook stage rendering inside a unified Three.js
+ * depth space:
+ * - Real 3D Concert Grand Piano textured with seamless Nano Banana wax-crayon surfaces,
+ *   matte Lambert shading, chunky backface outer contours, and jittered crayon edges.
+ * - Nano Banana wax-crayon raccoon planes positioned in 3D space (blinking head,
+ *   animated tail, overhead view) with exact armhole anchors.
+ * - Continuous 3D wax-crayon tuxedo sleeves (progressive forearm twist + charcoal
+ *   ink contours), tailored 3D French shirt cuffs, and MIT-licensed 25-bone WebXR
+ *   `SkinnedMesh` hands upgraded with code-driven anatomical shading, fingernails,
+ *   joint creases, 10 knuckle/pad morph targets, and live-skinned ink contours.
+ * - Crisp 2D wax-crayon room backdrops (`bgCanvas`) and unifying chalk-fleck +
+ *   sketchbook paper-tooth overlay (`fgCanvas`) across 4 curated static angles.
  */
 
 import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
   KEYBOARD_HALF_WIDTH,
   KEY_BACK_Z,
@@ -18,23 +22,242 @@ import {
   type PianoKeyGeometry,
 } from "./pianoGeometry";
 import {
+  FINGER_SPECS_BY_HAND,
+  WEBXR_HAND_SCALE,
   WEBXR_WRIST_LOCAL,
-  type HandPose,
+  type FingerGeomSpec,
   type HandSide,
   type PianistFrame,
 } from "./pianoFingering";
+import { enhanceWebXrHandMesh } from "./handRigMesh";
 import {
   RaccoonEnvironmentManager,
   type BackdropId,
   type CameraAngle,
 } from "./raccoonEnvironments";
-import {
-  RaccoonPainterlyLayer,
-  type Finger2D,
-  type Hand2D,
-  type Pt2,
-} from "./raccoonPainterlyLayer";
+import { RaccoonPainterlyLayer } from "./raccoonPainterlyLayer";
 import type { ThemeMode } from "../types";
+
+const FINGER_NAMES_BY_HAND: Record<HandSide, readonly [string, string, string, string, string]> = {
+  LH: ["pinky-finger", "ring-finger", "middle-finger", "index-finger", "thumb"],
+  RH: ["thumb", "index-finger", "middle-finger", "ring-finger", "pinky-finger"],
+};
+
+interface WebXrHandRig {
+  root: THREE.Group;
+  bones: Map<string, THREE.Object3D>;
+  skinnedMesh: THREE.SkinnedMesh | null;
+  ready: boolean;
+}
+
+interface ArmRig {
+  side: HandSide;
+  sleeve: SmoothSleeveMesh;
+  shoulderCap: THREE.Group;
+  wristCuff: THREE.Group;
+  palmGroup: THREE.Group;
+  hand: WebXrHandRig;
+}
+
+/**
+ * Continuous parallel-transport spline-deformed wax-crayon tuxedo sleeve with
+ * progressive forearm pronation/supination twist and linked charcoal `BackSide`
+ * ink contour mesh.
+ */
+class SmoothSleeveMesh {
+  public readonly mesh: THREE.Mesh;
+  public readonly contourMesh: THREE.Mesh;
+  private readonly geometry: THREE.BufferGeometry;
+  private readonly contourGeo: THREE.BufferGeometry;
+  private readonly positions: Float32Array;
+  private readonly contourPositions: Float32Array;
+  private readonly rings = 22;
+  private readonly radial = 16;
+  private readonly p0 = new THREE.Vector3();
+  private readonly p1 = new THREE.Vector3();
+  private readonly p2 = new THREE.Vector3();
+  private readonly p3 = new THREE.Vector3();
+  private readonly curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(),
+    new THREE.Vector3(),
+    new THREE.Vector3(),
+    new THREE.Vector3(),
+  ]);
+  private readonly pt = new THREE.Vector3();
+  private readonly tan = new THREE.Vector3();
+  private readonly norm = new THREE.Vector3();
+  private readonly binorm = new THREE.Vector3();
+  private readonly prevTan = new THREE.Vector3();
+  private readonly rotQ = new THREE.Quaternion();
+  private readonly twistQ = new THREE.Quaternion();
+  private readonly twistN = new THREE.Vector3();
+  private readonly twistB = new THREE.Vector3();
+  private readonly refVec = new THREE.Vector3();
+
+  constructor(material: THREE.Material, contourMaterial: THREE.Material) {
+    const vertCount = (this.rings + 1) * (this.radial + 1);
+    this.positions = new Float32Array(vertCount * 3);
+    this.contourPositions = new Float32Array(vertCount * 3);
+    const uvs = new Float32Array(vertCount * 2);
+    const indices: number[] = [];
+
+    for (let i = 0; i <= this.rings; i++) {
+      for (let j = 0; j <= this.radial; j++) {
+        const idx = i * (this.radial + 1) + j;
+        uvs[idx * 2] = (j / this.radial) * 2.0;
+        uvs[idx * 2 + 1] = (i / this.rings) * 2.6;
+      }
+    }
+    for (let i = 0; i < this.rings; i++) {
+      for (let j = 0; j < this.radial; j++) {
+        const a = i * (this.radial + 1) + j;
+        const b = a + this.radial + 1;
+        indices.push(a, a + 1, b);
+        indices.push(a + 1, b + 1, b);
+      }
+    }
+
+    this.geometry = new THREE.BufferGeometry();
+    this.geometry.setAttribute("position", new THREE.BufferAttribute(this.positions, 3));
+    this.geometry.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+    this.geometry.setIndex(indices);
+    this.mesh = new THREE.Mesh(this.geometry, material);
+    this.mesh.castShadow = true;
+    this.mesh.receiveShadow = true;
+    this.mesh.frustumCulled = false;
+
+    this.contourGeo = new THREE.BufferGeometry();
+    this.contourGeo.setAttribute(
+      "position",
+      new THREE.BufferAttribute(this.contourPositions, 3),
+    );
+    this.contourGeo.setIndex(indices);
+    this.contourMesh = new THREE.Mesh(this.contourGeo, contourMaterial);
+    this.contourMesh.castShadow = false;
+    this.contourMesh.receiveShadow = false;
+    this.contourMesh.frustumCulled = false;
+  }
+
+  public update(
+    chestInside: THREE.Vector3,
+    shoulderWorld: THREE.Vector3,
+    elbowWorld: THREE.Vector3,
+    cuffStart: THREE.Vector3,
+    forearmRoll: number,
+  ): void {
+    this.p0.copy(chestInside);
+    this.p1.copy(shoulderWorld);
+    this.p2.copy(elbowWorld);
+    this.p3.copy(cuffStart);
+    this.curve.points[0].copy(this.p0);
+    this.curve.points[1].copy(this.p1);
+    this.curve.points[2].copy(this.p2);
+    this.curve.points[3].copy(this.p3);
+
+    this.curve.getTangentAt(0, this.tan).normalize();
+    this.prevTan.copy(this.tan);
+    this.refVec.set(0, Math.abs(this.tan.y) > 0.9 ? 0 : 1, Math.abs(this.tan.y) > 0.9 ? 1 : 0);
+    this.norm.crossVectors(this.tan, this.refVec).normalize();
+    this.binorm.crossVectors(this.tan, this.norm).normalize();
+
+    for (let i = 0; i <= this.rings; i++) {
+      const t = i / this.rings;
+      this.curve.getPointAt(t, this.pt);
+      this.curve.getTangentAt(t, this.tan).normalize();
+
+      if (i > 0) {
+        this.rotQ.setFromUnitVectors(this.prevTan, this.tan);
+        this.norm.applyQuaternion(this.rotQ).normalize();
+        this.binorm.crossVectors(this.tan, this.norm).normalize();
+        this.prevTan.copy(this.tan);
+      }
+
+      // Progressive twist along the forearm matching Taubman pronation/supination
+      if (t > 0.52 && Math.abs(forearmRoll) > 1e-4) {
+        const u = (t - 0.52) / 0.48;
+        const sm = u * u * (3 - 2 * u);
+        this.twistQ.setFromAxisAngle(this.tan, sm * forearmRoll * 0.72);
+        this.twistN.copy(this.norm).applyQuaternion(this.twistQ);
+        this.twistB.copy(this.binorm).applyQuaternion(this.twistQ);
+      } else {
+        this.twistN.copy(this.norm);
+        this.twistB.copy(this.binorm);
+      }
+
+      let rX: number;
+      let rY: number;
+      if (t < 0.28) {
+        const u = t / 0.28;
+        const s = u * u * (3 - 2 * u);
+        rX = 1.54 + (1.28 - 1.54) * s;
+        rY = 1.6 + (1.32 - 1.6) * s;
+      } else {
+        const u = (t - 0.28) / 0.72;
+        const s = u * u * (3 - 2 * u);
+        rX = 1.28 + (1.04 - 1.28) * s;
+        rY = 1.32 + (0.98 - 1.32) * s;
+      }
+
+      const inkPad = 0.075;
+      for (let j = 0; j <= this.radial; j++) {
+        const a = (j / this.radial) * Math.PI * 2;
+        const cosA = Math.cos(a);
+        const sinA = Math.sin(a);
+        const ca = cosA * rX;
+        const sa = sinA * rY;
+        const caC = cosA * (rX + inkPad);
+        const saC = sinA * (rY + inkPad);
+        const off = (i * (this.radial + 1) + j) * 3;
+        this.positions[off] = this.pt.x + this.twistN.x * ca + this.twistB.x * sa;
+        this.positions[off + 1] = this.pt.y + this.twistN.y * ca + this.twistB.y * sa;
+        this.positions[off + 2] = this.pt.z + this.twistN.z * ca + this.twistB.z * sa;
+        this.contourPositions[off] = this.pt.x + this.twistN.x * caC + this.twistB.x * saC;
+        this.contourPositions[off + 1] = this.pt.y + this.twistN.y * caC + this.twistB.y * saC;
+        this.contourPositions[off + 2] = this.pt.z + this.twistN.z * caC + this.twistB.z * saC;
+      }
+    }
+
+    (this.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    this.geometry.computeVertexNormals();
+    (this.contourGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  public dispose(): void {
+    this.geometry.dispose();
+    this.contourGeo.dispose();
+  }
+}
+
+/**
+ * Paint a seamless midnight-indigo wax-crayon wool texture tinted from
+ * `piano_crayon_ebony.webp` so the 3D sleeves match `raccoon_stage_body.webp`.
+ */
+function paintMidnightIndigoCanvas(
+  canvas: HTMLCanvasElement,
+  ebonyImg: HTMLImageElement | null,
+): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const s = canvas.width;
+  if (ebonyImg) {
+    ctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(ebonyImg, 0, 0, s, s);
+    ctx.globalCompositeOperation = "screen";
+    ctx.fillStyle = "#2b4172";
+    ctx.fillRect(0, 0, s, s);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = "rgba(32, 49, 88, 0.34)";
+    ctx.fillRect(0, 0, s, s);
+  } else {
+    ctx.fillStyle = "#2b3e6a";
+    ctx.fillRect(0, 0, s, s);
+    const rng = makeSeededRng(7331);
+    for (let i = 0; i < 650; i++) {
+      ctx.fillStyle = rng() > 0.5 ? "rgba(180,200,240,0.06)" : "rgba(16,22,38,0.09)";
+      ctx.fillRect(rng() * s, rng() * s, 8 + rng() * 14, 2.5);
+    }
+  }
+}
 
 export interface RaccoonSceneCallbacks {
   onKeyDown?: (midi: number, velocity: number) => void;
@@ -189,9 +412,67 @@ function buildJitteredEdgeGeometry(
 const _tmpDir = new THREE.Vector3();
 const _tmpSide = new THREE.Vector3();
 const _tmpBend = new THREE.Vector3();
-const _tmpV = new THREE.Vector3();
-const _tmpQ = new THREE.Quaternion();
-const _tmpE = new THREE.Euler(0, 0, 0, "YXZ");
+const _tmpX = new THREE.Vector3();
+const _tmpY = new THREE.Vector3();
+const _tmpZ = new THREE.Vector3();
+const _tmpMat4 = new THREE.Matrix4();
+const _tmpKnuckle = new THREE.Vector3();
+const _tmpPip = new THREE.Vector3();
+const _tmpDip = new THREE.Vector3();
+const _tmpTip = new THREE.Vector3();
+const _tmpDorsal1 = new THREE.Vector3();
+const _tmpDorsal2 = new THREE.Vector3();
+const _tmpDorsal3 = new THREE.Vector3();
+const _tmpMetaPos = new THREE.Vector3();
+const _tmpMidKnuckle = new THREE.Vector3();
+const _tmpPalmFwd = new THREE.Vector3();
+const _tmpPalmUp = new THREE.Vector3();
+const _tmpCupUp = new THREE.Vector3();
+const _tmpRollQ = new THREE.Quaternion();
+const _tmpCupQ = new THREE.Quaternion();
+const _tmpChest = new THREE.Vector3();
+const _tmpShoulder = new THREE.Vector3();
+const _tmpWrist = new THREE.Vector3();
+const _tmpElbow = new THREE.Vector3();
+const _tmpCuffStart = new THREE.Vector3();
+const _tmpPole = new THREE.Vector3();
+const _tmpLocalArmhole = new THREE.Vector3();
+const _tmpLocalChest = new THREE.Vector3();
+const _tmpColor = new THREE.Color();
+
+/**
+ * Orient a real WebXR `SkinnedMesh` hand bone:
+ * Verified on both `left.glb` and `right.glb`:
+ * - `-Z` points forward from parent joint -> child joint
+ * - `+Y` points dorsal (top/back of hand)
+ * - `+X` completes right-handed basis
+ */
+function orientWebXrBone(
+  bone: THREE.Object3D | undefined,
+  posWorld: THREE.Vector3,
+  childWorld: THREE.Vector3,
+  dorsalRef: THREE.Vector3,
+  scale: number,
+): void {
+  if (!bone) return;
+  _tmpZ.subVectors(posWorld, childWorld);
+  if (_tmpZ.lengthSq() < 1e-8) return;
+  _tmpZ.normalize();
+
+  _tmpY.copy(dorsalRef).addScaledVector(_tmpZ, -dorsalRef.dot(_tmpZ));
+  if (_tmpY.lengthSq() < 1e-6) {
+    _tmpY.set(0, 1, 0);
+    if (Math.abs(_tmpZ.dot(_tmpY)) > 0.92) _tmpY.set(0, 0, 1);
+    _tmpY.addScaledVector(_tmpZ, -_tmpZ.dot(_tmpY));
+  }
+  _tmpY.normalize();
+  _tmpX.crossVectors(_tmpY, _tmpZ).normalize();
+  _tmpY.crossVectors(_tmpZ, _tmpX).normalize();
+
+  _tmpMat4.makeBasis(_tmpX, _tmpY, _tmpZ);
+  bone.position.copy(posWorld).divideScalar(scale);
+  bone.quaternion.setFromRotationMatrix(_tmpMat4);
+}
 
 function solveRigidTwoBoneIK(
   root: THREE.Vector3,
@@ -248,6 +529,7 @@ export class RaccoonPianoScene {
   private readonly resizeObserver: ResizeObserver;
   private readonly envManager: RaccoonEnvironmentManager;
   private readonly painterly: RaccoonPainterlyLayer;
+  private readonly gltfLoader = new GLTFLoader();
 
   private readonly ambientLight: THREE.AmbientLight;
   private readonly hemiLight: THREE.HemisphereLight;
@@ -257,6 +539,9 @@ export class RaccoonPianoScene {
 
   private readonly pianoCaseMat: THREE.MeshLambertMaterial;
   private readonly benchMat: THREE.MeshLambertMaterial;
+  private readonly sleeveMat: THREE.MeshLambertMaterial;
+  private readonly shirtCuffMat: THREE.MeshLambertMaterial;
+  private readonly cuffBrassMat: THREE.MeshLambertMaterial;
   private readonly contourMat: THREE.MeshBasicMaterial;
   private readonly keyVisuals: KeyVisual[] = [];
   private readonly keyMeshes: THREE.Mesh[] = [];
@@ -264,7 +549,24 @@ export class RaccoonPianoScene {
   private readonly textures: THREE.Texture[] = [];
   private readonly outlineGeos: THREE.BufferGeometry[] = [];
   private readonly outlineMats: THREE.LineBasicMaterial[] = [];
+  private readonly handSkinTex: THREE.Texture;
+  private readonly sleeveCanvas: HTMLCanvasElement;
+  private readonly sleeveCanvasTex: THREE.CanvasTexture;
+
+  private readonly raccoonStageGroup: THREE.Group;
+  private readonly raccoonBodyPivot: THREE.Group;
+  private readonly raccoonHeadPivot: THREE.Group;
+  private readonly raccoonTailPivot: THREE.Group;
+  private readonly raccoonHeadMat: THREE.MeshBasicMaterial;
+  private readonly raccoonHeadOpenTex: THREE.Texture;
+  private readonly raccoonHeadBlinkTex: THREE.Texture;
+  private readonly raccoonOverheadMesh: THREE.Mesh;
+  private readonly raccoonBodyW: number;
+  private readonly raccoonBodyH: number;
+  private readonly arms: Record<HandSide, ArmRig>;
+
   private pianoTexturesLoaded = 0;
+  private spriteTexturesLoaded = 0;
 
   private angle: CameraAngle = "stage";
   private backdrop: BackdropId = "concert";
@@ -272,22 +574,15 @@ export class RaccoonPianoScene {
   private widthCss = 800;
   private heightCss = 500;
 
-  private readonly camPos = new THREE.Vector3(33.2, 14.5, 4.0);
-  private readonly camTarget = new THREE.Vector3(-1.2, 1.8, 6.2);
-  private readonly desiredCamPos = new THREE.Vector3(33.2, 14.5, 4.0);
-  private readonly desiredCamTarget = new THREE.Vector3(-1.2, 1.8, 6.2);
+  private readonly camPos = new THREE.Vector3(36.8, 15.6, 5.2);
+  private readonly camTarget = new THREE.Vector3(-1.2, 2.4, 6.2);
+  private readonly desiredCamPos = new THREE.Vector3(36.8, 15.6, 5.2);
+  private readonly desiredCamTarget = new THREE.Vector3(-1.2, 2.4, 6.2);
 
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointerNdc = new THREE.Vector2();
   private pressedMidi: number | null = null;
   private disposed = false;
-
-  private readonly _shoulderL = new THREE.Vector3();
-  private readonly _shoulderR = new THREE.Vector3();
-  private readonly _wristW = new THREE.Vector3();
-  private readonly _elbowW = new THREE.Vector3();
-  private readonly _pole = new THREE.Vector3();
-  private readonly _colorTmp = new THREE.Color();
 
   constructor(
     container: HTMLElement,
@@ -410,6 +705,58 @@ export class RaccoonPianoScene {
     const smudgeTex = createCrayonSmudgeTexture();
     this.textures.push(smudgeTex);
 
+    // Midnight-indigo wax-crayon tuxedo sleeve canvas texture (upgraded when ebony loads)
+    this.sleeveCanvas = document.createElement("canvas");
+    this.sleeveCanvas.width = 256;
+    this.sleeveCanvas.height = 256;
+    paintMidnightIndigoCanvas(this.sleeveCanvas, null);
+    this.sleeveCanvasTex = new THREE.CanvasTexture(this.sleeveCanvas);
+    this.sleeveCanvasTex.colorSpace = THREE.SRGBColorSpace;
+    this.sleeveCanvasTex.wrapS = THREE.RepeatWrapping;
+    this.sleeveCanvasTex.wrapT = THREE.RepeatWrapping;
+    this.textures.push(this.sleeveCanvasTex);
+
+    const sleeveTexLoader = new Image();
+    sleeveTexLoader.crossOrigin = "anonymous";
+    sleeveTexLoader.onload = () => {
+      if (this.disposed) return;
+      paintMidnightIndigoCanvas(this.sleeveCanvas, sleeveTexLoader);
+      this.sleeveCanvasTex.needsUpdate = true;
+    };
+    sleeveTexLoader.src = "/stage/piano/piano_crayon_ebony.webp";
+
+    // Peach wax-crayon skin swatch shared by both 25-bone WebXR SkinnedMesh hands
+    this.handSkinTex = loader.load("/stage/hands_2d/hand_crayon_skin.webp");
+    this.handSkinTex.colorSpace = THREE.SRGBColorSpace;
+    this.handSkinTex.wrapS = THREE.RepeatWrapping;
+    this.handSkinTex.wrapT = THREE.RepeatWrapping;
+    this.handSkinTex.repeat.set(1.8, 1.8);
+    this.handSkinTex.anisotropy = 4;
+    this.textures.push(this.handSkinTex);
+
+    const loadSpriteTex = (url: string): THREE.Texture => {
+      const tex = loader.load(
+        url,
+        () => {
+          this.spriteTexturesLoaded += 1;
+        },
+        undefined,
+        () => {
+          this.spriteTexturesLoaded += 1;
+        },
+      );
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 4;
+      this.textures.push(tex);
+      return tex;
+    };
+
+    const bodyTex = loadSpriteTex("/stage/character/raccoon_stage_body.webp");
+    this.raccoonHeadOpenTex = loadSpriteTex("/stage/character/raccoon_stage_head.webp");
+    this.raccoonHeadBlinkTex = loadSpriteTex("/stage/character/raccoon_stage_head_blink.webp");
+    const tailTex = loadSpriteTex("/stage/character/raccoon_tail.webp");
+    const overheadTex = loadSpriteTex("/stage/character/raccoon_overhead.webp");
+
     this.pianoCaseMat = new THREE.MeshLambertMaterial({
       map: ebonyTex,
       color: lc.pianoCase,
@@ -418,12 +765,161 @@ export class RaccoonPianoScene {
       map: ebonyTex,
       color: lc.benchLeather,
     });
+    this.sleeveMat = new THREE.MeshLambertMaterial({
+      map: this.sleeveCanvasTex,
+      color: 0xffffff,
+      emissive: new THREE.Color(0x162038),
+      emissiveIntensity: 0.28,
+    });
+    this.shirtCuffMat = new THREE.MeshLambertMaterial({
+      color: 0xf4ecdc,
+      emissive: new THREE.Color(0x2e261c),
+      emissiveIntensity: 0.22,
+    });
+    this.cuffBrassMat = new THREE.MeshLambertMaterial({
+      color: 0xdfb050,
+      emissive: new THREE.Color(0x3a2810),
+      emissiveIntensity: 0.2,
+    });
     this.contourMat = new THREE.MeshBasicMaterial({
       color: 0x1b1615,
       side: THREE.BackSide,
     });
 
     this.sustainPedalMesh = this.buildGrandPiano(ebonyTex, ivoryTex, woodTex, scoreTex, smudgeTex, lc);
+
+    // Unified 3D Nano Banana wax-crayon raccoon planes (sized harmoniously with 3D hands)
+    this.raccoonBodyH = 19.4;
+    this.raccoonBodyW = this.raccoonBodyH * 0.7389; // 532/720
+    this.raccoonStageGroup = new THREE.Group();
+    this.raccoonBodyPivot = new THREE.Group();
+    this.raccoonHeadPivot = new THREE.Group();
+    this.raccoonTailPivot = new THREE.Group();
+
+    const makeSpriteMat = (map: THREE.Texture) =>
+      new THREE.MeshBasicMaterial({
+        map,
+        transparent: true,
+        alphaTest: 0.35,
+        side: THREE.DoubleSide,
+      });
+
+    const tailH = this.raccoonBodyH * 0.56;
+    const tailW = tailH * 0.8929; // 500/560
+    const tailMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(tailW, tailH),
+      makeSpriteMat(tailTex),
+    );
+    tailMesh.position.set(-tailW * 0.36, tailH * 0.38, 0);
+    this.raccoonTailPivot.position.set(-this.raccoonBodyW * 0.26, -this.raccoonBodyH * 0.08, -0.45);
+    this.raccoonTailPivot.add(tailMesh);
+
+    const bodyMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(this.raccoonBodyW, this.raccoonBodyH),
+      makeSpriteMat(bodyTex),
+    );
+    bodyMesh.position.set(this.raccoonBodyW * 0.04, -this.raccoonBodyH * 0.02, 0);
+    this.raccoonBodyPivot.add(bodyMesh);
+
+    const headH = this.raccoonBodyH * 0.5;
+    const headW = headH * 0.9516; // 609/640
+    this.raccoonHeadMat = makeSpriteMat(this.raccoonHeadOpenTex);
+    const headMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(headW, headH),
+      this.raccoonHeadMat,
+    );
+    headMesh.position.set(headW * 0.04, headH * 0.36, 0);
+    this.raccoonHeadPivot.position.set(-this.raccoonBodyW * 0.01, this.raccoonBodyH * 0.445, 0.35);
+    this.raccoonHeadPivot.add(headMesh);
+
+    this.raccoonBodyPivot.add(this.raccoonHeadPivot);
+    this.raccoonStageGroup.add(this.raccoonTailPivot, this.raccoonBodyPivot);
+    this.scene.add(this.raccoonStageGroup);
+
+    const ovW = 14.5;
+    const ovH = ovW / 0.95; // 570/600
+    this.raccoonOverheadMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(ovW, ovH),
+      makeSpriteMat(overheadTex),
+    );
+    this.raccoonOverheadMesh.rotation.x = -Math.PI / 2;
+    this.raccoonOverheadMesh.visible = false;
+    this.scene.add(this.raccoonOverheadMesh);
+
+    // Build 3D tuxedo sleeves + rounded shoulder caps + tailored French cuffs + 25-bone hands
+    const buildArmRig = (side: HandSide): ArmRig => {
+      const sign = side === "LH" ? -1 : 1;
+      const sleeve = new SmoothSleeveMesh(this.sleeveMat, this.contourMat);
+      this.scene.add(sleeve.mesh, sleeve.contourMesh);
+
+      const shoulderCap = new THREE.Group();
+      const capGeo = new THREE.SphereGeometry(1.48, 16, 12);
+      capGeo.scale(1.06, 1.12, 1.0);
+      const capMesh = new THREE.Mesh(capGeo, this.sleeveMat);
+      capMesh.castShadow = true;
+      this.addBackfaceContour(capMesh, 0.08);
+      shoulderCap.add(capMesh);
+      this.scene.add(shoulderCap);
+
+      const wristCuff = new THREE.Group();
+      const sleeveCapGeo = new THREE.CylinderGeometry(1.0, 1.0, 0.58, 22);
+      sleeveCapGeo.rotateX(Math.PI / 2);
+      sleeveCapGeo.scale(1.12, 1.06, 1.0);
+      const sleeveCap = new THREE.Mesh(sleeveCapGeo, this.sleeveMat);
+      sleeveCap.position.set(0, -0.04, 1.48);
+      sleeveCap.castShadow = true;
+      this.addBackfaceContour(sleeveCap, 0.08);
+
+      const cuffBandGeo = new THREE.CylinderGeometry(1.0, 1.0, 1.18, 22);
+      cuffBandGeo.rotateX(Math.PI / 2);
+      cuffBandGeo.scale(1.02, 0.8, 1.0);
+      const cuffBand = new THREE.Mesh(cuffBandGeo, this.shirtCuffMat);
+      cuffBand.position.set(0, -0.05, 0.72);
+      cuffBand.castShadow = true;
+      this.addBackfaceContour(cuffBand, 0.07);
+
+      const cufflink = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.15, 0.15, 0.16, 14),
+        this.cuffBrassMat,
+      );
+      cufflink.rotation.z = Math.PI / 2;
+      cufflink.position.set(sign * 1.02, -0.05, 0.72);
+
+      // Two tailored gold sleeve buttons on the tuxedo cuff hem lip
+      const btnGeo = new THREE.CylinderGeometry(0.1, 0.1, 0.12, 12);
+      btnGeo.rotateZ(Math.PI / 2);
+      const btn1 = new THREE.Mesh(btnGeo, this.cuffBrassMat);
+      btn1.position.set(sign * 1.12, -0.18, 1.38);
+      const btn2 = new THREE.Mesh(btnGeo, this.cuffBrassMat);
+      btn2.position.set(sign * 1.12, -0.18, 1.6);
+
+      wristCuff.add(sleeveCap, cuffBand, cufflink, btn1, btn2);
+      this.scene.add(wristCuff);
+
+      const palmGroup = new THREE.Group();
+      palmGroup.rotation.order = "YXZ";
+      this.scene.add(palmGroup);
+
+      const handRoot = new THREE.Group();
+      this.scene.add(handRoot);
+
+      return {
+        side,
+        sleeve,
+        shoulderCap,
+        wristCuff,
+        palmGroup,
+        hand: { root: handRoot, bones: new Map(), skinnedMesh: null, ready: false },
+      };
+    };
+
+    this.arms = {
+      LH: buildArmRig("LH"),
+      RH: buildArmRig("RH"),
+    };
+
+    this.loadWebXrHand("LH", "/stage/hands/left.glb");
+    this.loadWebXrHand("RH", "/stage/hands/right.glb");
 
     // Click-to-play keys ONLY (no 360° orbit dragging or wheel zoom)
     dom.addEventListener("pointerdown", this.handlePointerDown);
@@ -432,6 +928,50 @@ export class RaccoonPianoScene {
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
+  }
+
+  private loadWebXrHand(side: HandSide, url: string): void {
+    this.gltfLoader.load(
+      url,
+      (gltf) => {
+        if (this.disposed) return;
+        const rig = this.arms[side].hand;
+        const sceneRoot = gltf.scene;
+        rig.root.scale.setScalar(WEBXR_HAND_SCALE);
+
+        let foundMesh: THREE.SkinnedMesh | null = null;
+        sceneRoot.traverse((obj) => {
+          if (obj.name) {
+            rig.bones.set(obj.name, obj);
+          }
+          if ((obj as THREE.SkinnedMesh).isSkinnedMesh && !foundMesh) {
+            foundMesh = obj as THREE.SkinnedMesh;
+          }
+        });
+
+        rig.root.add(sceneRoot);
+        if (foundMesh) {
+          const enhanced = enhanceWebXrHandMesh(foundMesh, side, this.handSkinTex);
+          rig.skinnedMesh = enhanced.handMesh;
+        }
+        rig.ready = rig.bones.has("wrist") && rig.bones.has("middle-finger-tip");
+        this.syncReadyAttr();
+      },
+      undefined,
+      (err) => {
+        console.error(`Failed to load WebXR hand ${side} (${url}):`, err);
+      },
+    );
+  }
+
+  private syncReadyAttr(): void {
+    const ready =
+      this.painterly.isReady() &&
+      this.pianoTexturesLoaded >= 4 &&
+      this.spriteTexturesLoaded >= 5 &&
+      this.arms.LH.hand.ready &&
+      this.arms.RH.hand.ready;
+    this.renderer.domElement.dataset.assetsReady = ready ? "true" : "false";
   }
 
   private addCrayonOutline(
@@ -735,32 +1275,32 @@ export class RaccoonPianoScene {
     piano.add(softPedal, sostPedal, sustainPedal);
 
     const bench = new THREE.Group();
-    const benchSeatGeo = new THREE.BoxGeometry(27.0, 1.9, 10.6);
+    const benchSeatGeo = new THREE.BoxGeometry(27.0, 1.9, 7.8);
     applyWorldBoxUVs(benchSeatGeo, 11);
     const benchSeat = new THREE.Mesh(benchSeatGeo, this.benchMat);
-    benchSeat.position.set(0, -8.2, 15.6);
+    benchSeat.position.set(0, -8.6, 16.8);
     benchSeat.castShadow = true;
     benchSeat.receiveShadow = true;
     this.addBackfaceContour(benchSeat, 0.12);
     this.addCrayonOutline(benchSeat, 25, 0.03, 0x1b1615, 0.84, true, 83);
 
-    const benchFrameGeo = new THREE.BoxGeometry(25.2, 1.4, 9.2);
+    const benchFrameGeo = new THREE.BoxGeometry(25.2, 1.4, 6.8);
     applyWorldBoxUVs(benchFrameGeo, 10);
     const benchFrame = new THREE.Mesh(benchFrameGeo, this.pianoCaseMat);
-    benchFrame.position.set(0, -9.8, 15.6);
+    benchFrame.position.set(0, -10.2, 16.8);
     this.addCrayonOutline(benchFrame, 25, 0.025, 0x1b1615, 0.78, false, 89);
     bench.add(benchSeat, benchFrame);
 
-    const bLegGeo = new THREE.CylinderGeometry(0.62, 0.45, 10.8, 10);
+    const bLegGeo = new THREE.CylinderGeometry(0.62, 0.45, 10.4, 10);
     applyWorldBoxUVs(bLegGeo, 7);
     for (const [bx, bz] of [
-      [-11.2, 12.2],
-      [11.2, 12.2],
-      [-11.2, 19.0],
-      [11.2, 19.0],
+      [-11.2, 13.6],
+      [11.2, 13.6],
+      [-11.2, 19.8],
+      [11.2, 19.8],
     ]) {
       const bLeg = new THREE.Mesh(bLegGeo, this.pianoCaseMat);
-      bLeg.position.set(bx, -15.8, bz);
+      bLeg.position.set(bx, -15.9, bz);
       bLeg.castShadow = true;
       this.addBackfaceContour(bLeg, 0.07);
       bench.add(bLeg);
@@ -882,14 +1422,14 @@ export class RaccoonPianoScene {
         break;
       }
       case "side": {
-        this.desiredCamPos.set(-34.8, 13.8, 9.8);
-        this.desiredCamTarget.set(-1.2, 1.2, 4.8);
+        this.desiredCamPos.set(-38.0, 15.0, 10.8);
+        this.desiredCamTarget.set(-1.2, 2.0, 5.2);
         break;
       }
       case "stage":
       default: {
-        this.desiredCamPos.set(33.2, 14.5, 4.0);
-        this.desiredCamTarget.set(-1.2, 1.8, 6.2);
+        this.desiredCamPos.set(36.8, 15.6, 5.2);
+        this.desiredCamTarget.set(-1.2, 2.4, 6.2);
         break;
       }
     }
@@ -902,80 +1442,121 @@ export class RaccoonPianoScene {
     this.camera.updateMatrixWorld(true);
   }
 
-  private projectPoint(wx: number, wy: number, wz: number): Pt2 {
-    _tmpV.set(wx, wy, wz).project(this.camera);
-    return {
-      x: (_tmpV.x * 0.5 + 0.5) * this.widthCss,
-      y: (-_tmpV.y * 0.5 + 0.5) * this.heightCss,
-    };
-  }
+  private updateArm(
+    arm: ArmRig,
+    pose: PianistFrame["hands"]["LH"],
+    chestWorld: THREE.Vector3,
+    shoulderWorld: THREE.Vector3,
+  ): void {
+    const sign = arm.side === "LH" ? -1 : 1;
+    const specs = FINGER_SPECS_BY_HAND[arm.side];
+    const fingerNames = FINGER_NAMES_BY_HAND[arm.side];
 
-  private buildHand2D(side: HandSide, pose: HandPose, shoulderW: THREE.Vector3): Hand2D {
-    const sign = side === "LH" ? -1 : 1;
-    _tmpE.set(pose.palmPitch, pose.palmYaw, pose.palmRoll, "YXZ");
-    _tmpQ.setFromEuler(_tmpE);
+    arm.palmGroup.position.set(pose.palmPos.x, pose.palmPos.y, pose.palmPos.z);
+    arm.palmGroup.rotation.set(pose.palmPitch, pose.palmYaw, pose.palmRoll);
+    arm.palmGroup.updateMatrixWorld(true);
 
-    this._wristW
+    // Exact WebXR wrist position matched to scaled S=35.0 middle MCP offset
+    _tmpWrist
       .set(WEBXR_WRIST_LOCAL.x, WEBXR_WRIST_LOCAL.y, WEBXR_WRIST_LOCAL.z)
-      .applyQuaternion(_tmpQ)
-      .add(new THREE.Vector3(pose.palmPos.x, pose.palmPos.y, pose.palmPos.z));
+      .applyMatrix4(arm.palmGroup.matrixWorld);
 
-    this._pole.set(sign * 0.72, -0.58, 0.42).normalize();
-    solveRigidTwoBoneIK(shoulderW, this._wristW, this._pole, 8.6, 8.9, this._elbowW);
+    // Anticipatory elbow flare widens outward ahead of leaps & thumb-under crossings
+    _tmpPole.set(sign * (0.76 + pose.elbowFlare * 0.3), -0.32, 0.22).normalize();
+    solveRigidTwoBoneIK(shoulderWorld, _tmpWrist, _tmpPole, 8.0, 8.4, _tmpElbow);
 
-    const midK = pose.fingers[2].joints.knuckle;
-    const depthZ = this._wristW.distanceTo(this.camera.position);
+    // Rounded tailored shoulder cap hides the sleeve root cleanly on the tuxedo jacket
+    arm.shoulderCap.position.copy(shoulderWorld);
+    arm.shoulderCap.lookAt(_tmpElbow);
 
-    const fingers: Finger2D[] = [];
+    // Continuous midnight-indigo wax-crayon tuxedo sleeve with progressive forearm roll
+    _tmpDir.subVectors(_tmpElbow, _tmpWrist).normalize();
+    _tmpCuffStart.copy(_tmpWrist).addScaledVector(_tmpDir, 1.48);
+    arm.sleeve.update(chestWorld, shoulderWorld, _tmpElbow, _tmpCuffStart, pose.forearmRoll);
+
+    // Tailored 3D French shirt cuff + tuxedo hem lip hugging the 3D wrist seamlessly
+    arm.wristCuff.position.copy(_tmpWrist);
+    arm.wristCuff.lookAt(_tmpElbow);
+    arm.wristCuff.rotateZ(-pose.forearmRoll * 0.72);
+
+    if (!arm.hand.ready) return;
+
+    const bones = arm.hand.bones;
+    const scale = WEBXR_HAND_SCALE;
+
+    _tmpPalmUp.set(0, 1, 0).applyQuaternion(arm.palmGroup.quaternion).normalize();
+    _tmpPalmFwd.set(0, 0, -1).applyQuaternion(arm.palmGroup.quaternion).normalize();
+
+    // Subtle visual forearm pronation/supination roll on the wrist bone
+    _tmpRollQ.setFromAxisAngle(_tmpPalmFwd, pose.forearmRoll * 0.45);
+    const wristUp = _tmpCupUp.copy(_tmpPalmUp).applyQuaternion(_tmpRollQ).normalize();
+
+    const midJoint = pose.fingers[2].joints;
+    _tmpMidKnuckle.set(midJoint.knuckle.x, midJoint.knuckle.y, midJoint.knuckle.z);
+    orientWebXrBone(bones.get("wrist"), _tmpWrist, _tmpMidKnuckle, wristUp, scale);
+
+    // Drive all 25 bones + transverse palmar arch cupping (`palmCup`)
     for (let i = 0; i < 5; i++) {
-      const f = pose.fingers[i];
-      const j = f.joints;
-      const midX = 0.5 * (j.pip.x + j.tip.x);
-      const midY = 0.5 * (j.pip.y + j.tip.y);
-      const midZ = 0.5 * (j.pip.z + j.tip.z);
-      const fDepthZ = Math.hypot(
-        midX - this.camera.position.x,
-        midY - this.camera.position.y,
-        midZ - this.camera.position.z,
-      );
-      fingers.push({
-        knuckle: this.projectPoint(j.knuckle.x, j.knuckle.y, j.knuckle.z),
-        pip: this.projectPoint(j.pip.x, j.pip.y, j.pip.z),
-        dip: this.projectPoint(j.dip.x, j.dip.y, j.dip.z),
-        tip: this.projectPoint(j.tip.x, j.tip.y, j.tip.z),
-        padTip: this.projectPoint(f.tip.x, f.tip.y, f.tip.z),
-        depthZ: fDepthZ,
-        pressBlend: f.pressBlend,
-        pressDepth: f.pressDepth,
-        lift: f.lift,
-        pressing: f.pressing,
-        isThumb: (side === "RH" && i === 0) || (side === "LH" && i === 4),
-      });
+      const fName = fingerNames[i];
+      const sp: FingerGeomSpec = specs[i];
+      const j = pose.fingers[i].joints;
+
+      _tmpKnuckle.set(j.knuckle.x, j.knuckle.y, j.knuckle.z);
+      _tmpPip.set(j.pip.x, j.pip.y, j.pip.z);
+      _tmpDip.set(j.dip.x, j.dip.y, j.dip.z);
+      _tmpTip.set(j.tip.x, j.tip.y, j.tip.z);
+      _tmpDorsal1.set(j.dorsal1.x, j.dorsal1.y, j.dorsal1.z);
+      _tmpDorsal2.set(j.dorsal2.x, j.dorsal2.y, j.dorsal2.z);
+      _tmpDorsal3.set(j.dorsal3.x, j.dorsal3.y, j.dorsal3.z);
+
+      if (sp.isThumb) {
+        orientWebXrBone(bones.get("thumb-metacarpal"), _tmpKnuckle, _tmpPip, _tmpDorsal1, scale);
+        orientWebXrBone(bones.get("thumb-phalanx-proximal"), _tmpPip, _tmpDip, _tmpDorsal2, scale);
+        orientWebXrBone(bones.get("thumb-phalanx-distal"), _tmpDip, _tmpTip, _tmpDorsal3, scale);
+        const tipBone = bones.get("thumb-tip");
+        if (tipBone) {
+          tipBone.position.copy(_tmpTip).divideScalar(scale);
+          tipBone.quaternion.copy(bones.get("thumb-phalanx-distal")!.quaternion);
+        }
+      } else {
+        _tmpMetaPos.copy(_tmpWrist).lerp(_tmpKnuckle, 0.33);
+        const isRing = fName === "ring-finger";
+        const isPinky = fName === "pinky-finger";
+        if (isRing || isPinky) {
+          // Transverse metacarpal cupping on ulnar side of palm during chords/arpeggios
+          const cupAng = sign * pose.palmCup * (isPinky ? 0.14 : 0.08);
+          _tmpCupQ.setFromAxisAngle(_tmpPalmFwd, cupAng);
+          _tmpCupUp.copy(_tmpPalmUp).applyQuaternion(_tmpCupQ).normalize();
+          _tmpMetaPos.addScaledVector(_tmpPalmUp, -pose.palmCup * (isPinky ? 0.16 : 0.08));
+          orientWebXrBone(bones.get(`${fName}-metacarpal`), _tmpMetaPos, _tmpKnuckle, _tmpCupUp, scale);
+        } else {
+          orientWebXrBone(bones.get(`${fName}-metacarpal`), _tmpMetaPos, _tmpKnuckle, _tmpPalmUp, scale);
+        }
+        orientWebXrBone(bones.get(`${fName}-phalanx-proximal`), _tmpKnuckle, _tmpPip, _tmpDorsal1, scale);
+        orientWebXrBone(bones.get(`${fName}-phalanx-intermediate`), _tmpPip, _tmpDip, _tmpDorsal2, scale);
+        orientWebXrBone(bones.get(`${fName}-phalanx-distal`), _tmpDip, _tmpTip, _tmpDorsal3, scale);
+        const tipBone = bones.get(`${fName}-tip`);
+        if (tipBone) {
+          tipBone.position.copy(_tmpTip).divideScalar(scale);
+          tipBone.quaternion.copy(bones.get(`${fName}-phalanx-distal`)!.quaternion);
+        }
+      }
     }
 
-    return {
-      side,
-      shoulder: this.projectPoint(shoulderW.x, shoulderW.y, shoulderW.z),
-      elbow: this.projectPoint(this._elbowW.x, this._elbowW.y, this._elbowW.z),
-      wrist: this.projectPoint(this._wristW.x, this._wristW.y, this._wristW.z),
-      midKnuckle: this.projectPoint(midK.x, midK.y, midK.z),
-      fingers: fingers as [Finger2D, Finger2D, Finger2D, Finger2D, Finger2D],
-      depthZ,
-      wristDrop: pose.wristDrop,
-    };
+    // Drive 10 code-driven anatomical morph targets (`0..4` knuckle curl, `5..9` pad squash)
+    const inf = arm.hand.skinnedMesh?.morphTargetInfluences;
+    if (inf && inf.length >= 10) {
+      for (let fi = 0; fi < 5; fi++) {
+        inf[fi] = pose.fingers[fi].knuckleProminence;
+        inf[5 + fi] = pose.fingers[fi].padSquash;
+      }
+    }
   }
 
   public render(frame: PianistFrame, dt: number, timeSec: number, reducedMotion: boolean): void {
     if (this.disposed) return;
     const lc = this.envManager.getLightingConfig();
-
-    if (
-      this.renderer.domElement.dataset.assetsReady !== "true" &&
-      this.painterly.isReady() &&
-      this.pianoTexturesLoaded >= 4
-    ) {
-      this.renderer.domElement.dataset.assetsReady = "true";
-    }
+    this.syncReadyAttr();
 
     for (let i = 0; i < this.keyVisuals.length; i++) {
       const kv = this.keyVisuals[i];
@@ -984,18 +1565,18 @@ export class RaccoonPianoScene {
       kv.pivot.rotation.x = dep * kv.spec.maxDipRad;
 
       if (owner === 1) {
-        this._colorTmp.setHex(kv.spec.isBlack ? lc.rhBlack : lc.rhWhite);
-        kv.material.color.lerpColors(kv.baseColor, this._colorTmp, Math.min(1, dep * 1.12));
+        _tmpColor.setHex(kv.spec.isBlack ? lc.rhBlack : lc.rhWhite);
+        kv.material.color.lerpColors(kv.baseColor, _tmpColor, Math.min(1, dep * 1.12));
         kv.glowMat.color.setHex(lc.rhRing);
         kv.glowMat.opacity = Math.min(1, dep * 1.1) * lc.ringOpacity;
       } else if (owner === 2) {
-        this._colorTmp.setHex(kv.spec.isBlack ? lc.lhBlack : lc.lhWhite);
-        kv.material.color.lerpColors(kv.baseColor, this._colorTmp, Math.min(1, dep * 1.12));
+        _tmpColor.setHex(kv.spec.isBlack ? lc.lhBlack : lc.lhWhite);
+        kv.material.color.lerpColors(kv.baseColor, _tmpColor, Math.min(1, dep * 1.12));
         kv.glowMat.color.setHex(lc.lhRing);
         kv.glowMat.opacity = Math.min(1, dep * 1.1) * lc.ringOpacity;
       } else if (owner === 3) {
-        this._colorTmp.setHex(lc.userKey);
-        kv.material.color.lerpColors(kv.baseColor, this._colorTmp, Math.min(1, dep * 1.12));
+        _tmpColor.setHex(lc.userKey);
+        kv.material.color.lerpColors(kv.baseColor, _tmpColor, Math.min(1, dep * 1.12));
         kv.glowMat.color.setHex(lc.rhRing);
         kv.glowMat.opacity = Math.min(1, dep * 1.1) * lc.ringOpacity;
       } else {
@@ -1008,6 +1589,71 @@ export class RaccoonPianoScene {
 
     const hx = (frame.hands.LH.palmPos.x + frame.hands.RH.palmPos.x) * 0.5;
     this.updateCameraTargets(hx, dt);
+
+    // Position 3D wax-crayon raccoon planes & resolve connected 3D armhole sockets
+    const tx = frame.torsoX;
+    const isStageLike = this.angle === "stage" || this.angle === "side";
+    const isOverhead = this.angle === "overhead";
+    const isSide = this.angle === "side";
+
+    this.raccoonStageGroup.visible = isStageLike;
+    this.raccoonOverheadMesh.visible = isOverhead;
+
+    // Update blinking head sprite texture
+    const desiredHeadTex =
+      frame.blink > 0.42 ? this.raccoonHeadBlinkTex : this.raccoonHeadOpenTex;
+    if (this.raccoonHeadMat.map !== desiredHeadTex) {
+      this.raccoonHeadMat.map = desiredHeadTex;
+      this.raccoonHeadMat.needsUpdate = true;
+    }
+
+    const pivotY = -3.0 + frame.torsoBreathY;
+    this.raccoonStageGroup.position.set(tx, pivotY, 14.2);
+    this.raccoonStageGroup.lookAt(this.camPos.x, pivotY, this.camPos.z);
+    this.raccoonStageGroup.scale.set(isSide ? -1 : 1, 1, 1);
+    this.raccoonBodyPivot.rotation.z = -(frame.torsoLean - 0.06) * 0.34;
+    this.raccoonHeadPivot.rotation.z =
+      -((frame.headPitch - 0.22) * 0.45 + frame.headTilt * 0.42);
+    this.raccoonTailPivot.rotation.z = frame.tailWag * 0.45;
+    this.raccoonStageGroup.updateMatrixWorld(true);
+
+    if (isOverhead) {
+      this.raccoonOverheadMesh.position.set(tx, 6.2, 14.4);
+      this.raccoonOverheadMesh.rotation.set(
+        -Math.PI / 2,
+        0,
+        frame.headYaw * 0.35 + frame.torsoYaw * 0.25,
+      );
+    }
+
+    const updateOneArm = (side: HandSide) => {
+      const shift = side === "LH" ? frame.shoulderShiftL : frame.shoulderShiftR;
+      this.arms[side].shoulderCap.visible = isStageLike;
+      if (isStageLike) {
+        const isNear = (this.angle === "stage" && side === "RH") || (isSide && side === "LH");
+        // Exact armhole sockets on raccoon_stage_body.webp (near slightly forward, far well behind torso)
+        _tmpLocalArmhole.set(
+          (isNear ? -0.22 : 0.19) * this.raccoonBodyW,
+          (isNear ? 0.25 : 0.3) * this.raccoonBodyH + shift * 0.42,
+          isNear ? 0.38 : -2.05,
+        );
+        _tmpLocalChest.set(
+          (isNear ? -0.06 : 0.08) * this.raccoonBodyW,
+          (isNear ? 0.25 : 0.3) * this.raccoonBodyH + shift * 0.42,
+          isNear ? -0.25 : -2.15,
+        );
+        _tmpShoulder.copy(_tmpLocalArmhole).applyMatrix4(this.raccoonStageGroup.matrixWorld);
+        _tmpChest.copy(_tmpLocalChest).applyMatrix4(this.raccoonStageGroup.matrixWorld);
+      } else {
+        const sign = side === "LH" ? -1 : 1;
+        _tmpShoulder.set(tx + sign * 4.55, 1.5 + shift * 0.45, 14.3 - shift * 0.35);
+        _tmpChest.set(tx + sign * 2.1, 1.5 + shift * 0.45, 14.5);
+      }
+      this.updateArm(this.arms[side], frame.hands[side], _tmpChest, _tmpShoulder);
+    };
+
+    updateOneArm("LH");
+    updateOneArm("RH");
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -1023,41 +1669,17 @@ export class RaccoonPianoScene {
       lc,
     );
 
-    // 2. Real 3D matte wax-crayon Concert Grand Piano + soft grounded shadows
+    // 2. Unified Three.js render: grand piano + 3D raccoon + 3D sleeves/cuffs + 25-bone hands
     this.renderer.render(this.scene, this.camera);
 
-    // 3. Project character + articulated hand skeleton into 2D screen coordinates
-    const tx = frame.torsoX;
-    this._shoulderL.set(tx - 4.4, 1.5, 14.3);
-    this._shoulderR.set(tx + 4.4, 1.5, 14.3);
-
-    const proj = {
-      torsoCenter: this.projectPoint(tx, -4.5, 14.8),
-      bodyTop: this.projectPoint(tx, 5.2, 14.6),
-      feetBase: this.projectPoint(tx, -17.4, 9.6),
-      neckBase: this.projectPoint(tx, 4.9, 13.8),
-      headCenter: this.projectPoint(tx, 7.6, 13.5),
-      headTop: this.projectPoint(tx, 11.4, 13.5),
-      tailBase: this.projectPoint(tx, -6.5, 18.8),
-      shoulderL: this.projectPoint(this._shoulderL.x, this._shoulderL.y, this._shoulderL.z),
-      shoulderR: this.projectPoint(this._shoulderR.x, this._shoulderR.y, this._shoulderR.z),
-      hands: {
-        LH: this.buildHand2D("LH", frame.hands.LH, this._shoulderL),
-        RH: this.buildHand2D("RH", frame.hands.RH, this._shoulderR),
-      },
-    };
-
-    // 4. Foreground wax-crayon raccoon + articulated hands + chalk flecks + paper tooth
+    // 3. Unifying chalk flecks + cold-press sketchbook paper-tooth multiply pass
     this.fgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.painterly.drawForeground(
+    this.painterly.drawOverlay(
       this.fgCtx,
       this.widthCss,
       this.heightCss,
-      this.angle,
       this.backdrop,
       this.theme,
-      frame,
-      proj,
       timeSec,
       reducedMotion,
     );
@@ -1118,6 +1740,8 @@ export class RaccoonPianoScene {
     window.removeEventListener("pointerup", this.handlePointerUp);
     window.removeEventListener("pointercancel", this.handlePointerUp);
 
+    this.arms.LH.sleeve.dispose();
+    this.arms.RH.sleeve.dispose();
     this.envManager.dispose();
 
     const disposedMats = new Set<THREE.Material>();

@@ -521,8 +521,11 @@ export function solveBiomechanicalFingerFK(
   return evalFingerFromAngles(spec, knuckleSpread, abd, q1, q2, pb, targetLocal);
 }
 
+export type KeyPressPhase = "idle" | "prepare" | "descent" | "bed_cushion" | "release";
+
 export interface AssignedNote extends MidiNote {
   finger: FingerIndex;
+  crossingUnder?: boolean;
 }
 
 export interface HandFingeringTrack {
@@ -555,6 +558,10 @@ export interface FingerTarget {
   lift: number;
   pitch: number | null;
   velocity: number;
+  pressPhase: KeyPressPhase;
+  knuckleProminence: number;
+  padSquash: number;
+  tendonEnslave: number;
 }
 
 export interface HandPose {
@@ -564,6 +571,11 @@ export interface HandPose {
   palmPitch: number;
   knuckleSpread: number;
   wristDrop: number;
+  forearmRoll: number;
+  wristFlex: number;
+  palmCup: number;
+  elbowFlare: number;
+  anticipLeapActive: boolean;
   fingers: [FingerTarget, FingerTarget, FingerTarget, FingerTarget, FingerTarget];
 }
 
@@ -574,6 +586,9 @@ export interface PianistFrame {
   torsoX: number;
   torsoYaw: number;
   torsoLean: number;
+  torsoBreathY: number;
+  shoulderShiftL: number;
+  shoulderShiftR: number;
   headYaw: number;
   headPitch: number;
   headTilt: number;
@@ -587,11 +602,13 @@ export interface PianistFrame {
   activeLhPitches: number[];
 }
 
-const CLUSTER_TOLERANCE_SEC = 0.035;
+const CLUSTER_TOLERANCE_SEC = 0.045;
 const LOOKAHEAD_SEC = 0.28;
+const ANTICIP_HORIZON_SEC = 1.1;
 const REARTICULATE_SEC = 0.024;
 const MIN_SPREAD = 1.0;
 const MAX_SPREAD = 1.04; // keep palm ligaments rigid!
+const VITERBI_BEAM_WIDTH = 16;
 
 // Comfortable rest tip offsets relative to palm center (matched to S=35.0)
 const REST_OFFSETS_BY_HAND: Record<HandSide, readonly [number, number, number, number, number]> = {
@@ -641,16 +658,45 @@ function keyIsBlack(midi: number): boolean {
   return Boolean(PIANO_KEY_BY_MIDI.get(clamp(Math.round(midi), MIN_MIDI, MAX_MIDI))?.isBlack);
 }
 
-function assignClusterFingers(
-  cluster: readonly MidiNote[],
-  hand: HandSide,
-  handCenterX: number,
-  busyUntil: Float64Array,
-  busyPitch: Int16Array,
-): { assigned: AssignedNote[]; nextCenterX: number } {
-  const restOffsets = REST_OFFSETS_BY_HAND[hand];
-  const t0 = cluster[0].start;
+const COMBO_1: ReadonlyArray<readonly [FingerIndex]> = [[0], [1], [2], [3], [4]];
 
+interface BeamState {
+  fingers: FingerIndex[];
+  crossings: boolean[];
+  centerX: number;
+  busyUntil: Float64Array;
+  busyPitch: Int16Array;
+  cost: number;
+  prevIdx: number;
+  lastMinPitch: number;
+  lastMaxPitch: number;
+  lastTime: number;
+  lastFingers: FingerIndex[];
+}
+
+interface AnticipationTarget {
+  timeToNext: number;
+  nextCenterX: number;
+  nextBlackFrac: number;
+  nextVel: number;
+  isLeap: boolean;
+  isThumbUnder: boolean;
+}
+
+function getClusterCandidates(k: number): ReadonlyArray<readonly FingerIndex[]> {
+  if (k === 1) return COMBO_1;
+  if (k === 2) return COMBO_2;
+  if (k === 3) return COMBO_3;
+  if (k === 4) return COMBO_4;
+  if (k === 5) return [[0, 1, 2, 3, 4]];
+  const arr: FingerIndex[] = new Array<FingerIndex>(k);
+  for (let i = 0; i < k; i++) {
+    arr[i] = Math.round((i / (k - 1)) * 4) as FingerIndex;
+  }
+  return [arr];
+}
+
+function deduplicateCluster(cluster: readonly MidiNote[]): MidiNote[] {
   const byPitch = new Map<number, MidiNote>();
   for (const n of cluster) {
     const prev = byPitch.get(n.pitch);
@@ -658,142 +704,17 @@ function assignClusterFingers(
       byPitch.set(n.pitch, n);
     }
   }
-  const sorted = Array.from(byPitch.values()).sort((a, b) => a.pitch - b.pitch);
-  const k = sorted.length;
-  const thumbFinger: FingerIndex = hand === "RH" ? 0 : 4;
-  const isFree = (f: FingerIndex) => busyUntil[f] <= t0 + 0.015;
-
-  const crossingPenalty = (f: FingerIndex, pitch: number): number => {
-    let pen = 0;
-    for (let hf = 0; hf < 5; hf++) {
-      if (busyUntil[hf] <= t0 + 0.015 || busyPitch[hf] < 0) continue;
-      if ((pitch < busyPitch[hf] && f >= hf) || (pitch > busyPitch[hf] && f <= hf)) {
-        pen += 40.0;
-      }
-    }
-    return pen;
-  };
-
-  const pickFromCombos = (
-    combos: ReadonlyArray<readonly FingerIndex[]>,
-    targetNotes: readonly MidiNote[],
-  ): FingerIndex[] => {
-    let bestCombo = combos[0];
-    let bestCost = Infinity;
-    const totalSpanX =
-      targetNotes.length >= 2
-        ? keyCenterX(targetNotes[targetNotes.length - 1].pitch) - keyCenterX(targetNotes[0].pitch)
-        : 0;
-    for (const combo of combos) {
-      let cost = 0;
-      let centroidSum = 0;
-      for (let i = 0; i < targetNotes.length; i++) {
-        const kx = keyCenterX(targetNotes[i].pitch);
-        const f = combo[i];
-        centroidSum += kx - restOffsets[f];
-        if (!isFree(f)) cost += 8.0;
-        cost += crossingPenalty(f, targetNotes[i].pitch);
-        if (f === thumbFinger && keyIsBlack(targetNotes[i].pitch)) cost += 0.9;
-      }
-      const impliedCenter = centroidSum / targetNotes.length;
-      cost += Math.abs(impliedCenter - handCenterX) * 0.65;
-
-      // Prefer 1-2-5 on wide 3-note chords (5ths/6ths) rather than stretching 1-3-5
-      if (targetNotes.length === 3 && totalSpanX >= 3.8) {
-        if (hand === "RH" && combo[0] === 0 && combo[1] === 1 && combo[2] === 4) cost -= 1.2;
-        if (hand === "LH" && combo[0] === 0 && combo[1] === 3 && combo[2] === 4) cost -= 1.2;
-      }
-
-      for (let i = 0; i < targetNotes.length - 1; i++) {
-        const keyGap = keyCenterX(targetNotes[i + 1].pitch) - keyCenterX(targetNotes[i].pitch);
-        const fingerGap = restOffsets[combo[i + 1]] - restOffsets[combo[i]];
-        const expected = Math.max(0.75, fingerGap);
-        const ratio = keyGap / expected;
-        if (ratio > 2.25) {
-          cost += (ratio - 2.25) * 4.5;
-        } else if (ratio < 0.55) {
-          cost += (0.55 - ratio) * 4.0;
-        } else {
-          cost += Math.abs(keyGap - fingerGap * 1.12) * 0.35;
-        }
-      }
-
-      if (cost < bestCost) {
-        bestCost = cost;
-        bestCombo = combo;
-      }
-    }
-    return [...bestCombo];
-  };
-
-  let chosenFingers: FingerIndex[];
-  let nextCenterX = handCenterX;
-
-  if (k === 1) {
-    const note = sorted[0];
-    const kx = keyCenterX(note.pitch);
-    const isBlk = keyIsBlack(note.pitch);
-    let bestF: FingerIndex = 2;
-    let bestCost = Infinity;
-    for (let fi = 0; fi < 5; fi++) {
-      const f = fi as FingerIndex;
-      let cost = Math.abs(handCenterX + restOffsets[f] - kx);
-      if (!isFree(f)) cost += 9.5;
-      cost += crossingPenalty(f, note.pitch);
-      if (f === thumbFinger && isBlk) cost += 1.25;
-      cost += Math.abs(f - 2) * 0.08;
-      if (cost < bestCost) {
-        bestCost = cost;
-        bestF = f;
-      }
-    }
-    chosenFingers = [bestF];
-    const impliedCenter = kx - restOffsets[bestF];
-    nextCenterX =
-      Math.abs(impliedCenter - handCenterX) > 3.2
-        ? impliedCenter
-        : lerp(handCenterX, impliedCenter, 0.5);
-  } else if (k === 2) {
-    chosenFingers = pickFromCombos(COMBO_2, sorted);
-    nextCenterX = (keyCenterX(sorted[0].pitch) + keyCenterX(sorted[1].pitch)) * 0.5;
-  } else if (k === 3) {
-    chosenFingers = pickFromCombos(COMBO_3, sorted);
-    nextCenterX = sorted.reduce((acc, n) => acc + keyCenterX(n.pitch), 0) / 3;
-  } else if (k === 4) {
-    chosenFingers = pickFromCombos(COMBO_4, sorted);
-    nextCenterX = sorted.reduce((acc, n) => acc + keyCenterX(n.pitch), 0) / 4;
-  } else if (k === 5) {
-    chosenFingers = [0, 1, 2, 3, 4];
-    nextCenterX = sorted.reduce((acc, n) => acc + keyCenterX(n.pitch), 0) / 5;
-  } else {
-    chosenFingers = new Array<FingerIndex>(k);
-    for (let i = 0; i < k; i++) {
-      chosenFingers[i] = Math.round((i / (k - 1)) * 4) as FingerIndex;
-    }
-    nextCenterX = (keyCenterX(sorted[0].pitch) + keyCenterX(sorted[k - 1].pitch)) * 0.5;
-  }
-
-  const assigned: AssignedNote[] = [];
-  for (let i = 0; i < k; i++) {
-    const note = sorted[i];
-    const f = chosenFingers[i];
-    assigned.push({ ...note, finger: f });
-    if (note.end > busyUntil[f]) {
-      busyUntil[f] = note.end;
-      busyPitch[f] = note.pitch;
-    }
-  }
-
-  return { assigned, nextCenterX };
+  return Array.from(byPitch.values()).sort((a, b) => a.pitch - b.pitch);
 }
 
+/**
+ * Phrase-level Viterbi / Beam DP fingering planner optimizing intra-cluster
+ * ergonomics, phrase continuity, black-key placement, and natural thumb-under
+ * / finger-over passagework transitions.
+ */
 function buildHandTrack(rawNotes: readonly MidiNote[], hand: HandSide): HandFingeringTrack {
   const sorted = [...rawNotes].sort((a, b) => a.start - b.start || a.pitch - b.pitch);
-  const assignedNotes: AssignedNote[] = [];
-  let handCenterX = hand === "LH" ? -8.5 : 3.5;
-  const busyUntil = new Float64Array(5);
-  const busyPitch = new Int16Array(5).fill(-1);
-
+  const clusters: MidiNote[][] = [];
   let i = 0;
   while (i < sorted.length) {
     const t0 = sorted[i].start;
@@ -801,13 +722,205 @@ function buildHandTrack(rawNotes: readonly MidiNote[], hand: HandSide): HandFing
     while (j < sorted.length && sorted[j].start - t0 <= CLUSTER_TOLERANCE_SEC) {
       j += 1;
     }
-    const cluster = sorted.slice(i, j);
-    const res = assignClusterFingers(cluster, hand, handCenterX, busyUntil, busyPitch);
-    handCenterX = res.nextCenterX;
-    for (const an of res.assigned) {
-      assignedNotes.push(an);
-    }
+    clusters.push(deduplicateCluster(sorted.slice(i, j)));
     i = j;
+  }
+
+  const restOffsets = REST_OFFSETS_BY_HAND[hand];
+  const thumbFinger: FingerIndex = hand === "RH" ? 0 : 4;
+  const pinkyFinger: FingerIndex = hand === "RH" ? 4 : 0;
+  const defaultCenterX = hand === "LH" ? -8.5 : 3.5;
+
+  const assignedNotes: AssignedNote[] = [];
+  if (clusters.length > 0) {
+    const layers: BeamState[][] = [];
+    let prevBeam: BeamState[] = [
+      {
+        fingers: [],
+        crossings: [],
+        centerX: defaultCenterX,
+        busyUntil: new Float64Array(5),
+        busyPitch: new Int16Array(5).fill(-1),
+        cost: 0,
+        prevIdx: -1,
+        lastMinPitch: -1,
+        lastMaxPitch: -1,
+        lastTime: -999,
+        lastFingers: [],
+      },
+    ];
+
+    for (let ci = 0; ci < clusters.length; ci++) {
+      const targetNotes = clusters[ci];
+      const k = targetNotes.length;
+      const t0 = targetNotes[0].start;
+      const minPitch = targetNotes[0].pitch;
+      const maxPitch = targetNotes[k - 1].pitch;
+      const totalSpanX =
+        k >= 2 ? keyCenterX(maxPitch) - keyCenterX(minPitch) : 0;
+      const candidates = getClusterCandidates(k);
+      const nextBeam: BeamState[] = [];
+
+      for (let pi = 0; pi < prevBeam.length; pi++) {
+        const prev = prevBeam[pi];
+        const dtCluster = prev.lastTime > -100 ? Math.max(0.01, t0 - prev.lastTime) : 9.0;
+
+        for (let ciCand = 0; ciCand < candidates.length; ciCand++) {
+          const combo = candidates[ciCand];
+          let stepCost = 0;
+          let centroidSum = 0;
+          const crossings = new Array<boolean>(k).fill(false);
+
+          for (let nIdx = 0; nIdx < k; nIdx++) {
+            const note = targetNotes[nIdx];
+            const kx = keyCenterX(note.pitch);
+            const f = combo[nIdx];
+            centroidSum += kx - restOffsets[f];
+            if (prev.busyUntil[f] > t0 + 0.015) stepCost += 8.0;
+            for (let hf = 0; hf < 5; hf++) {
+              if (prev.busyUntil[hf] <= t0 + 0.015 || prev.busyPitch[hf] < 0) continue;
+              if (
+                (note.pitch < prev.busyPitch[hf] && f >= hf) ||
+                (note.pitch > prev.busyPitch[hf] && f <= hf)
+              ) {
+                stepCost += 40.0;
+              }
+            }
+            if (keyIsBlack(note.pitch)) {
+              if (f === thumbFinger) stepCost += k === 1 ? 1.15 : 1.25;
+              else if (f === pinkyFinger) stepCost += k === 1 ? 0.45 : 0.25;
+            }
+            if (k === 1) {
+              stepCost += Math.abs(f - 2) * 0.06;
+            }
+          }
+
+          // Intra-cluster spacing comfort
+          for (let nIdx = 0; nIdx < k - 1; nIdx++) {
+            const keyGap = keyCenterX(targetNotes[nIdx + 1].pitch) - keyCenterX(targetNotes[nIdx].pitch);
+            const fingerGap = Math.max(0.75, restOffsets[combo[nIdx + 1]] - restOffsets[combo[nIdx]]);
+            const ratio = keyGap / fingerGap;
+            if (ratio > 2.25) stepCost += (ratio - 2.25) * 4.5;
+            else if (ratio < 0.55) stepCost += (0.55 - ratio) * 4.0;
+            else stepCost += Math.abs(keyGap - fingerGap * 1.12) * 0.32;
+          }
+
+          // Prefer 1-2-5 on wide 3-note chords (5ths/6ths)
+          if (k === 3 && totalSpanX >= 3.8) {
+            if (hand === "RH" && combo[0] === 0 && combo[1] === 1 && combo[2] === 4) stepCost -= 1.2;
+            if (hand === "LH" && combo[0] === 0 && combo[1] === 3 && combo[2] === 4) stepCost -= 1.2;
+          }
+
+          const impliedCenter = centroidSum / k;
+          const jumpDist = Math.abs(impliedCenter - prev.centerX);
+
+          // Check smooth thumb-under / finger-over passagework transitions
+          let isPassageCrossing = false;
+          if (prev.lastMinPitch >= 0 && prev.lastFingers.length === 1 && k === 1 && dtCluster < 0.9) {
+            const prevF = prev.lastFingers[0];
+            const currF = combo[0];
+            const semiDelta = minPitch - prev.lastMinPitch;
+            const absSemi = Math.abs(semiDelta);
+            if (absSemi >= 1 && absSemi <= 5) {
+              const prevIsInner =
+                hand === "RH" ? prevF === 1 || prevF === 2 || prevF === 3 : prevF === 1 || prevF === 2 || prevF === 3;
+              const currIsInner = currF === 1 || currF === 2 || currF === 3;
+              if (hand === "RH") {
+                if (semiDelta > 0 && prevIsInner && currF === 0 && prevF >= 2) {
+                  isPassageCrossing = true;
+                } else if (semiDelta < 0 && prevF === 0 && currIsInner && currF >= 2) {
+                  isPassageCrossing = true;
+                }
+              } else {
+                if (semiDelta < 0 && prevIsInner && currF === 4 && prevF <= 2) {
+                  isPassageCrossing = true;
+                } else if (semiDelta > 0 && prevF === 4 && currIsInner && currF <= 2) {
+                  isPassageCrossing = true;
+                }
+              }
+            }
+          }
+
+          if (isPassageCrossing) {
+            crossings[0] = true;
+            stepCost += jumpDist * 0.22 + 0.35; // cheaper than an awkward hand jump!
+          } else {
+            stepCost += jumpDist * 0.56;
+            if (prev.lastMinPitch >= 0 && prev.lastFingers.length === 1 && k === 1 && dtCluster < 0.65) {
+              const semiDelta = minPitch - prev.lastMinPitch;
+              const fDelta = combo[0] - prev.lastFingers[0];
+              if (semiDelta !== 0 && fDelta === 0) stepCost += 0.55;
+              if ((semiDelta > 0 && fDelta < 0) || (semiDelta < 0 && fDelta > 0)) {
+                stepCost += 1.35;
+              }
+              if (semiDelta === 0 && fDelta !== 0) {
+                stepCost += 0.15; // gentle penalty unless rearticulating intentionally
+              }
+            }
+          }
+
+          const nextCenterX =
+            k === 1
+              ? jumpDist > 3.2
+                ? impliedCenter
+                : lerp(prev.centerX, impliedCenter, 0.58)
+              : targetNotes.reduce((acc, n) => acc + keyCenterX(n.pitch), 0) / k;
+
+          nextBeam.push({
+            fingers: [...combo],
+            crossings,
+            centerX: nextCenterX,
+            busyUntil: prev.busyUntil, // lazily cloned only for top-K survivors
+            busyPitch: prev.busyPitch,
+            cost: prev.cost + stepCost,
+            prevIdx: pi,
+            lastMinPitch: minPitch,
+            lastMaxPitch: maxPitch,
+            lastTime: t0,
+            lastFingers: [...combo],
+          });
+        }
+      }
+
+      nextBeam.sort((a, b) => a.cost - b.cost);
+      const kept = nextBeam.slice(0, VITERBI_BEAM_WIDTH);
+      for (const st of kept) {
+        const bu = new Float64Array(st.busyUntil);
+        const bp = new Int16Array(st.busyPitch);
+        for (let nIdx = 0; nIdx < k; nIdx++) {
+          const note = targetNotes[nIdx];
+          const f = st.fingers[nIdx];
+          if (note.end > bu[f]) {
+            bu[f] = note.end;
+            bp[f] = note.pitch;
+          }
+        }
+        st.busyUntil = bu;
+        st.busyPitch = bp;
+      }
+      layers.push(kept);
+      prevBeam = kept;
+    }
+
+    // Backtrack optimal phrase-level fingering path
+    const bestPath: BeamState[] = new Array(clusters.length);
+    let curIdx = 0;
+    for (let ci = clusters.length - 1; ci >= 0; ci--) {
+      const st = layers[ci][curIdx];
+      bestPath[ci] = st;
+      curIdx = st.prevIdx;
+    }
+    for (let ci = 0; ci < clusters.length; ci++) {
+      const targetNotes = clusters[ci];
+      const st = bestPath[ci];
+      for (let nIdx = 0; nIdx < targetNotes.length; nIdx++) {
+        assignedNotes.push({
+          ...targetNotes[nIdx],
+          finger: st.fingers[nIdx],
+          crossingUnder: st.crossings[nIdx] || undefined,
+        });
+      }
+    }
   }
 
   assignedNotes.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
@@ -916,6 +1029,47 @@ function queryLookaheadNotes(
   return nextByFinger;
 }
 
+function queryAnticipationWindow(
+  track: HandFingeringTrack,
+  timeSec: number,
+  horizonSec: number,
+  currentPalmX: number,
+  side: HandSide,
+): AnticipationTarget | null {
+  if (track.notes.length === 0 || timeSec < -horizonSec) return null;
+  const idx = upperBound(track.onsets, timeSec);
+  if (idx >= track.notes.length) return null;
+  const first = track.notes[idx];
+  const timeToNext = first.start - timeSec;
+  if (timeToNext > horizonSec) return null;
+
+  const restOffsets = REST_OFFSETS_BY_HAND[side];
+  let sumX = 0;
+  let blk = 0;
+  let velMax = 0;
+  let count = 0;
+  let isThumbUnder = false;
+  let j = idx;
+  while (j < track.notes.length && track.notes[j].start - first.start <= CLUSTER_TOLERANCE_SEC) {
+    const n = track.notes[j];
+    sumX += keyCenterX(n.pitch) - restOffsets[n.finger];
+    if (keyIsBlack(n.pitch)) blk += 1;
+    if (n.velocity > velMax) velMax = n.velocity;
+    if (n.crossingUnder) isThumbUnder = true;
+    count += 1;
+    j += 1;
+  }
+  const nextCenterX = clamp(sumX / Math.max(1, count), -23.0, 23.0);
+  return {
+    timeToNext,
+    nextCenterX,
+    nextBlackFrac: blk / Math.max(1, count),
+    nextVel: velMax / 127,
+    isLeap: Math.abs(nextCenterX - currentPalmX) > 3.5,
+    isThumbUnder,
+  };
+}
+
 function makeZeroJointPose(): BiomechanicalFingerPose {
   return {
     abd: 0,
@@ -949,6 +1103,10 @@ function makeEmptyFingerTarget(): FingerTarget {
     lift: 0,
     pitch: null,
     velocity: 0,
+    pressPhase: "idle",
+    knuckleProminence: 0,
+    padSquash: 0,
+    tendonEnslave: 0,
   };
 }
 
@@ -960,6 +1118,11 @@ function makeEmptyHandPose(defaultX: number): HandPose {
     palmPitch: 0.08,
     knuckleSpread: 1.0,
     wristDrop: 0,
+    forearmRoll: 0,
+    wristFlex: 0,
+    palmCup: 0,
+    elbowFlare: 0,
+    anticipLeapActive: false,
     fingers: [
       makeEmptyFingerTarget(),
       makeEmptyFingerTarget(),
@@ -979,12 +1142,18 @@ interface SmoothHandState {
   palmPitch: number;
   knuckleSpread: number;
   wristDrop: number;
+  wristFlex: number;
+  wristVel: number;
+  forearmRoll: number;
+  palmCup: number;
+  elbowFlare: number;
   fingerTips: [Vec3, Vec3, Vec3, Vec3, Vec3];
   fingerLifts: [number, number, number, number, number];
   pressBlends: [number, number, number, number, number];
   strikeImpulses: [number, number, number, number, number];
   prevPitches: [number | null, number | null, number | null, number | null, number | null];
   prevStarts: [number, number, number, number, number];
+  releaseAges: [number, number, number, number, number];
   initialized: boolean;
 }
 
@@ -1002,12 +1171,18 @@ function createSmoothHand(defaultX: number): SmoothHandState {
     palmPitch: 0.08,
     knuckleSpread: 1.0,
     wristDrop: 0,
+    wristFlex: 0,
+    wristVel: 0,
+    forearmRoll: 0,
+    palmCup: 0,
+    elbowFlare: 0,
     fingerTips: tips as [Vec3, Vec3, Vec3, Vec3, Vec3],
     fingerLifts: [0, 0, 0, 0, 0],
     pressBlends: [0, 0, 0, 0, 0],
     strikeImpulses: [0, 0, 0, 0, 0],
     prevPitches: [null, null, null, null, null],
     prevStarts: [-999, -999, -999, -999, -999],
+    releaseAges: [9, 9, 9, 9, 9],
     initialized: false,
   };
 }
@@ -1090,6 +1265,9 @@ export class PianistAnimator {
   private torsoX = 0.0;
   private torsoYaw = 0.0;
   private torsoLean = 0.06;
+  private torsoBreathY = 0.0;
+  private shoulderShiftL = 0.0;
+  private shoulderShiftR = 0.0;
   private headYaw = 0.0;
   private headPitch = 0.24;
   private headTilt = 0.0;
@@ -1114,6 +1292,9 @@ export class PianistAnimator {
       torsoX: 0,
       torsoYaw: 0,
       torsoLean: 0.06,
+      torsoBreathY: 0,
+      shoulderShiftL: 0,
+      shoulderShiftR: 0,
       headYaw: 0,
       headPitch: 0.24,
       headTilt: 0,
@@ -1137,10 +1318,16 @@ export class PianistAnimator {
       const hs = this.handStates[side];
       hs.initialized = false;
       hs.wristDrop = 0;
+      hs.wristFlex = 0;
+      hs.wristVel = 0;
+      hs.forearmRoll = 0;
+      hs.palmCup = 0;
+      hs.elbowFlare = 0;
       hs.pressBlends = [0, 0, 0, 0, 0];
       hs.strikeImpulses = [0, 0, 0, 0, 0];
       hs.prevPitches = [null, null, null, null, null];
       hs.prevStarts = [-999, -999, -999, -999, -999];
+      hs.releaseAges = [9, 9, 9, 9, 9];
     }
   }
 
@@ -1151,11 +1338,25 @@ export class PianistAnimator {
     this.lastTimeSec = timeSec;
     this.wallClock += dt;
 
-    // 1. Collect active MIDI notes per hand (plus optional interactive user-clicked keys)
+    // 1. Collect active MIDI notes per hand + multi-bar anticipation windows (1.1s horizon)
     const activeLH = queryActiveHandNotes(this.plan.LH, timeSec);
     const activeRH = queryActiveHandNotes(this.plan.RH, timeSec);
     const nextLH = queryLookaheadNotes(this.plan.LH, timeSec, LOOKAHEAD_SEC);
     const nextRH = queryLookaheadNotes(this.plan.RH, timeSec, LOOKAHEAD_SEC);
+    const anticLH = queryAnticipationWindow(
+      this.plan.LH,
+      timeSec,
+      ANTICIP_HORIZON_SEC,
+      this.handStates.LH.palmX,
+      "LH",
+    );
+    const anticRH = queryAnticipationWindow(
+      this.plan.RH,
+      timeSec,
+      ANTICIP_HORIZON_SEC,
+      this.handStates.RH.palmX,
+      "RH",
+    );
 
     const userPressedLH: AssignedNote[] = [];
     const userPressedRH: AssignedNote[] = [];
@@ -1237,16 +1438,21 @@ export class PianistAnimator {
     markNotes(userPressedLH, null, 3, lhPitchesSet);
     markNotes(userPressedRH, null, 3, rhPitchesSet);
 
-    // 2. Smooth 88-key depressions (all active MIDI notes still depress keys!)
-    const attackRate = 1.0 - Math.exp(-dt / 0.022);
+    // 2. Smooth 88-key depressions with non-linear escapement resistance knee (~0.68 travel)
+    const baseAttackTau = 0.024;
     const releaseRate = 1.0 - Math.exp(-dt / 0.068);
     for (let i = 0; i < KEY_COUNT; i++) {
       const target = targetDep[i];
       if (isScrubJump || params.userKeys.has(i + MIN_MIDI)) {
         this.keyDepressions[i] = target;
       } else if (target > this.keyDepressions[i]) {
-        const next = lerp(this.keyDepressions[i], target, attackRate);
-        this.keyDepressions[i] = Math.max(next, Math.min(target, this.keyDepressions[i] + dt * 30));
+        const curDep = this.keyDepressions[i];
+        // Slight escapement resistance band between 0.56..0.74 before bottoming out cleanly
+        const kneeResist = curDep > 0.56 && curDep < 0.74 ? 0.72 : curDep >= 0.74 ? 1.18 : 1.0;
+        const velBoost = 0.75 + 0.55 * target;
+        const aRate = 1.0 - Math.exp((-dt * kneeResist * velBoost) / baseAttackTau);
+        const next = lerp(curDep, target, aRate);
+        this.keyDepressions[i] = Math.max(next, Math.min(target, curDep + dt * 28 * kneeResist));
       } else {
         this.keyDepressions[i] = lerp(this.keyDepressions[i], target, releaseRate);
         if (this.keyDepressions[i] < 0.002) this.keyDepressions[i] = 0;
@@ -1254,17 +1460,25 @@ export class PianistAnimator {
       this.keyHandOwner[i] = owner[i];
     }
 
-    // 3. Drive both hands with strict biomechanical FK + non-crossing corridor
+    // 3. Drive both hands with strict biomechanical FK + anticipation + non-crossing corridor
     const combinedLH = [...activeLH, ...userPressedLH];
     const combinedRH = [...activeRH, ...userPressedRH];
 
-    this.updateHand("LH", combinedLH, nextLH, timeSec, dt, isScrubJump, this.frame.hands.LH);
-    this.updateHand("RH", combinedRH, nextRH, timeSec, dt, isScrubJump, this.frame.hands.RH);
+    this.updateHand("LH", combinedLH, nextLH, anticLH, timeSec, dt, isScrubJump, this.frame.hands.LH);
+    this.updateHand("RH", combinedRH, nextRH, anticRH, timeSec, dt, isScrubJump, this.frame.hands.RH);
 
-    // 4. Expressive Raccoon torso, head, blink, ears, ringed tail, and sustain pedal
-    const lhX = this.handStates.LH.palmX;
-    const rhX = this.handStates.RH.palmX;
-    const midX = clamp((lhX + rhX) * 0.5, -11.5, 11.5);
+    // 4. Anticipatory kinetic cascade: torso & head lead leaps 0.3s..1.1s in advance
+    let leadLH = this.handStates.LH.palmX;
+    let leadRH = this.handStates.RH.palmX;
+    if (anticLH && anticLH.isLeap) {
+      const w = smoothstep01(1.0 - (anticLH.timeToNext - 0.15) / 0.95);
+      leadLH = lerp(leadLH, anticLH.nextCenterX, w * 0.72);
+    }
+    if (anticRH && anticRH.isLeap) {
+      const w = smoothstep01(1.0 - (anticRH.timeToNext - 0.15) / 0.95);
+      leadRH = lerp(leadRH, anticRH.nextCenterX, w * 0.72);
+    }
+    const midX = clamp((leadLH + leadRH) * 0.5, -11.5, 11.5);
     const bodyRate = isScrubJump ? 1.0 : 1.0 - Math.exp(-dt * 4.8);
     this.torsoX = lerp(this.torsoX, midX, bodyRate);
 
@@ -1285,17 +1499,33 @@ export class PianistAnimator {
       (params.isPlaying
         ? (0.06 * energy + Math.sin(beatPhase * Math.PI) * 0.02) * motionScale
         : 0);
+    const breathTarget =
+      (params.isPlaying
+        ? Math.sin(beatPhase * Math.PI * 0.5) * 0.24 + energy * 0.18
+        : Math.sin(this.wallClock * 1.1) * 0.08) * motionScale;
 
-    this.torsoYaw = lerp(this.torsoYaw, clamp(midX * 0.012 + swayTarget, -0.25, 0.25), bodyRate);
+    this.torsoYaw = lerp(this.torsoYaw, clamp(midX * 0.014 + swayTarget, -0.26, 0.26), bodyRate);
     this.torsoLean = lerp(this.torsoLean, leanTarget, bodyRate);
+    this.torsoBreathY = lerp(this.torsoBreathY, breathTarget, bodyRate);
 
-    const lookFocusX =
+    const shiftTargetL = clamp((-leadLH - 6.0) * 0.045 + (combinedLH.length >= 3 ? 0.22 : 0), -0.3, 0.85) * motionScale;
+    const shiftTargetR = clamp((leadRH - 6.0) * 0.045 + (combinedRH.length >= 3 ? 0.22 : 0), -0.3, 0.85) * motionScale;
+    this.shoulderShiftL = lerp(this.shoulderShiftL, shiftTargetL, bodyRate);
+    this.shoulderShiftR = lerp(this.shoulderShiftR, shiftTargetR, bodyRate);
+
+    // Head glances ahead of large upcoming leaps (0.3s..0.65s early)
+    let lookFocusX =
       combinedRH.length > 0 && combinedLH.length === 0
-        ? rhX
+        ? leadRH
         : combinedLH.length > 0 && combinedRH.length === 0
-          ? lhX
-          : lerp(lhX, rhX, 0.62);
-    const targetHeadYaw = clamp((lookFocusX - this.torsoX) * 0.045, -0.45, 0.45);
+          ? leadLH
+          : lerp(leadLH, leadRH, 0.62);
+    if (anticRH && anticRH.isLeap && anticRH.timeToNext <= 0.65) {
+      lookFocusX = lerp(lookFocusX, anticRH.nextCenterX, smoothstep01(1.0 - anticRH.timeToNext / 0.65) * 0.55);
+    } else if (anticLH && anticLH.isLeap && anticLH.timeToNext <= 0.65) {
+      lookFocusX = lerp(lookFocusX, anticLH.nextCenterX, smoothstep01(1.0 - anticLH.timeToNext / 0.65) * 0.45);
+    }
+    const targetHeadYaw = clamp((lookFocusX - this.torsoX) * 0.048, -0.45, 0.45);
     const targetHeadPitch =
       0.22 +
       (params.isPlaying ? (0.038 * Math.sin(beatPhase * Math.PI) + energy * 0.032) * motionScale : 0);
@@ -1346,6 +1576,9 @@ export class PianistAnimator {
     this.frame.torsoX = this.torsoX;
     this.frame.torsoYaw = this.torsoYaw;
     this.frame.torsoLean = this.torsoLean;
+    this.frame.torsoBreathY = this.torsoBreathY;
+    this.frame.shoulderShiftL = this.shoulderShiftL;
+    this.frame.shoulderShiftR = this.shoulderShiftR;
     this.frame.headYaw = this.headYaw;
     this.frame.headPitch = this.headPitch;
     this.frame.headTilt = this.headTilt;
@@ -1551,6 +1784,7 @@ export class PianistAnimator {
     side: HandSide,
     activeNotes: readonly AssignedNote[],
     lookahead: readonly (AssignedNote | null)[],
+    antic: AnticipationTarget | null,
     timeSec: number,
     dt: number,
     isScrubJump: boolean,
@@ -1562,8 +1796,12 @@ export class PianistAnimator {
     const spread = clamp(MIN_SPREAD, MIN_SPREAD, MAX_SPREAD);
 
     let anchors = this.buildPlayableAnchors(side, activeNotes, timeSec);
+    const thumbFinger: FingerIndex = side === "RH" ? 0 : 4;
+    const thumbCrossingActive =
+      activeNotes.some((n) => n.crossingUnder && n.finger === thumbFinger) ||
+      Boolean(antic?.isThumbUnder && antic.timeToNext <= 0.22);
 
-    // Detect fresh note onsets on this hand to drive damped wrist weight-drop
+    // Detect fresh note onsets on this hand to drive damped 2nd-order wrist weight-drop
     let onsetVelMax = 0;
     for (const a of anchors) {
       const isNew =
@@ -1578,9 +1816,80 @@ export class PianistAnimator {
     if (onsetVelMax > 0) {
       const dropImpulse = Math.min(0.32, 0.12 + 0.22 * onsetVelMax);
       state.wristDrop = Math.max(state.wristDrop, dropImpulse);
+      // Downward-yielding wrist cushion velocity (~30-40ms lag after keybed impact)
+      state.wristVel -= 1.35 + 1.45 * onsetVelMax;
     } else {
       state.wristDrop *= Math.exp(-dt / 0.14);
       if (state.wristDrop < 0.002) state.wristDrop = 0;
+    }
+
+    // 2nd-order damped spring-mass wrist flexion/cushion (release floats upward slightly)
+    const wristTarget = anchors.length === 0 ? 0.06 : -0.02;
+    const omega = 19.0;
+    const zeta = 0.74;
+    if (isScrubJump) {
+      state.wristFlex = wristTarget;
+      state.wristVel = 0;
+    } else {
+      const subDt = Math.min(dt, 0.02);
+      const steps = Math.max(1, Math.ceil(dt / subDt));
+      const h = dt / steps;
+      for (let s = 0; s < steps; s++) {
+        const acc =
+          omega * omega * (wristTarget - state.wristFlex) - 2 * zeta * omega * state.wristVel;
+        state.wristVel += acc * h;
+        state.wristFlex = clamp(state.wristFlex + state.wristVel * h, -0.28, 0.22);
+      }
+    }
+
+    // Taubman forearm pronation/supination roll driven by active & upcoming finger weights
+    let rollWeightSum = 0;
+    let rollWeighted = 0;
+    const fingerRollSign = (fi: number): number => {
+      // RH: thumb(-1) .. pinky(+1); LH mirrored so thumb pronates inward on both hands
+      const base = -1 + fi * 0.5;
+      return side === "RH" ? base : -base;
+    };
+    for (const a of anchors) {
+      const w = 0.55 + 0.45 * (a.vel / 127);
+      rollWeighted += fingerRollSign(a.f) * w;
+      rollWeightSum += w;
+    }
+    if (thumbCrossingActive) {
+      const pronate = side === "RH" ? -0.22 : 0.22;
+      rollWeighted += pronate * 3.0;
+      rollWeightSum += 1.0;
+    }
+    let targetForearmRoll = rollWeightSum > 0 ? clamp((rollWeighted / rollWeightSum) * 0.2, -0.36, 0.36) : 0;
+    if (anchors.length === 0 && antic && antic.timeToNext <= 0.32) {
+      targetForearmRoll = lerp(
+        state.forearmRoll,
+        thumbCrossingActive ? (side === "RH" ? -0.2 : 0.2) : 0,
+        smoothstep01(1.0 - antic.timeToNext / 0.32),
+      );
+    }
+
+    // Transverse palmar cupping for chords & arpeggiated outer spans
+    let targetCup = 0.08;
+    if (anchors.length >= 3) {
+      targetCup = clamp(0.28 + 0.14 * (anchors.length - 2), 0.2, 0.72);
+    } else if (anchors.length === 2) {
+      targetCup = 0.22;
+    } else if (thumbCrossingActive) {
+      targetCup = 0.48;
+    }
+
+    // Anticipatory elbow flare (0.30s..0.65s ahead of leaps or thumb-under crossings)
+    let targetElbowFlare = 0;
+    if (thumbCrossingActive) {
+      targetElbowFlare = 0.65;
+    } else if (antic && antic.isLeap && antic.timeToNext <= 0.65) {
+      const dirToNext = antic.nextCenterX - state.palmX;
+      const outward = side === "RH" ? (dirToNext >= 0 ? 1 : -0.45) : dirToNext <= 0 ? 1 : -0.45;
+      targetElbowFlare = outward * smoothstep01(1.0 - antic.timeToNext / 0.65) * 0.85;
+    } else if (anchors.length > 0) {
+      const edgeReach = Math.abs(state.palmX - (side === "RH" ? 5 : -7));
+      targetElbowFlare = clamp(edgeReach / 14.0, 0, 0.45);
     }
 
     const impulseDecay = Math.exp(-dt / 0.12);
@@ -1589,7 +1898,7 @@ export class PianistAnimator {
       if (state.strikeImpulses[fi] < 0.002) state.strikeImpulses[fi] = 0;
     }
 
-    // Lookahead cue for idle palm gliding
+    // Lookahead cue for idle palm gliding & elliptical wrist transport arc
     let lookCount = 0;
     let lookCenterX = 0;
     let lookBlackCount = 0;
@@ -1603,6 +1912,7 @@ export class PianistAnimator {
       }
     }
 
+    const anticipLeapActive = Boolean(antic?.isLeap && antic.timeToNext <= 0.72);
     let targetPalmX = state.palmX;
     let targetPalmY = 1.62;
     let targetPalmZ = 3.35;
@@ -1623,11 +1933,16 @@ export class PianistAnimator {
       }
       const avgVel = sumVel / anchors.length;
       const blkFrac = blkCnt / anchors.length;
-      targetPitch = lerp(0.11, 0.06, avgVel) + state.wristDrop * 0.1;
-      targetRoll = side === "RH" ? -0.025 : 0.025;
+      const thumbLift = thumbCrossingActive ? 0.3 : 0;
+      targetPitch = lerp(0.11, 0.06, avgVel) + state.wristDrop * 0.1 - state.wristFlex * 0.14;
+      targetRoll = clamp((side === "RH" ? -0.025 : 0.025) + targetForearmRoll * 0.22, -0.14, 0.14);
 
       const initX = clamp(sumX / anchors.length, -23.0, 23.0);
-      const initY = clamp(1.52 - avgVel * 0.12 + blkFrac * 0.12 - state.wristDrop * 0.3, 1.08, 1.85);
+      const initY = clamp(
+        1.52 - avgVel * 0.12 + blkFrac * 0.12 - state.wristDrop * 0.3 + thumbLift,
+        1.08,
+        1.98,
+      );
       const initZ = clamp(sumZ / anchors.length + 1.55, 1.3, 4.1);
 
       const solved = this.optimizePalm(
@@ -1646,6 +1961,19 @@ export class PianistAnimator {
       targetPalmY = solved.y;
       targetPalmZ = solved.z;
       targetYaw = solved.yaw;
+    } else if (antic && antic.timeToNext <= 0.48) {
+      // Smooth convex elliptical wrist transport arc arriving ~0.05s before next onset
+      const arcDur = 0.43;
+      const u = clamp(1.0 - (antic.timeToNext - 0.05) / arcDur, 0, 1);
+      const s = smoothstep01(u);
+      const peakLift = antic.isLeap ? 0.72 : antic.isThumbUnder ? 0.46 : 0.32;
+      const arcY = peakLift * Math.sin(u * Math.PI);
+      targetPalmX = lerp(state.palmX, antic.nextCenterX, Math.max(s * 0.72, 0.18));
+      targetPalmZ = clamp(lerp(3.45, 2.35, antic.nextBlackFrac), 2.1, 3.65);
+      targetPalmY = 1.66 + arcY;
+      targetYaw = clamp((antic.nextCenterX - state.palmX) * 0.02, -0.12, 0.12);
+      targetPitch = 0.07 - arcY * 0.09;
+      targetRoll = targetForearmRoll * 0.22;
     } else if (lookCount > 0) {
       targetPalmX = clamp(lookCenterX / lookCount, -22.5, 22.5);
       const blkFrac = lookBlackCount / lookCount;
@@ -1663,16 +1991,21 @@ export class PianistAnimator {
     }
 
     const palmRate = isScrubJump || !state.initialized ? 1.0 : 1.0 - Math.exp(-dt * 16.0);
+    const mechRate = isScrubJump || !state.initialized ? 1.0 : 1.0 - Math.exp(-dt * 10.5);
     state.palmX = lerp(state.palmX, targetPalmX, palmRate);
     state.palmY = lerp(state.palmY, targetPalmY, anchors.length > 0 ? Math.max(palmRate, 0.6) : palmRate);
     state.palmZ = lerp(state.palmZ, targetPalmZ, palmRate);
     state.palmYaw = lerp(state.palmYaw, targetYaw, palmRate);
     state.palmPitch = lerp(state.palmPitch, targetPitch, palmRate);
     state.palmRoll = lerp(state.palmRoll, targetRoll, palmRate);
+    state.forearmRoll = lerp(state.forearmRoll, targetForearmRoll, mechRate);
+    state.palmCup = lerp(state.palmCup, targetCup, mechRate);
+    state.elbowFlare = lerp(state.elbowFlare, targetElbowFlare, isScrubJump ? 1.0 : 1.0 - Math.exp(-dt * 7.5));
     state.knuckleSpread = spread;
 
     let palmVec: Vec3 = { x: state.palmX, y: state.palmY, z: state.palmZ };
 
+    const fingerRate = isScrubJump ? 1.0 : 1.0 - Math.exp(-dt * 24.0);
     // Polish pass & hard feasibility guard: guarantee every rendered pressing finger
     // lands flush on its key without breaking any anatomical joint limit!
     if (anchors.length > 0) {
@@ -1682,8 +2015,9 @@ export class PianistAnimator {
         for (let i = 0; i < list.length; i++) {
           const a = list[i];
           const tl = worldToPalmLocal(a.tipCenter, pv, state.palmPitch, yaw, state.palmRoll);
-          const s = solveFingerTipLocal(specs[a.f], tl.x, tl.y, tl.z, spread, 1.0);
-          const sw = palmLocalToWorld(s, pv, state.palmPitch, yaw, state.palmRoll);
+          const pbGuess = lerp(state.pressBlends[a.f], 1.0, Math.max(fingerRate, 0.85));
+          const s = solveBiomechanicalFingerFK(specs[a.f], tl, spread, pbGuess);
+          const sw = palmLocalToWorld(s.tip, pv, state.palmPitch, yaw, state.palmRoll);
           const err = Math.hypot(a.tipCenter.x - sw.x, a.tipCenter.y - sw.y, a.tipCenter.z - sw.z);
           if (err > maxErr) {
             maxErr = err;
@@ -1715,9 +2049,9 @@ export class PianistAnimator {
         check = evalMaxErr(anchors, palmVec, state.palmYaw);
       }
 
-      // Drop farthest non-outer anchor once if still physically unreachable (> 0.30)
+      // Drop farthest non-outer anchor if still physically unreachable (> 0.28)
       let guardIter = 0;
-      while (check.maxErr > 0.3 && anchors.length > 1 && guardIter < 3) {
+      while (check.maxErr > 0.28 && anchors.length > 1 && guardIter < 3) {
         guardIter += 1;
         // Prefer dropping an interior anchor; otherwise drop bass on RH or treble on LH
         let dropIdx = check.worstIdx;
@@ -1757,7 +2091,6 @@ export class PianistAnimator {
     state.initialized = true;
 
     // Build desired palm-local target tips for all 5 digits
-    const fingerRate = isScrubJump ? 1.0 : 1.0 - Math.exp(-dt * 24.0);
     const desiredLocalTips: Vec3[] = new Array(5);
     const nextBlends: number[] = new Array(5);
     const nextLifts: number[] = new Array(5);
@@ -1771,6 +2104,7 @@ export class PianistAnimator {
 
       if (pressed) {
         isPressed[f] = true;
+        state.releaseAges[f] = 0;
         tipState.x = pressed.tipCenter.x;
         tipState.y = pressed.tipCenter.y;
         tipState.z = pressed.tipCenter.z;
@@ -1788,6 +2122,7 @@ export class PianistAnimator {
       } else {
         isPressed[f] = false;
         const justReleased = state.prevPitches[f] !== null;
+        state.releaseAges[f] = justReleased ? 0 : state.releaseAges[f] + dt;
         state.prevPitches[f] = null;
         state.prevStarts[f] = -999;
 
@@ -1893,10 +2228,27 @@ export class PianistAnimator {
       desiredLocalTips[i].x = minXs[i];
     }
 
+    // Inter-finger tendon enslaving (juncturae tendinum): adjacent idle digits flex
+    // sympathetically (strongest around ring finger; zero on independent thumb).
+    const enslaves: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    const pressActivity = (fi: number): number => (isPressed[fi] ? Math.max(nextBlends[fi], state.strikeImpulses[fi] * 0.7) : 0);
+    for (let fi = 0; fi < 5; fi++) {
+      const sp = specs[fi];
+      if (isPressed[fi] || sp.isThumb) continue;
+      // Convert left->right index into anatomical digit [0=thumb, 1=index, 2=middle, 3=ring, 4=pinky]
+      const anat = (di: number) => (side === "RH" ? di : 4 - di);
+      const d = anat(fi);
+      let sym = 0;
+      if (d === 1) sym = pressActivity(anat(2)) * 0.14;
+      else if (d === 2) sym = Math.max(pressActivity(anat(1)) * 0.14, pressActivity(anat(3)) * 0.28);
+      else if (d === 3) sym = Math.max(pressActivity(anat(2)) * 0.28, pressActivity(anat(4)) * 0.28);
+      else if (d === 4) sym = pressActivity(anat(3)) * 0.26;
+      enslaves[fi] = clamp(sym, 0, 0.35);
+    }
+
     // Solve exact biomechanical FK per finger:
     // - Pressed fingers solve straight to the exact key surface contact point.
-    // - Hovering/idle fingers use relaxed joint-space piano arch angles so they
-    //   never curl into clenched fists or sink below the ivory keys!
+    // - Hovering/idle fingers use relaxed joint-space piano arch angles + tendon enslaving.
     const solvedLocal: BiomechanicalFingerPose[] = new Array(5);
     for (let fi = 0; fi < 5; fi++) {
       const f = fi as FingerIndex;
@@ -1916,11 +2268,12 @@ export class PianistAnimator {
           sp.abdMin,
           sp.abdMax,
         );
-        const q1Rest = sp.isThumb ? 4 * DEG : 6.5 * DEG;
-        const q2Rest = sp.isThumb ? 6 * DEG : 16 * DEG;
+        const en = enslaves[f];
+        const q1Rest = sp.isThumb ? (thumbCrossingActive ? 9 * DEG : 4 * DEG) : 6.5 * DEG;
+        const q2Rest = sp.isThumb ? (thumbCrossingActive ? 11 * DEG : 6 * DEG) : 16 * DEG;
         const liftOpen = clamp(nextLifts[f] - 0.25, 0, 1);
-        const q1Hov = lerp(q1Rest, sp.q1Min, liftOpen * 0.65);
-        const q2Hov = lerp(q2Rest, sp.q2Min, liftOpen * 0.35);
+        const q1Hov = clamp(lerp(q1Rest, sp.q1Min, liftOpen * 0.65) + en * 11 * DEG, sp.q1Min, sp.q1Max);
+        const q2Hov = clamp(lerp(q2Rest, sp.q2Min, liftOpen * 0.35) + en * 14 * DEG, sp.q2Min, sp.q2Max);
         if (nextBlends[f] > 0.08) {
           const strikePose = solveBiomechanicalFingerFK(
             sp,
@@ -2059,13 +2412,41 @@ export class PianistAnimator {
           padContact.z - targetPad.z,
         ),
       };
+      const pressDepth = pressed ? this.keyDepressions[pressed.pitch - MIN_MIDI] : 0;
+      const nextNote = lookahead[f];
+      const timeToOnset = nextNote ? nextNote.start - timeSec : Infinity;
+      let pressPhase: KeyPressPhase = "idle";
+      if (pressed) {
+        pressPhase = timeSec - pressed.start <= 0.025 ? "descent" : "bed_cushion";
+      } else if (timeToOnset <= 0.04) {
+        pressPhase = "descent";
+      } else if (timeToOnset <= 0.18) {
+        pressPhase = "prepare";
+      } else if (state.releaseAges[f] <= 0.08) {
+        pressPhase = "release";
+      }
+
+      const q1Norm = clamp((sl.q1 - spec.q1Min) / Math.max(0.01, spec.q1Max - spec.q1Min), 0, 1);
+      const knuckleProminence = clamp(
+        q1Norm * 0.72 + (pressed ? 0.28 : 0) + state.strikeImpulses[f] * 0.2,
+        0,
+        1,
+      );
+      const padSquash = pressed
+        ? clamp(pressDepth * (0.55 + 0.45 * (pressed.vel / 127)), 0, 1)
+        : 0;
+
       outF.pressing = Boolean(pressed);
-      outF.pressDepth = pressed ? this.keyDepressions[pressed.pitch - MIN_MIDI] : 0;
+      outF.pressDepth = pressDepth;
       outF.pressBlend = state.pressBlends[f];
       outF.strikeImpulse = state.strikeImpulses[f];
       outF.lift = state.fingerLifts[f];
       outF.pitch = pressed ? pressed.pitch : null;
       outF.velocity = pressed ? pressed.vel : 0;
+      outF.pressPhase = pressPhase;
+      outF.knuckleProminence = knuckleProminence;
+      outF.padSquash = padSquash;
+      outF.tendonEnslave = enslaves[f];
     }
 
     out.palmPos.x = state.palmX;
@@ -2076,5 +2457,10 @@ export class PianistAnimator {
     out.palmPitch = state.palmPitch;
     out.knuckleSpread = spread;
     out.wristDrop = state.wristDrop;
+    out.forearmRoll = state.forearmRoll;
+    out.wristFlex = state.wristFlex;
+    out.palmCup = state.palmCup;
+    out.elbowFlare = state.elbowFlare;
+    out.anticipLeapActive = anticipLeapActive;
   }
 }
