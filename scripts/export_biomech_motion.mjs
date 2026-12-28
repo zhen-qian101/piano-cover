@@ -21,6 +21,7 @@ function parseArgs(argv) {
   let midiPath = "";
   let outPath = "";
   let fps = 60;
+  let durationSec = undefined;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--midi" && argv[i + 1]) {
@@ -29,18 +30,23 @@ function parseArgs(argv) {
       outPath = argv[++i];
     } else if (a === "--fps" && argv[i + 1]) {
       fps = Number(argv[++i]);
+    } else if (a === "--duration" && argv[i + 1]) {
+      durationSec = Number(argv[++i]);
     } else if (!a.startsWith("--") && !midiPath) {
       midiPath = a;
     }
   }
   if (!midiPath) {
-    console.error("Usage: node scripts/export_biomech_motion.mjs <input.mid> [--out clip.biomech.json] [--fps 60]");
+    console.error(
+      "Usage: node scripts/export_biomech_motion.mjs <input.mid> [--out clip.biomech.json] [--fps 60] [--duration sec]",
+    );
     process.exit(2);
   }
   return {
     midiPath: path.resolve(midiPath),
     outPath: outPath ? path.resolve(outPath) : "",
     fps: Number.isFinite(fps) && fps >= 12 ? Math.round(fps) : 60,
+    durationSec: Number.isFinite(durationSec) && durationSec > 0 ? durationSec : undefined,
   };
 }
 
@@ -67,10 +73,10 @@ fs.writeFileSync(
 import { parseMidiArrayBuffer } from ${JSON.stringify(midiImport)};
 import { sampleBiomechanicalClip } from ${JSON.stringify(exportImport)};
 
-export function run(midiPath: string, outPath: string, fps: number) {
+export function run(midiPath: string, outPath: string, fps: number, durationSec?: number) {
   const raw = fs.readFileSync(midiPath);
   const parsed = parseMidiArrayBuffer(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
-  const clip = sampleBiomechanicalClip(parsed, { fps, includeFrames: Boolean(outPath) });
+  const clip = sampleBiomechanicalClip(parsed, { fps, includeFrames: Boolean(outPath), durationSec });
   if (outPath) {
     fs.writeFileSync(outPath, JSON.stringify(clip));
   }
@@ -87,7 +93,7 @@ try {
     { stdio: "inherit" },
   );
   const mod = await import(pathToFileURL(bundlePath).href);
-  const m = mod.run(args.midiPath, args.outPath, args.fps);
+  const m = mod.run(args.midiPath, args.outPath, args.fps, args.durationSec);
   console.log(
     `${path.basename(args.midiPath)}: frames=${m.frameCount} notes=${m.noteCount} pressing=${m.pressingSamples} ` +
       `meanTipErr=${m.meanTipErr} maxTipErr=${m.maxTipErr} ` +

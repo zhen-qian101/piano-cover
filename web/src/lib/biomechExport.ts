@@ -170,6 +170,7 @@ export interface SampleClipOptions {
   fps?: number;
   tempoBpm?: number;
   includeFrames?: boolean;
+  durationSec?: number;
 }
 
 /**
@@ -183,7 +184,7 @@ export function sampleBiomechanicalClip(
   const fps = Math.max(12, Math.min(120, Math.round(opts.fps ?? 60)));
   const dt = 1 / fps;
   const tempoBpm = opts.tempoBpm ?? 76;
-  const durationSec = Math.max(0.5, parsedMidi.durationSec);
+  const durationSec = Math.max(0.5, opts.durationSec ?? parsedMidi.durationSec);
   const includeFrames = opts.includeFrames ?? true;
 
   const plan = buildFingeringPlan(parsedMidi);
