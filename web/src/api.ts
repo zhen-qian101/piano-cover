@@ -253,6 +253,24 @@ function isAuthUser(value: unknown): value is AuthUser {
   return typeof u.username === "string" && u.username.length > 0 && typeof u.role === "string";
 }
 
+const DEFAULT_ACCESS_LOGIN_URL = "/auth/login?returnTo=%2F%3Frequest%3D1";
+const DEFAULT_ACCESS_LOGOUT_URL = "/auth/logout";
+
+function sanitizeSameOriginPath(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  if (!/^\/(?![/\\])[^\u0000-\u001F\u007F\\]*$/.test(trimmed)) return fallback;
+  return trimmed;
+}
+
+export function redirectToZeroTrustLogin(loginUrl?: string): void {
+  window.location.assign(sanitizeSameOriginPath(loginUrl, DEFAULT_ACCESS_LOGIN_URL));
+}
+
+export function redirectToZeroTrustLogout(logoutUrl?: string): void {
+  window.location.assign(sanitizeSameOriginPath(logoutUrl, DEFAULT_ACCESS_LOGOUT_URL));
+}
+
 function isValidCoverRequest(value: unknown): value is CoverRequest {
   if (!value || typeof value !== "object") return false;
   const r = value as Record<string, unknown>;
@@ -337,41 +355,45 @@ export async function fetchAuthMe(): Promise<AuthMeResponse> {
   }
   const data: unknown = await response.json();
   const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
+  const configured = typeof obj?.configured === "boolean" ? obj.configured : false;
+  const loginUrl = sanitizeSameOriginPath(obj?.login_url, DEFAULT_ACCESS_LOGIN_URL);
+  const logoutUrl = sanitizeSameOriginPath(obj?.logout_url, DEFAULT_ACCESS_LOGOUT_URL);
   if (obj?.authenticated && isAuthUser(obj.user)) {
-    return { authenticated: true, user: obj.user };
+    return {
+      authenticated: true,
+      user: obj.user,
+      provider: "cloudflare-access",
+      configured: true,
+      loginUrl,
+      logoutUrl,
+    };
   }
-  return { authenticated: false, user: null };
+  return {
+    authenticated: false,
+    user: null,
+    provider: "cloudflare-access",
+    configured,
+    loginUrl,
+    logoutUrl,
+  };
 }
 
-export async function login(username: string, password: string): Promise<AuthUser> {
-  const response = await fetch("/api/auth/login", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
-    credentials: "same-origin",
-    cache: "no-store",
-    body: JSON.stringify({ username, password }),
-  });
-  if (!response.ok) {
-    const msg = await readErrorMessage(response);
-    throw new ApiError(response.status, msg || `HTTP ${response.status}`);
+export async function logout(): Promise<string> {
+  try {
+    const response = await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (response.ok) {
+      const data: unknown = await response.json();
+      const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
+      return sanitizeSameOriginPath(obj?.logout_url, DEFAULT_ACCESS_LOGOUT_URL);
+    }
+  } catch {
+    // Redirect to the Access logout endpoint regardless.
   }
-  const data: unknown = await response.json();
-  const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
-  if (!obj || !isAuthUser(obj.user)) {
-    throw new ApiError(500, "Unexpected sign-in response.");
-  }
-  return obj.user;
-}
-
-export async function logout(): Promise<void> {
-  await fetch("/api/auth/logout", {
-    method: "POST",
-    credentials: "same-origin",
-    cache: "no-store",
-  });
+  return DEFAULT_ACCESS_LOGOUT_URL;
 }
 
 export async function fetchCoverRequests(): Promise<CoverRequest[]> {

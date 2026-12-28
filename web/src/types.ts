@@ -81,10 +81,15 @@ export interface SearchPreviewResponse {
 
 export interface AuthUser {
   username: string;
+  email?: string;
   role: string;
 }
 
 export interface AuthMeResponse {
   authenticated: boolean;
   user: AuthUser | null;
+  provider: "cloudflare-access";
+  configured: boolean;
+  loginUrl: string;
+  logoutUrl: string;
 }

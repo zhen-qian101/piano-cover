@@ -8,8 +8,8 @@ RTX 5090 fulfillment runner.
 
 ```mermaid
 flowchart LR
-    User["Listener (Browser)"] -->|"POST /api/auth/login"| Auth["Worker Auth (PBKDF2 + HMAC Cookie)"]
-    User -->|"POST /api/requests (cookie)"| D1[("Cloudflare D1: piano-cover-db")]
+    User["Listener (Browser)"] -->|"GET /auth/login"| Auth["Cloudflare Zero Trust (Access RS256 JWT)"]
+    User -->|"POST /api/requests (CF_Authorization)"| D1[("Cloudflare D1: piano-cover-db")]
     Cron["1-min cron: run_request_poller.sh"] -->|"flock + pause check"| Daemon["scripts/request_daemon.py"]
     Daemon -->|"POST /api/admin/requests/claim (Bearer)"| D1
     Daemon -->|"204 Empty -> exit <1s (0 tokens, 0 GPU)"| Idle["Idle Exit"]
@@ -23,16 +23,18 @@ flowchart LR
 ```
 
 - **Gallery, streaming, and downloads stay public** (`/`, `GET /api/tracks`, `/media/*`).
-- **Submitting and reading the request queue requires authentication**: either a signed
-  `pc_session` cookie from `POST /api/auth/login`, or `Authorization: Bearer <PIANO_COVER_ADMIN_TOKEN>`
+- **Submitting and reading the request queue requires authentication**: either a verified
+  Cloudflare Access RS256 JWT (`Cf-Access-Jwt-Assertion` header or `CF_Authorization` cookie)
+  issued after signing in through `/auth/login`, or `Authorization: Bearer <PIANO_COVER_ADMIN_TOKEN>`
   for the local worker.
 
 ## Security & Least-Privilege Model
 
 1. **Secrets stay out of git and logs:** `.env` (`chmod 600`, git-ignored) holds
-   `PIANO_COVER_SITE_URL`, `PIANO_COVER_ADMIN_TOKEN`, `PIANO_COVER_WEB_USERNAME`, and
-   `PIANO_COVER_WEB_PASSWORD`. `scripts/cloudflare_api.py` redacts bearer tokens and
-   passwords from all exception strings.
+   `PIANO_COVER_SITE_URL`, `PIANO_COVER_ADMIN_TOKEN`, and optional
+   `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` (if Access ever gates `/api/admin/*`).
+   `scripts/cloudflare_api.py` redacts bearer tokens and service-token secrets from all
+   exception strings and strips auth headers on cross-origin redirects.
 2. **Cloudflare WAF compatibility:** All Python requests send `User-Agent: piano-cover-worker/1.0`.
 3. **Prompt-injection containment (`--mode agy`):**
    - User-supplied `query`, `artist`, `source_url`, and `notes` are stripped of control
@@ -112,31 +114,35 @@ $PY scripts/request_daemon.py --dry-run-agy --query "River Flows in You — Yiru
 $PY scripts/request_daemon.py --loop --interval 15 --mode agy
 ```
 
-## Managing Web Login Users
+## Cloudflare Zero Trust (Access) Setup & User Management
 
-Use `scripts/cloudflare_api.py` (authenticated via `PIANO_COVER_ADMIN_TOKEN` from `.env`)
-to add, update, or remove accounts allowed to sign in to the **"Request a cover"** dialog:
+Browser sign-in for **"Request a cover"** and admin track deletion uses **Cloudflare Zero Trust
+(Access)** instead of local passwords. Because this Worker serves Static Assets, Cloudflare does
+not inject `ctx.access` into the Worker; instead `web/worker/index.ts` cryptographically verifies
+the RS256 JWT (`Cf-Access-Jwt-Assertion` or `CF_Authorization` cookie) using `jose` against
+`${CF_ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs` (checking `issuer` and `audience`).
 
-```bash
-# Create or rotate a user's password (reads password safely from stdin / prompt)
-/home/zhen/anaconda3/envs/piano-cover/bin/python - <<'PY'
-import getpass, sys
-sys.path.insert(0, "scripts")
-import cloudflare_api as cf
-username = input("Username: ").strip()
-password = getpass.getpass("Password (min 8 chars): ")
-role = input("Role [user/admin, default user]: ").strip() or "user"
-print(cf.upsert_user(username, password, role=role))
-PY
-
-# Delete a user
-/home/zhen/anaconda3/envs/piano-cover/bin/python - <<'PY'
-import sys
-sys.path.insert(0, "scripts")
-import cloudflare_api as cf
-print(cf.delete_user("old-username"))
-PY
-```
+1. **Create a reusable Access policy** in Zero Trust → **Access controls** → **Policies**
+   (e.g., `piano-cover-requesters`, Action: **Allow**, Include: allowed user emails).
+2. **Create a Self-hosted Access application** in Zero Trust → **Access controls** → **Applications**:
+   - **Public hostname:** `piano-cover.theoddssinging.workers.dev`, **Path:** `/auth/login`
+   - **Cookie path attribute (`path_cookie_attribute`):** **off** (so `CF_Authorization` is sent to
+     `/api/auth/me` and `/api/requests` across the whole hostname)
+   - **Policy:** attach `piano-cover-requesters`
+   - **Keep `/`, `/api/tracks`, `/media/*`, `/api/auth/me`, `/api/requests`, `/api/admin/*`, and `/auth/logout` public**
+     so gallery visitors never hit an Access redirect and the local RTX 5090 poller keeps using
+     `Authorization: Bearer <PIANO_COVER_ADMIN_TOKEN>`.
+3. **Configure Worker secrets** (values pasted interactively — never committed or logged):
+   ```bash
+   cd web
+   npx wrangler secret put CF_ACCESS_TEAM_DOMAIN   # https://<your-team>.cloudflareaccess.com
+   npx wrangler secret put CF_ACCESS_AUD           # Application Audience (AUD) Tag
+   npx wrangler secret put CF_ACCESS_ADMIN_EMAILS  # comma-separated admin emails
+   # Optional cleanup after Zero Trust sign-in works:
+   npx wrangler secret delete PIANO_COVER_SESSION_SECRET
+   ```
+4. **Manage allowed users** by editing the reusable Access policy in Cloudflare Zero Trust
+   (`POST /api/auth/login` and `/api/admin/users*` now return `410 Gone`).
 
 ## Cron Schedule, Monitoring & Pausing
 

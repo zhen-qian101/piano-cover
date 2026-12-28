@@ -2081,10 +2081,29 @@ html[data-theme="dark"] .request-dialog {
   color: var(--ink-secondary);
 }
 
-.auth-form {
+.auth-note {
+  margin: 0 0 16px;
+  font-size: 0.78125rem;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.auth-note code {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--ink);
+}
+
+.auth-sso-row {
   display: flex;
-  flex-direction: column;
-  gap: 18px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.auth-sso-btn {
+  margin-left: auto;
 }
 
 .session-strip {

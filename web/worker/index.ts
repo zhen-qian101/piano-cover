@@ -1,3 +1,5 @@
+import { createRemoteJWKSet, jwtVerify } from "jose";
+
 const MEDIA_CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".mp3": "audio/mpeg",
   ".mp4": "video/mp4",
@@ -11,27 +13,22 @@ const MEDIA_CONTENT_TYPES: Readonly<Record<string, string>> = {
 const TRACK_ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
 const MEDIA_FILENAME_RE = /^[a-zA-Z0-9._-]+\.(mp3|mp4|png|mid|musicxml|pdf|svg)$/;
 const REQUEST_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
-const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{1,39}$/;
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_TRACK_BODY_BYTES = 128 * 1024;
-const MAX_AUTH_BODY_BYTES = 16 * 1024;
 
 const RATE_LIMIT_IP_PER_HOUR = 5;
 const RATE_LIMIT_ADMIN_IP_PER_HOUR = 20;
 const RATE_LIMIT_GLOBAL_QUEUED = 20;
-const AUTH_RATE_LIMIT_PER_15_MIN = 10;
 const STALE_CLAIM_MINUTES = 45;
 
-const PBKDF2_ITERATIONS = 100_000;
-const PBKDF2_KEY_BYTES = 32;
-const PBKDF2_SALT_BYTES = 16;
-const DUMMY_PASSWORD_HASH =
-  "pbkdf2$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-
-const SESSION_COOKIE_NAME = "pc_session";
-const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60; // 2592000
+const LEGACY_SESSION_COOKIE_NAME = "pc_session";
+const ACCESS_COOKIE_NAME = "CF_Authorization";
+const ACCESS_JWT_HEADER = "Cf-Access-Jwt-Assertion";
+const ACCESS_LOGIN_DEFAULT_RETURN = "/?request=1";
+const ACCESS_LOGIN_URL = `/auth/login?returnTo=${encodeURIComponent(ACCESS_LOGIN_DEFAULT_RETURN)}`;
+const ACCESS_LOGOUT_URL = "/auth/logout";
 
 const ALLOWED_REQUEST_STATUSES = new Set([
   "queued",
@@ -128,6 +125,7 @@ interface RequestRow {
 
 interface AuthUser {
   username: string;
+  email?: string;
   role: "admin" | "user";
 }
 
@@ -135,12 +133,6 @@ interface RequestActor {
   kind: "admin-token" | "session";
   actor: string;
   user?: AuthUser;
-}
-
-interface SessionPayload {
-  sub: string;
-  role: "admin" | "user";
-  exp: number;
 }
 
 type SearchPreviewKind = "youtube_url" | "sheet_url" | "song" | "sheet_catalog";
@@ -518,40 +510,6 @@ async function handleAssetRangeMedia(
   return new Response(sliced, { status: 206, headers });
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(value: string): Uint8Array | null {
-  try {
-    const binary = atob(value);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
-  } catch {
-    return null;
-  }
-}
-
-function bytesToBase64Url(bytes: Uint8Array): string {
-  return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function base64UrlToBytes(value: string): Uint8Array | null {
-  if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
-  const padded = value.replace(/-/g, "+").replace(/_/g, "/");
-  const mod = padded.length % 4;
-  if (mod === 1) return null;
-  const full = mod === 0 ? padded : `${padded}${"=".repeat(4 - mod)}`;
-  return base64ToBytes(full);
-}
-
 function toHex(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let hex = "";
@@ -585,73 +543,6 @@ async function verifyBearerAdminToken(request: Request, env: Env): Promise<boole
   return constantTimeEqualStrings(match[1], expected);
 }
 
-async function hashPassword(password: string): Promise<string> {
-  const salt = new Uint8Array(PBKDF2_SALT_BYTES);
-  crypto.getRandomValues(salt);
-  const keyMaterial = await crypto.subtle.importKey("raw", textEncoder.encode(password), "PBKDF2", false, [
-    "deriveBits",
-  ]);
-  const derived = await crypto.subtle.deriveBits(
-    {
-      name: "PBKDF2",
-      hash: "SHA-256",
-      salt,
-      iterations: PBKDF2_ITERATIONS,
-    },
-    keyMaterial,
-    PBKDF2_KEY_BYTES * 8,
-  );
-  return `pbkdf2$${PBKDF2_ITERATIONS}$${bytesToBase64(salt)}$${bytesToBase64(new Uint8Array(derived))}`;
-}
-
-async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
-  const parts = storedHash.split("$");
-  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
-  const iterations = Number.parseInt(parts[1], 10);
-  if (!Number.isFinite(iterations) || iterations <= 0 || iterations > PBKDF2_ITERATIONS) return false;
-
-  const salt = base64ToBytes(parts[2]);
-  const expected = base64ToBytes(parts[3]);
-  if (!salt || !expected || salt.byteLength < 8 || expected.byteLength !== PBKDF2_KEY_BYTES) return false;
-
-  const keyMaterial = await crypto.subtle.importKey("raw", textEncoder.encode(password), "PBKDF2", false, [
-    "deriveBits",
-  ]);
-  const derived = await crypto.subtle.deriveBits(
-    {
-      name: "PBKDF2",
-      hash: "SHA-256",
-      salt,
-      iterations,
-    },
-    keyMaterial,
-    expected.byteLength * 8,
-  );
-  return crypto.subtle.timingSafeEqual(derived, expected);
-}
-
-async function importSessionHmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    textEncoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign", "verify"],
-  );
-}
-
-async function signSessionToken(user: AuthUser, secret: string): Promise<string> {
-  const payload: SessionPayload = {
-    sub: user.username,
-    role: user.role,
-    exp: Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SECONDS,
-  };
-  const payloadB64 = bytesToBase64Url(textEncoder.encode(JSON.stringify(payload)));
-  const key = await importSessionHmacKey(secret);
-  const sig = await crypto.subtle.sign("HMAC", key, textEncoder.encode(payloadB64));
-  return `${payloadB64}.${bytesToBase64Url(new Uint8Array(sig))}`;
-}
-
 function getCookieValue(request: Request, name: string): string | null {
   const header = request.headers.get("Cookie");
   if (!header) return null;
@@ -667,65 +558,127 @@ function getCookieValue(request: Request, name: string): string | null {
   return null;
 }
 
-function buildSessionCookie(value: string, maxAge: number): string {
-  return `${SESSION_COOKIE_NAME}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAge}`;
+function clearLegacySessionCookie(): string {
+  return `${LEGACY_SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
 }
 
-async function resolveSessionUser(request: Request, env: Env): Promise<AuthUser | null> {
-  const secret = env.PIANO_COVER_SESSION_SECRET;
-  if (!secret) return null;
+const jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
-  const token = getCookieValue(request, SESSION_COOKIE_NAME);
-  if (!token) return null;
-
-  const dotIdx = token.indexOf(".");
-  if (dotIdx <= 0 || token.indexOf(".", dotIdx + 1) !== -1) return null;
-
-  const payloadB64 = token.slice(0, dotIdx);
-  const sigB64 = token.slice(dotIdx + 1);
-  const sigBytes = base64UrlToBytes(sigB64);
-  if (!sigBytes) return null;
-
-  const key = await importSessionHmacKey(secret);
-  const valid = await crypto.subtle.verify("HMAC", key, sigBytes, textEncoder.encode(payloadB64));
-  if (!valid) return null;
-
-  const payloadBytes = base64UrlToBytes(payloadB64);
-  if (!payloadBytes) return null;
-
-  let parsed: unknown;
+function normalizeAccessTeamDomain(raw: string | undefined): string | null {
+  const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
-    parsed = JSON.parse(textDecoder.decode(payloadBytes));
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:") return null;
+    return parsed.origin;
   } catch {
     return null;
   }
+}
 
-  if (!isPlainRecord(parsed)) return null;
-  const sub = parsed.sub;
-  const exp = parsed.exp;
-  if (typeof sub !== "string" || !USERNAME_RE.test(sub.toLowerCase())) return null;
-  if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) {
+function getAccessConfig(env: Env): { teamDomain: string; aud: string } | null {
+  const teamDomain = normalizeAccessTeamDomain(env.CF_ACCESS_TEAM_DOMAIN);
+  const aud = (env.CF_ACCESS_AUD ?? "").trim();
+  if (!teamDomain || !aud) return null;
+  return { teamDomain, aud };
+}
+
+function getAccessJwks(teamDomain: string): ReturnType<typeof createRemoteJWKSet> {
+  let cached = jwksCache.get(teamDomain);
+  if (!cached) {
+    cached = createRemoteJWKSet(new URL(`${teamDomain}/cdn-cgi/access/certs`));
+    jwksCache.set(teamDomain, cached);
+  }
+  return cached;
+}
+
+function parseAdminEmails(raw: string | undefined): Set<string> {
+  const set = new Set<string>();
+  if (!raw) return set;
+  for (const item of raw.split(",")) {
+    const normalized = item.trim().toLowerCase();
+    if (normalized) set.add(normalized);
+  }
+  return set;
+}
+
+function sanitizeReturnTo(raw: string | null): string {
+  if (!raw) return ACCESS_LOGIN_DEFAULT_RETURN;
+  const trimmed = raw.trim();
+  if (!/^\/(?![/\\])[^\u0000-\u001F\u007F\\]*$/.test(trimmed)) {
+    return ACCESS_LOGIN_DEFAULT_RETURN;
+  }
+  return trimmed;
+}
+
+async function resolveAccessUser(request: Request, env: Env): Promise<AuthUser | null> {
+  const cfg = getAccessConfig(env);
+  if (!cfg) return null;
+
+  const token =
+    request.headers.get(ACCESS_JWT_HEADER)?.trim() ||
+    getCookieValue(request, ACCESS_COOKIE_NAME)?.trim() ||
+    "";
+  if (!token || token.split(".").length !== 3) return null;
+
+  let payload: Record<string, unknown>;
+  try {
+    const verified = await jwtVerify(token, getAccessJwks(cfg.teamDomain), {
+      issuer: cfg.teamDomain,
+      audience: cfg.aud,
+      algorithms: ["RS256"],
+    });
+    payload = verified.payload as Record<string, unknown>;
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        message: "access jwt verification failed",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
     return null;
   }
 
-  const row = await env.DB.prepare(
-    "SELECT username, role FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
-  )
-    .bind(sub)
-    .first<{ username: string; role: string }>();
-  if (!row) return null;
+  const email =
+    typeof payload.email === "string" && payload.email.trim()
+      ? payload.email.trim().toLowerCase()
+      : undefined;
+  const commonName =
+    typeof payload.common_name === "string" && payload.common_name.trim()
+      ? payload.common_name.trim()
+      : undefined;
+  const sub =
+    typeof payload.sub === "string" && payload.sub.trim() ? payload.sub.trim() : undefined;
 
-  return {
-    username: row.username,
-    role: row.role === "admin" ? "admin" : "user",
-  };
+  const identity = email ?? commonName ?? sub;
+  if (!identity) return null;
+
+  const adminEmails = parseAdminEmails(env.CF_ACCESS_ADMIN_EMAILS);
+  let role: "admin" | "user" = email && adminEmails.has(email) ? "admin" : "user";
+  if (role !== "admin" && email) {
+    try {
+      const row = await env.DB.prepare(
+        "SELECT role FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
+      )
+        .bind(email)
+        .first<{ role: string }>();
+      if (row?.role === "admin") {
+        role = "admin";
+      }
+    } catch {
+      // Ignore if legacy users table is absent.
+    }
+  }
+
+  return email ? { username: email, email, role } : { username: identity, role };
 }
 
 async function resolveRequestActor(request: Request, env: Env): Promise<RequestActor | null> {
   if (await verifyBearerAdminToken(request, env)) {
     return { kind: "admin-token", actor: "admin-token" };
   }
-  const user = await resolveSessionUser(request, env);
+  const user = await resolveAccessUser(request, env);
   if (user) {
     return { kind: "session", actor: user.username, user };
   }
@@ -948,89 +901,75 @@ async function handleGetTracks(request: Request, env: Env): Promise<Response> {
 }
 
 async function handleAuthMe(request: Request, env: Env): Promise<Response> {
-  const user = await resolveSessionUser(request, env);
-  if (!user) {
-    return jsonResponse({ authenticated: false, user: null }, 200);
-  }
-  return jsonResponse({ authenticated: true, user }, 200);
+  const configured = Boolean(getAccessConfig(env));
+  const user = configured ? await resolveAccessUser(request, env) : null;
+  return jsonResponse(
+    {
+      authenticated: Boolean(user),
+      user,
+      provider: "cloudflare-access",
+      configured,
+      login_url: ACCESS_LOGIN_URL,
+      logout_url: ACCESS_LOGOUT_URL,
+    },
+    200,
+  );
 }
 
-async function handleAuthLogin(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const secret = env.PIANO_COVER_SESSION_SECRET;
-  if (!secret) {
-    console.error(JSON.stringify({ message: "PIANO_COVER_SESSION_SECRET is not configured" }));
-    return jsonResponse({ error: "Authentication service unavailable" }, 500);
-  }
-
-  const body = await readBoundedJson(request, MAX_AUTH_BODY_BYTES);
-  if (!body.ok) return jsonResponse({ error: body.error }, body.status);
-
-  const rawUsername = body.data.username;
-  const rawPassword = body.data.password;
-  if (typeof rawUsername !== "string" || typeof rawPassword !== "string") {
-    return jsonResponse({ error: "Username and password are required" }, 400);
-  }
-
-  const username = sanitizeText(rawUsername, true).toLowerCase();
-  if (!username || username.length > 64 || rawPassword.length === 0 || rawPassword.length > 200) {
-    return jsonResponse({ error: "Invalid username or password" }, 401);
-  }
-
-  const ipHash = await hashClientIp(request, secret, "auth");
-  const windowCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
-  const cleanupCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  ctx.waitUntil(
-    env.DB.prepare("DELETE FROM auth_attempts WHERE created_at < ?").bind(cleanupCutoff).run(),
-  );
-
-  const attempts = await env.DB.prepare(
-    "SELECT COUNT(*) AS cnt FROM auth_attempts WHERE ip_hash = ? AND created_at >= ?",
-  )
-    .bind(ipHash, windowCutoff)
-    .first<{ cnt: number }>();
-
-  if ((attempts?.cnt ?? 0) >= AUTH_RATE_LIMIT_PER_15_MIN) {
+async function handleAccessLoginRedirect(request: Request, env: Env, url: URL): Promise<Response> {
+  const returnTo = sanitizeReturnTo(url.searchParams.get("returnTo"));
+  if (!getAccessConfig(env)) {
     return jsonResponse(
-      { error: "Too many failed sign-in attempts. Please wait 15 minutes." },
-      429,
+      { error: "Cloudflare Zero Trust is not configured for this site yet." },
+      503,
     );
   }
-
-  const userRow = await env.DB.prepare(
-    "SELECT id, username, password_hash, role FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
-  )
-    .bind(username)
-    .first<{ id: string; username: string; password_hash: string; role: string }>();
-
-  const passwordValid = await verifyPassword(
-    rawPassword,
-    userRow ? userRow.password_hash : DUMMY_PASSWORD_HASH,
-  );
-
-  if (!userRow || !passwordValid) {
-    await env.DB.prepare("INSERT INTO auth_attempts (ip_hash, created_at) VALUES (?, ?)")
-      .bind(ipHash, new Date().toISOString())
-      .run();
-    return jsonResponse({ error: "Invalid username or password" }, 401);
+  const user = await resolveAccessUser(request, env);
+  if (!user) {
+    return jsonResponse({ error: "Cloudflare Access authentication required." }, 401);
   }
-
-  await env.DB.prepare("DELETE FROM auth_attempts WHERE ip_hash = ?").bind(ipHash).run();
-
-  const authUser: AuthUser = {
-    username: userRow.username,
-    role: userRow.role === "admin" ? "admin" : "user",
-  };
-  const sessionToken = await signSessionToken(authUser, secret);
-
-  return jsonResponse({ authenticated: true, user: authUser }, 200, {
-    "Set-Cookie": buildSessionCookie(sessionToken, SESSION_MAX_AGE_SECONDS),
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: returnTo,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Set-Cookie": clearLegacySessionCookie(),
+    },
   });
+}
+
+function handleAccessLogoutRedirect(url: URL): Response {
+  const destination = `${url.origin}/cdn-cgi/access/logout?returnTo=${encodeURIComponent(`${url.origin}/`)}`;
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: destination,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Set-Cookie": clearLegacySessionCookie(),
+    },
+  });
+}
+
+function handleLegacyPasswordLoginGone(): Response {
+  return jsonResponse(
+    {
+      error: "Password sign-in has been replaced by Cloudflare Zero Trust.",
+      login_url: ACCESS_LOGIN_URL,
+    },
+    410,
+  );
 }
 
 function handleAuthLogout(): Response {
-  return jsonResponse({ authenticated: false }, 200, {
-    "Set-Cookie": buildSessionCookie("", 0),
-  });
+  return jsonResponse(
+    { authenticated: false, logout_url: ACCESS_LOGOUT_URL },
+    200,
+    {
+      "Set-Cookie": clearLegacySessionCookie(),
+    },
+  );
 }
 
 function cleanPreviewQuery(raw: string): string {
@@ -1547,7 +1486,7 @@ async function handleCreateRequest(request: Request, env: Env): Promise<Response
     sheetOnly = body.data.sheet_only ? 1 : 0;
   }
 
-  const salt = env.PIANO_COVER_SESSION_SECRET ?? env.PIANO_COVER_ADMIN_TOKEN ?? "piano-cover";
+  const salt = env.PIANO_COVER_ADMIN_TOKEN ?? "piano-cover";
   const clientIpHash = await hashClientIp(request, salt, "request");
   const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
 
@@ -1900,64 +1839,11 @@ async function handleAdminDeleteTrack(
   return deleteTrackById(request, env, trackId, "admin-token");
 }
 
-async function handleAdminUpsertUser(request: Request, env: Env): Promise<Response> {
-  const body = await readBoundedJson(request, MAX_AUTH_BODY_BYTES);
-  if (!body.ok) return jsonResponse({ error: body.error }, body.status);
-
-  const rawUsername = body.data.username;
-  const rawPassword = body.data.password;
-  const rawRole = body.data.role;
-
-  if (typeof rawUsername !== "string") {
-    return jsonResponse({ error: "username is required" }, 400);
-  }
-  const username = sanitizeText(rawUsername, true).toLowerCase();
-  if (!USERNAME_RE.test(username)) {
-    return jsonResponse({ error: "username must match ^[a-z0-9][a-z0-9._-]{1,39}$" }, 400);
-  }
-
-  if (typeof rawPassword !== "string" || rawPassword.length < 8 || rawPassword.length > 200) {
-    return jsonResponse({ error: "password must be between 8 and 200 characters" }, 400);
-  }
-
-  let role: "admin" | "user" = "user";
-  if (rawRole !== undefined && rawRole !== null) {
-    if (rawRole !== "user" && rawRole !== "admin") {
-      return jsonResponse({ error: "role must be 'user' or 'admin'" }, 400);
-    }
-    role = rawRole;
-  }
-
-  const passwordHash = await hashPassword(rawPassword);
-  const now = new Date().toISOString();
-  const id = crypto.randomUUID();
-
-  await env.DB.prepare(
-    `INSERT INTO users (id, username, password_hash, role, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(username) DO UPDATE SET
-       password_hash = excluded.password_hash,
-       role = excluded.role,
-       updated_at = excluded.updated_at`,
-  )
-    .bind(id, username, passwordHash, role, now, now)
-    .run();
-
-  return jsonResponse({ ok: true, username, role }, 200);
-}
-
-async function handleAdminDeleteUser(env: Env, rawUsername: string): Promise<Response> {
-  const username = rawUsername.trim().toLowerCase();
-  if (!USERNAME_RE.test(username)) {
-    return jsonResponse({ error: "Invalid username" }, 400);
-  }
-  const deleted = await env.DB.prepare("DELETE FROM users WHERE LOWER(username) = LOWER(?) RETURNING username")
-    .bind(username)
-    .first<{ username: string }>();
-  if (!deleted) {
-    return jsonResponse({ error: "User not found" }, 404);
-  }
-  return jsonResponse({ ok: true, username: deleted.username }, 200);
+function handleLegacyAdminUsersGone(): Response {
+  return jsonResponse(
+    { error: "User accounts are managed in Cloudflare Zero Trust Access policies." },
+    410,
+  );
 }
 
 function safeDecodeSegment(value: string): string | null {
@@ -1968,7 +1854,7 @@ function safeDecodeSegment(value: string): string | null {
   }
 }
 
-async function routeApi(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+async function routeApi(request: Request, env: Env, url: URL): Promise<Response> {
   const { pathname } = url;
   const method = request.method.toUpperCase();
 
@@ -1994,7 +1880,7 @@ async function routeApi(request: Request, env: Env, ctx: ExecutionContext, url: 
   }
   if (pathname === "/api/auth/login") {
     if (method !== "POST") return methodNotAllowed("POST");
-    return handleAuthLogin(request, env, ctx);
+    return handleLegacyPasswordLoginGone();
   }
   if (pathname === "/api/auth/logout") {
     if (method !== "POST") return methodNotAllowed("POST");
@@ -2060,15 +1946,13 @@ async function routeApi(request: Request, env: Env, ctx: ExecutionContext, url: 
 
     if (pathname === "/api/admin/users") {
       if (method !== "POST") return methodNotAllowed("POST");
-      return handleAdminUpsertUser(request, env);
+      return handleLegacyAdminUsersGone();
     }
 
     const adminUserMatch = /^\/api\/admin\/users\/([^/]+)$/.exec(pathname);
     if (adminUserMatch) {
       if (method !== "DELETE") return methodNotAllowed("DELETE");
-      const username = safeDecodeSegment(adminUserMatch[1]);
-      if (!username) return jsonResponse({ error: "Invalid username" }, 400);
-      return handleAdminDeleteUser(env, username);
+      return handleLegacyAdminUsersGone();
     }
   }
 
@@ -2076,12 +1960,25 @@ async function routeApi(request: Request, env: Env, ctx: ExecutionContext, url: 
 }
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
     try {
+      if (url.pathname === "/auth/login") {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return methodNotAllowed("GET, HEAD");
+        }
+        return await handleAccessLoginRedirect(request, env, url);
+      }
+      if (url.pathname === "/auth/logout") {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return methodNotAllowed("GET, HEAD");
+        }
+        return handleAccessLogoutRedirect(url);
+      }
+
       if (url.pathname.startsWith("/api/")) {
-        return await routeApi(request, env, ctx, url);
+        return await routeApi(request, env, url);
       }
 
       if (url.pathname.startsWith("/media/")) {

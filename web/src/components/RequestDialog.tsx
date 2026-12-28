@@ -10,9 +10,10 @@ import {
   formatTime,
   getRequestProgress,
   isHttpUrl,
-  login,
   logout,
   previewCoverRequest,
+  redirectToZeroTrustLogin,
+  redirectToZeroTrustLogout,
   sanitizeUrl,
 } from "../api";
 import type {
@@ -25,12 +26,14 @@ import type {
 interface RequestDialogProps {
   isOpen: boolean;
   authUser: AuthUser | null;
+  authConfigured: boolean;
+  loginUrl: string;
+  logoutUrl: string;
   authNotice: string;
   requests: CoverRequest[];
   requestsLoaded: boolean;
   requestsError: boolean;
   onClose: () => void;
-  onAuthSuccess: (user: AuthUser) => void;
   onLogoutComplete: () => void;
   onSessionExpired: (message: string) => void;
   onRequestCreated: (created: CoverRequest | null) => void;
@@ -57,12 +60,14 @@ function CloseIcon() {
 export function RequestDialog({
   isOpen,
   authUser,
+  authConfigured,
+  loginUrl,
+  logoutUrl,
   authNotice,
   requests,
   requestsLoaded,
   requestsError,
   onClose,
-  onAuthSuccess,
   onLogoutComplete,
   onSessionExpired,
   onRequestCreated,
@@ -73,8 +78,7 @@ export function RequestDialog({
   onAfterOpenCheck,
 }: RequestDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const usernameRef = useRef<HTMLInputElement | null>(null);
-  const passwordRef = useRef<HTMLInputElement | null>(null);
+  const signInBtnRef = useRef<HTMLButtonElement | null>(null);
   const queryRef = useRef<HTMLInputElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const pointerDownOnBackdropRef = useRef(false);
@@ -83,16 +87,12 @@ export function RequestDialog({
   const programmaticCloseRef = useRef(false);
   const previewGenRef = useRef(0);
 
-  // Login form state
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [usernameErr, setUsernameErr] = useState("");
-  const [passwordErr, setPasswordErr] = useState("");
+  // Zero Trust sign-in / sign-out state
   const [authStatus, setAuthStatus] = useState<{ text: string; tone: "neutral" | "error" }>({
     text: "",
     tone: "neutral",
   });
-  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [isRedirecting, setIsRedirecting] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
 
   // Cover request form state
@@ -135,7 +135,7 @@ export function RequestDialog({
         if (authUser) {
           queryRef.current?.focus();
         } else {
-          usernameRef.current?.focus();
+          signInBtnRef.current?.focus();
         }
         onAfterOpenCheck();
       }
@@ -152,7 +152,7 @@ export function RequestDialog({
     if (isOpen && !prevAuthRef.current && authUser) {
       queryRef.current?.focus();
     } else if (isOpen && prevAuthRef.current && !authUser) {
-      usernameRef.current?.focus();
+      signInBtnRef.current?.focus();
     }
     prevAuthRef.current = authUser;
   }, [isOpen, authUser]);
@@ -211,77 +211,20 @@ export function RequestDialog({
     pointerDownOnBackdropRef.current = false;
   };
 
-  const handleLoginSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isSigningIn) return;
-
-    const u = username.trim();
-    let valid = true;
-    if (!u) {
-      setUsernameErr("Enter your username.");
-      valid = false;
-    } else {
-      setUsernameErr("");
-    }
-    if (!password) {
-      setPasswordErr("Enter your password.");
-      valid = false;
-    } else {
-      setPasswordErr("");
-    }
-    if (!valid) {
-      setAuthStatus({ text: "", tone: "neutral" });
-      return;
-    }
-
-    setIsSigningIn(true);
-    setAuthStatus({ text: "", tone: "neutral" });
-    try {
-      const user = await login(u, password);
-      setUsername("");
-      setPassword("");
-      setAuthStatus({ text: "", tone: "neutral" });
-      onAuthSuccess(user);
-    } catch (err) {
-      if (err instanceof ApiError) {
-        if (err.status === 429) {
-          setAuthStatus({
-            text: err.message || "Too many failed attempts. Please wait a few minutes.",
-            tone: "error",
-          });
-        } else if (err.status === 401) {
-          setPassword("");
-          setAuthStatus({
-            text: err.message || "Invalid username or password.",
-            tone: "error",
-          });
-          passwordRef.current?.focus();
-        } else {
-          setAuthStatus({
-            text: err.message || `Unable to sign in (HTTP ${err.status}).`,
-            tone: "error",
-          });
-        }
-      } else {
-        setAuthStatus({
-          text: "Network error. Check your connection and try again.",
-          tone: "error",
-        });
-      }
-    } finally {
-      setIsSigningIn(false);
-    }
+  const handleZeroTrustSignIn = () => {
+    if (!authConfigured || isRedirecting) return;
+    setIsRedirecting(true);
+    setAuthStatus({ text: "Redirecting to Cloudflare Zero Trust…", tone: "neutral" });
+    redirectToZeroTrustLogin(loginUrl);
   };
 
   const handleLogoutClick = async () => {
     if (isSigningOut) return;
     setIsSigningOut(true);
+    let targetLogoutUrl = logoutUrl;
     try {
-      await logout();
-    } catch {
-      // Clear local session state regardless.
+      targetLogoutUrl = await logout();
     } finally {
-      setIsSigningOut(false);
       setQuery("");
       setNotes("");
       setSourceUrl("");
@@ -297,6 +240,7 @@ export function RequestDialog({
       setPreviewError("");
       setSelectedPreviewId(null);
       onLogoutComplete();
+      redirectToZeroTrustLogout(targetLogoutUrl);
     }
   };
 
@@ -524,83 +468,34 @@ export function RequestDialog({
         {!authUser ? (
           <div className="auth-panel">
             <p className="auth-caption">
-              Sign in to submit a cover request and follow the live queue.
+              Protected by Cloudflare Zero Trust. Sign in to submit a cover request and follow the
+              live queue.
             </p>
-            <form className="auth-form" noValidate onSubmit={handleLoginSubmit}>
-              <div className="field">
-                <div className="field-label-row">
-                  <label className="field-label" htmlFor="login-username-input">
-                    Username
-                  </label>
-                </div>
-                <input
-                  ref={usernameRef}
-                  id="login-username-input"
-                  name="username"
-                  type="text"
-                  className="field-input"
-                  required
-                  autoComplete="username"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  aria-invalid={usernameErr ? "true" : undefined}
-                  aria-describedby={usernameErr ? "login-username-error" : undefined}
-                  value={username}
-                  onChange={(e) => {
-                    setUsername(e.target.value);
-                    if (usernameErr) setUsernameErr("");
-                  }}
-                />
-                {usernameErr ? (
-                  <p id="login-username-error" className="field-error">
-                    {usernameErr}
-                  </p>
-                ) : null}
-              </div>
-
-              <div className="field">
-                <div className="field-label-row">
-                  <label className="field-label" htmlFor="login-password-input">
-                    Password
-                  </label>
-                </div>
-                <input
-                  ref={passwordRef}
-                  id="login-password-input"
-                  name="password"
-                  type="password"
-                  className="field-input"
-                  required
-                  autoComplete="current-password"
-                  aria-invalid={passwordErr ? "true" : undefined}
-                  aria-describedby={passwordErr ? "login-password-error" : undefined}
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (passwordErr) setPasswordErr("");
-                  }}
-                />
-                {passwordErr ? (
-                  <p id="login-password-error" className="field-error">
-                    {passwordErr}
-                  </p>
-                ) : null}
-              </div>
-
-              <div className="form-footer">
-                <p
-                  className="form-status"
-                  role="status"
-                  aria-live="polite"
-                  data-tone={authStatus.tone !== "neutral" ? authStatus.tone : undefined}
-                >
-                  {authStatus.text}
-                </p>
-                <button type="submit" className="submit-btn" disabled={isSigningIn}>
-                  {isSigningIn ? "Signing in…" : "Sign in"}
-                </button>
-              </div>
-            </form>
+            {!authConfigured ? (
+              <p className="auth-note" role="status">
+                Zero Trust access is not configured on this deployment yet. Set{" "}
+                <code>CF_ACCESS_TEAM_DOMAIN</code> and <code>CF_ACCESS_AUD</code> to enable sign-in.
+              </p>
+            ) : null}
+            <div className="auth-sso-row">
+              <p
+                className="form-status"
+                role="status"
+                aria-live="polite"
+                data-tone={authStatus.tone !== "neutral" ? authStatus.tone : undefined}
+              >
+                {authStatus.text}
+              </p>
+              <button
+                ref={signInBtnRef}
+                type="button"
+                className="submit-btn auth-sso-btn"
+                disabled={!authConfigured || isRedirecting}
+                onClick={handleZeroTrustSignIn}
+              >
+                {isRedirecting ? "Redirecting…" : "Sign in with Cloudflare Zero Trust"}
+              </button>
+            </div>
           </div>
         ) : (
           <div className="request-workspace">

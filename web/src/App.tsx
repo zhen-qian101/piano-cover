@@ -45,6 +45,15 @@ export function App() {
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authMeta, setAuthMeta] = useState<{
+    configured: boolean;
+    loginUrl: string;
+    logoutUrl: string;
+  }>({
+    configured: true,
+    loginUrl: "/auth/login?returnTo=%2F%3Frequest%3D1",
+    logoutUrl: "/auth/logout",
+  });
   const [authNotice, setAuthNotice] = useState("");
   const [requests, setRequests] = useState<CoverRequest[]>([]);
   const [requestsLoaded, setRequestsLoaded] = useState(false);
@@ -218,7 +227,7 @@ export function App() {
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         authGenRef.current += 1;
-        clearAuthAndQueue("Your session expired. Sign in to continue.");
+        clearAuthAndQueue("Your Zero Trust session expired. Sign in to continue.");
         return;
       }
       setRequestsError(true);
@@ -232,6 +241,11 @@ export function App() {
     try {
       const res = await fetchAuthMe();
       if (gen !== authGenRef.current) return;
+      setAuthMeta({
+        configured: res.configured,
+        loginUrl: res.loginUrl,
+        logoutUrl: res.logoutUrl,
+      });
       if (res.authenticated && res.user) {
         const changedUser = authUserRef.current?.username !== res.user.username;
         setAuthUser(res.user);
@@ -248,8 +262,16 @@ export function App() {
     }
   }, [clearAuthAndQueue, pollRequests]);
 
-  // Initial load: fetch catalog + check session cookie.
+  // Initial load: fetch catalog + check Zero Trust session + auto-open dialog after login redirect.
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("request") === "1") {
+      setDialogOpen(true);
+      params.delete("request");
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+      history.replaceState(null, "", nextUrl);
+    }
     void loadTracks();
     void checkAuth();
   }, [loadTracks, checkAuth]);
@@ -373,7 +395,7 @@ export function App() {
       if (err instanceof ApiError && err.status === 401) {
         authGenRef.current += 1;
         authUserRef.current = null;
-        clearAuthAndQueue("Your session expired. Sign in to manage entries.");
+        clearAuthAndQueue("Your Zero Trust session expired. Sign in to manage entries.");
       } else {
         setDeleteError(
           err instanceof Error && err.message ? err.message : "Unable to delete entry.",
@@ -392,16 +414,6 @@ export function App() {
       void pollRequests();
     }
   }, [checkAuth, pollRequests]);
-
-  const handleAuthSuccess = (user: AuthUser) => {
-    authGenRef.current += 1;
-    authUserRef.current = user;
-    setAuthUser(user);
-    setAuthNotice("");
-    setRequestsLoaded(false);
-    setRequestsError(false);
-    void pollRequests();
-  };
 
   const handleLogoutComplete = () => {
     authGenRef.current += 1;
@@ -450,7 +462,7 @@ export function App() {
       if (err instanceof ApiError && err.status === 401) {
         authGenRef.current += 1;
         authUserRef.current = null;
-        clearAuthAndQueue("Your session expired. Sign in to retry.");
+        clearAuthAndQueue("Your Zero Trust session expired. Sign in to retry.");
       } else if (err instanceof ApiError) {
         setRetryError(err.message || `Unable to retry request (HTTP ${err.status}).`);
       } else {
@@ -571,12 +583,14 @@ export function App() {
           <RequestDialog
             isOpen={dialogOpen}
             authUser={authUser}
+            authConfigured={authMeta.configured}
+            loginUrl={authMeta.loginUrl}
+            logoutUrl={authMeta.logoutUrl}
             authNotice={authNotice}
             requests={requests}
             requestsLoaded={requestsLoaded}
             requestsError={requestsError}
             onClose={() => setDialogOpen(false)}
-            onAuthSuccess={handleAuthSuccess}
             onLogoutComplete={handleLogoutComplete}
             onSessionExpired={handleSessionExpired}
             onRequestCreated={handleRequestCreated}

@@ -105,12 +105,18 @@ class CloudflareAPIError(RuntimeError):
         self.status_code = status_code
 
 
-def _redact(text: str, secret: str | None) -> str:
+def _redact(text: str, secret: str | None, extra_secrets: tuple[str | None, ...] = ()) -> str:
     """Strip any accidental occurrence of tokens/passwords from error messages."""
     cleaned = text
-    if secret:
-        cleaned = cleaned.replace(secret, "[REDACTED]")
+    for item in (secret, *extra_secrets):
+        if item:
+            cleaned = cleaned.replace(item, "[REDACTED]")
     cleaned = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", cleaned)
+    cleaned = re.sub(
+        r"(?i)(CF-Access-Client-Secret\s*[:=]\s*)[A-Za-z0-9._~+/=-]+",
+        r"\1[REDACTED]",
+        cleaned,
+    )
     return cleaned
 
 
@@ -182,6 +188,53 @@ def load_site_url(env_path: Path | None = None, site_url: str | None = None) -> 
     return resolved_url.rstrip("/")
 
 
+def load_access_service_token(
+    env_path: Path | None = None,
+) -> tuple[str, str] | None:
+    """Load optional `(CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET)` for Service Auth."""
+    dotenv = _parse_dotenv(env_path or DEFAULT_ENV_PATH)
+    client_id = (
+        dotenv.get("CF_ACCESS_CLIENT_ID") or os.environ.get("CF_ACCESS_CLIENT_ID", "")
+    ).strip()
+    client_secret = (
+        dotenv.get("CF_ACCESS_CLIENT_SECRET") or os.environ.get("CF_ACCESS_CLIENT_SECRET", "")
+    ).strip()
+    if client_id and client_secret:
+        return client_id, client_secret
+    return None
+
+
+class _SameOriginAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip sensitive auth headers if a redirect ever crosses origins."""
+
+    def __init__(self, allowed_origin: tuple[str, str]) -> None:
+        super().__init__()
+        self._allowed_origin = allowed_origin
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        parsed = urllib.parse.urlparse(newurl)
+        if (parsed.scheme.lower(), parsed.netloc.lower()) != self._allowed_origin:
+            for key in list(redirected.headers.keys()):
+                if key.lower() in {
+                    "authorization",
+                    "cf-access-client-id",
+                    "cf-access-client-secret",
+                }:
+                    del redirected.headers[key]
+        return redirected
+
+
 def _request(
     method: str,
     path: str,
@@ -203,6 +256,13 @@ def _request(
         base_url = load_site_url(env_path, site_url)
         token = None
 
+    service_token = load_access_service_token(env_path)
+    access_secret = service_token[1] if service_token else None
+    parsed_base = urllib.parse.urlparse(base_url)
+    opener = urllib.request.build_opener(
+        _SameOriginAuthRedirectHandler((parsed_base.scheme.lower(), parsed_base.netloc.lower()))
+    )
+
     url = f"{base_url}{path}"
     headers: dict[str, str] = {
         "User-Agent": USER_AGENT,
@@ -210,6 +270,9 @@ def _request(
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if service_token:
+        headers["CF-Access-Client-Id"] = service_token[0]
+        headers["CF-Access-Client-Secret"] = service_token[1]
     if content_type:
         headers["Content-Type"] = content_type
     if body is not None:
@@ -219,7 +282,7 @@ def _request(
     for attempt in range(retries + 1):
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 return int(resp.status), resp.read()
         except urllib.error.HTTPError as exc:
             err_body = ""
@@ -229,7 +292,9 @@ def _request(
                 last_exc = exc
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            detail = _redact(err_body.strip() or exc.reason or "HTTP error", token)
+            detail = _redact(
+                err_body.strip() or exc.reason or "HTTP error", token, (access_secret,)
+            )
             raise CloudflareAPIError(
                 f"{method} {path} failed with HTTP {exc.code}: {detail}",
                 status_code=exc.code,
@@ -245,17 +310,17 @@ def _request(
                 last_exc = exc
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            reason = _redact(str(exc.reason), token)
+            reason = _redact(str(exc.reason), token, (access_secret,))
             raise CloudflareAPIError(f"{method} {path} network error: {reason}") from None
         except (http.client.HTTPException, OSError) as exc:
             if attempt < retries:
                 last_exc = exc
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            reason = _redact(str(exc) or exc.__class__.__name__, token)
+            reason = _redact(str(exc) or exc.__class__.__name__, token, (access_secret,))
             raise CloudflareAPIError(f"{method} {path} connection error: {reason}") from None
 
-    detail = _redact(str(last_exc) if last_exc else "unknown error", token)
+    detail = _redact(str(last_exc) if last_exc else "unknown error", token, (access_secret,))
     raise CloudflareAPIError(f"{method} {path} failed after retries: {detail}")
 
 
@@ -664,7 +729,7 @@ def upsert_user(
     site_url: str | None = None,
     admin_token: str | None = None,
 ) -> dict[str, Any]:
-    """Create or update a PBKDF2-SHA256 web login user (`POST /api/admin/users`).
+    """Deprecated (HTTP 410): web login is now managed by Cloudflare Zero Trust Access.
 
     Never logs or echoes the password in error messages.
     """
@@ -703,7 +768,7 @@ def delete_user(
     site_url: str | None = None,
     admin_token: str | None = None,
 ) -> dict[str, Any]:
-    """Delete a web login user (`DELETE /api/admin/users/:username`)."""
+    """Deprecated (HTTP 410): web login is now managed by Cloudflare Zero Trust Access."""
     uname = username.strip()
     if not uname:
         raise ValueError("username must not be empty.")
