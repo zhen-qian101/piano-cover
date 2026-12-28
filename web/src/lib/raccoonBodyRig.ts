@@ -199,36 +199,43 @@ function paintWoolCanvas(canvas: HTMLCanvasElement, ebonyImg: HTMLImageElement |
   if (ebonyImg) {
     ctx.globalCompositeOperation = "source-over";
     ctx.drawImage(ebonyImg, 0, 0, s, s);
+    // Tint subtly through ebony wax tooth into rich storybook slate-indigo wool
     ctx.globalCompositeOperation = "screen";
-    ctx.fillStyle = "#1d2d57";
+    ctx.fillStyle = "#2b3d68";
     ctx.fillRect(0, 0, s, s);
     ctx.globalCompositeOperation = "source-over";
-    ctx.fillStyle = "rgba(22, 34, 68, 0.42)";
+    ctx.fillStyle = "rgba(43, 61, 104, 0.56)";
     ctx.fillRect(0, 0, s, s);
   } else {
-    ctx.fillStyle = "#1d2e56";
+    ctx.fillStyle = "#2b3d68";
     ctx.fillRect(0, 0, s, s);
   }
-  // Crisp diagonal barathea twill weave strokes + soft wax tooth
-  ctx.strokeStyle = "rgba(130, 158, 224, 0.085)";
-  ctx.lineWidth = 1.5;
+  // Crisp diagonal barathea twill cross-hatch strokes matching raccoon_stage_body.webp
+  ctx.strokeStyle = "rgba(62, 83, 132, 0.42)";
+  ctx.lineWidth = 1.6;
   for (let i = -s; i < s * 2; i += 6) {
     ctx.beginPath();
     ctx.moveTo(i, 0);
     ctx.lineTo(i + s, s);
     ctx.stroke();
   }
-  ctx.strokeStyle = "rgba(10, 15, 32, 0.16)";
+  ctx.strokeStyle = "rgba(23, 33, 59, 0.45)";
   for (let i = -s; i < s * 2; i += 6) {
     ctx.beginPath();
     ctx.moveTo(i + 2, s);
     ctx.lineTo(i + s + 2, 0);
     ctx.stroke();
   }
+  // Cold-press wax chalk speckle & subtle brushed wool grain
   const rng = makeSeededRng(7331);
-  for (let i = 0; i < 600; i++) {
-    ctx.fillStyle = rng() > 0.48 ? "rgba(195,212,248,0.055)" : "rgba(10,14,28,0.09)";
-    ctx.fillRect(rng() * s, rng() * s, 6 + rng() * 14, 1.8);
+  for (let i = 0; i < 950; i++) {
+    ctx.fillStyle =
+      rng() > 0.46 ? "rgba(182, 198, 232, 0.085)" : "rgba(23, 33, 59, 0.14)";
+    ctx.fillRect(rng() * s, rng() * s, 5 + rng() * 14, 1.6 + rng() * 0.9);
+  }
+  for (let i = 0; i < 380; i++) {
+    ctx.fillStyle = "rgba(238, 236, 228, 0.06)";
+    ctx.fillRect(rng() * s, rng() * s, 2.2, 2.2);
   }
 }
 
@@ -237,16 +244,22 @@ function makeSatinTexture(): THREE.CanvasTexture {
   c.width = 128;
   c.height = 128;
   const ctx = c.getContext("2d")!;
-  ctx.fillStyle = "#0e1830";
+  // Warm charcoal-slate satin so peaked lapels & trouser braid pop against indigo wool
+  ctx.fillStyle = "#30343e";
   ctx.fillRect(0, 0, 128, 128);
   for (let y = 0; y < 128; y += 3) {
-    ctx.fillStyle = y % 6 === 0 ? "rgba(120,148,205,0.14)" : "rgba(4,7,18,0.18)";
+    ctx.fillStyle = y % 6 === 0 ? "rgba(92, 99, 114, 0.42)" : "rgba(28, 31, 39, 0.46)";
     ctx.fillRect(0, y, 128, 1.5);
   }
+  const rng = makeSeededRng(3141);
+  for (let i = 0; i < 240; i++) {
+    ctx.fillStyle = rng() > 0.5 ? "rgba(165, 174, 190, 0.12)" : "rgba(28, 31, 39, 0.16)";
+    ctx.fillRect(rng() * 128, rng() * 128, 9 + rng() * 14, 1.4);
+  }
   const grad = ctx.createLinearGradient(0, 0, 128, 128);
-  grad.addColorStop(0, "rgba(180,205,255,0.10)");
-  grad.addColorStop(0.5, "rgba(0,0,0,0)");
-  grad.addColorStop(1, "rgba(155,180,235,0.08)");
+  grad.addColorStop(0, "rgba(162, 170, 188, 0.22)");
+  grad.addColorStop(0.5, "rgba(28, 31, 39, 0.06)");
+  grad.addColorStop(1, "rgba(138, 146, 166, 0.18)");
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 128, 128);
   const tex = new THREE.CanvasTexture(c);
@@ -261,18 +274,19 @@ function makeShirtTexture(): THREE.CanvasTexture {
   c.width = 128;
   c.height = 128;
   const ctx = c.getContext("2d")!;
-  ctx.fillStyle = "#f2eadc";
+  // Warm parchment-ivory shirt bib with delicate sepia pencil vertical pleat lines
+  ctx.fillStyle = "#f6f0e4";
   ctx.fillRect(0, 0, 128, 128);
   for (let x = 0; x < 128; x += 8) {
-    ctx.fillStyle = "rgba(162, 146, 126, 0.14)";
-    ctx.fillRect(x, 0, 2, 128);
-    ctx.fillStyle = "rgba(255, 252, 245, 0.25)";
-    ctx.fillRect(x + 2, 0, 2, 128);
+    ctx.fillStyle = "rgba(132, 114, 92, 0.24)";
+    ctx.fillRect(x, 0, 1.5, 128);
+    ctx.fillStyle = "rgba(255, 252, 244, 0.36)";
+    ctx.fillRect(x + 2, 0, 2.5, 128);
   }
   const rng = makeSeededRng(2027);
-  for (let i = 0; i < 240; i++) {
-    ctx.fillStyle = "rgba(140,126,108,0.05)";
-    ctx.fillRect(rng() * 128, rng() * 128, 4, 2);
+  for (let i = 0; i < 360; i++) {
+    ctx.fillStyle = rng() > 0.5 ? "rgba(128, 108, 86, 0.065)" : "rgba(255, 253, 248, 0.09)";
+    ctx.fillRect(rng() * 128, rng() * 128, 2.6, 2.2);
   }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -286,13 +300,20 @@ function makeBowtieTexture(): THREE.CanvasTexture {
   c.width = 128;
   c.height = 128;
   const ctx = c.getContext("2d")!;
-  ctx.fillStyle = "#7c1824";
+  // Rich storybook velvet claret-burgundy
+  ctx.fillStyle = "#922436";
   ctx.fillRect(0, 0, 128, 128);
   const rng = makeSeededRng(9911);
-  for (let i = 0; i < 360; i++) {
-    ctx.fillStyle = rng() > 0.5 ? "rgba(235,120,130,0.09)" : "rgba(38,6,12,0.14)";
-    ctx.fillRect(rng() * 128, rng() * 128, 7, 2);
+  for (let i = 0; i < 480; i++) {
+    ctx.fillStyle = rng() > 0.48 ? "rgba(189, 76, 94, 0.28)" : "rgba(76, 16, 27, 0.30)";
+    ctx.fillRect(rng() * 128, rng() * 128, 6 + rng() * 8, 1.8);
   }
+  const grad = ctx.createLinearGradient(0, 0, 0, 128);
+  grad.addColorStop(0, "rgba(76, 16, 27, 0.28)");
+  grad.addColorStop(0.5, "rgba(189, 76, 94, 0.14)");
+  grad.addColorStop(1, "rgba(76, 16, 27, 0.28)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
@@ -321,30 +342,51 @@ function makeHeadFurTexture(): THREE.CanvasTexture {
       const dx = Math.sin(ang) * cosL;
       const dz = Math.cos(ang) * cosL; // +1 = front of face
       const n = (Math.sin(ix * 12.9898 + iy * 78.233) * 43758.5453) % 1;
-      const gn = (n - Math.floor(n) - 0.5) * 0.08;
-      // Warm cinnamon-silver-taupe crown & nape
-      let r = 0.54 + gn;
-      let g = 0.45 + gn * 0.9;
-      let b = 0.37 + gn * 0.8;
-      // Snow-cream muzzle, plush cheeks, chin & soft brow tufts
-      const muzzleW = smoothstep(0.28, 0.68, dz) * gauss(dx * dx * 2.8 + (dy + 0.30) ** 2 * 4.2, 0.58);
+      const gn = (n - Math.floor(n) - 0.5) * 0.085;
+      // Airy warm silver-parchment / stone-oatmeal crown & nape matching raccoon_stage_head.webp
+      let r = 0.69 + gn * 0.85;
+      let g = 0.64 + gn * 0.80;
+      let b = 0.57 + gn * 0.72;
+      // Subtle silver chalk crown highlight
+      const crownHi = smoothstep(0.35, 0.85, dy) * 0.08;
+      r += crownHi;
+      g += crownHi;
+      b += crownHi * 0.9;
+      // Warm charcoal-sepia center forehead stripe running between the brows
+      const foreStripe =
+        gauss(dx * dx * 28.0, 0.34) *
+        smoothstep(0.14, 0.32, dy) *
+        (1 - smoothstep(0.58, 0.76, dy)) *
+        smoothstep(0.28, 0.68, dz);
+      r = r * (1 - foreStripe * 0.58) + 0.24 * foreStripe * 0.58;
+      g = g * (1 - foreStripe * 0.58) + 0.20 * foreStripe * 0.58;
+      b = b * (1 - foreStripe * 0.58) + 0.17 * foreStripe * 0.58;
+
+      // Warm storybook ivory-cream muzzle, eyebrows, lower cheek ruffs & chin
+      const muzzleW = smoothstep(0.24, 0.66, dz) * gauss(dx * dx * 2.5 + (dy + 0.30) ** 2 * 3.8, 0.62);
       const cheekW =
-        smoothstep(-0.18, 0.48, dz) * smoothstep(-0.04, -0.36, dy) * smoothstep(0.16, 0.56, Math.abs(dx));
+        smoothstep(-0.22, 0.44, dz) * smoothstep(-0.02, -0.34, dy) * smoothstep(0.12, 0.54, Math.abs(dx));
       const browW =
-        smoothstep(0.32, 0.70, dz) * gauss((Math.abs(dx) - 0.32) ** 2 * 5.5 + (dy - 0.45) ** 2 * 16, 0.38);
-      const cw = clamp01(Math.max(muzzleW * 1.25, cheekW * 1.15, browW * 1.15));
-      r = r * (1 - cw) + (0.94 + gn * 0.35) * cw;
-      g = g * (1 - cw) + (0.90 + gn * 0.32) * cw;
-      b = b * (1 - cw) + (0.84 + gn * 0.30) * cw;
-      // Classic teardrop espresso-charcoal bandit mask framing both eyes
-      const dropY = 0.08 - 0.10 * clamp01((Math.abs(dx) - 0.32) / 0.42);
-      const maskEye = gauss((Math.abs(dx) - 0.38) ** 2 * 2.8 + (dy - dropY) ** 2 * 9.0, 0.42);
+        smoothstep(0.30, 0.68, dz) * gauss((Math.abs(dx) - 0.32) ** 2 * 5.2 + (dy - 0.43) ** 2 * 14, 0.40);
+      const cw = clamp01(Math.max(muzzleW * 1.28, cheekW * 1.18, browW * 1.22));
+      r = r * (1 - cw) + (0.96 + gn * 0.28) * cw;
+      g = g * (1 - cw) + (0.92 + gn * 0.26) * cw;
+      b = b * (1 - cw) + (0.84 + gn * 0.24) * cw;
+
+      // Soft feathered warm dark espresso-umber teardrop bandit mask
+      const dropY = 0.08 - 0.11 * clamp01((Math.abs(dx) - 0.30) / 0.44);
+      const feather = Math.sin(ang * 29 + dy * 17) * 0.035;
+      const maskEye = gauss((Math.abs(dx) - 0.38) ** 2 * 2.6 + (dy - dropY) ** 2 * 8.4, 0.44);
       const maskBridge =
-        gauss(dx * dx * 8.0 + (dy - 0.08) ** 2 * 14.0, 0.30) * smoothstep(0.35, 0.72, dz);
-      const mw = smoothstep(0.20, 0.46, Math.max(maskEye, maskBridge * 0.92) * smoothstep(-0.16, 0.24, dz));
-      r = r * (1 - mw) + (0.095 + gn * 0.18) * mw;
-      g = g * (1 - mw) + (0.078 + gn * 0.16) * mw;
-      b = b * (1 - mw) + (0.072 + gn * 0.14) * mw;
+        gauss(dx * dx * 7.5 + (dy - 0.08) ** 2 * 13.0, 0.32) * smoothstep(0.32, 0.72, dz);
+      const mw = smoothstep(
+        0.16,
+        0.50,
+        (Math.max(maskEye, maskBridge * 0.90) + feather) * smoothstep(-0.18, 0.24, dz),
+      );
+      r = r * (1 - mw) + (0.17 + gn * 0.22) * mw;
+      g = g * (1 - mw) + (0.125 + gn * 0.18) * mw;
+      b = b * (1 - mw) + (0.10 + gn * 0.16) * mw;
 
       const idx = (iy * w + ix) * 4;
       d[idx] = Math.round(clamp01(r) * 255);
@@ -355,21 +397,33 @@ function makeHeadFurTexture(): THREE.CanvasTexture {
   }
   ctx.putImageData(imgData, 0, 0);
 
-  // Hand-stroked directional wax-crayon fur wisps across face & cheeks
+  // 2,200 radiating hand-drawn wax-crayon pencil fur strokes across crown, mask edges & cheeks
   const rng = makeSeededRng(5512);
   ctx.lineCap = "round";
-  for (let i = 0; i < 1400; i++) {
+  const palette = ["#f7efe0", "#998d7c", "#332922"] as const;
+  for (let i = 0; i < 2200; i++) {
     const px = rng() * w;
     const py = rng() * h;
-    const len = 4 + rng() * 9;
-    const ang = (px < w * 0.5 ? -0.35 : 0.35) + (rng() - 0.5) * 0.6 + Math.PI * 0.5;
-    ctx.strokeStyle = rng() > 0.45 ? "rgba(255,248,236,0.14)" : "rgba(42,30,22,0.14)";
-    ctx.lineWidth = 1.0 + rng() * 1.4;
+    const cx = px - w * 0.5;
+    const cy = py - h * 0.46;
+    const radial = Math.atan2(cy, cx);
+    const len = 4 + rng() * 10;
+    const ang = radial + (rng() - 0.5) * 0.55;
+    ctx.globalAlpha = 0.12 + rng() * 0.18;
+    ctx.strokeStyle = palette[i % 3];
+    ctx.lineWidth = 0.9 + rng() * 1.4;
     ctx.beginPath();
     ctx.moveTo(px, py);
     ctx.lineTo(px + Math.cos(ang) * len, py + Math.sin(ang) * len);
     ctx.stroke();
   }
+  // Fine cold-press paper-tooth stipple
+  ctx.globalAlpha = 0.08;
+  for (let i = 0; i < 1200; i++) {
+    ctx.fillStyle = i % 2 === 0 ? "#f7efe0" : "#332922";
+    ctx.fillRect(rng() * w, rng() * h, 1.5, 1.5);
+  }
+  ctx.globalAlpha = 1;
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
@@ -393,18 +447,19 @@ function makeEarFurTexture(): THREE.CanvasTexture {
       const ang = (u - 0.5) * Math.PI * 2;
       const dx = Math.sin(ang) * cosL;
       const dz = Math.cos(ang) * cosL;
-      const innerCream = smoothstep(0.05, 0.55, dz) * smoothstep(0.86, 0.28, Math.abs(dx));
-      const innerBlush =
-        smoothstep(0.18, 0.65, dz) * smoothstep(0.68, 0.12, Math.abs(dx)) * smoothstep(0.55, -0.15, dy);
-      const rim = smoothstep(0.28, 0.70, dy) * 0.96;
-      const cw = clamp01(Math.max(innerCream * 0.92, rim));
-      let r = 0.22 * (1 - cw) + 0.93 * cw;
-      let g = 0.18 * (1 - cw) + 0.89 * cw;
-      let b = 0.16 * (1 - cw) + 0.83 * cw;
-      const bw = clamp01(innerBlush * 0.72);
+      const innerCream = smoothstep(0.05, 0.52, dz) * smoothstep(0.88, 0.26, Math.abs(dx));
+      const innerOat =
+        smoothstep(0.18, 0.65, dz) * smoothstep(0.70, 0.10, Math.abs(dx)) * smoothstep(0.55, -0.15, dy);
+      const rim = smoothstep(0.24, 0.68, dy) * 0.98;
+      const cw = clamp01(Math.max(innerCream * 0.90, rim));
+      // Warm charcoal-sepia outer back -> parchment-cream rim -> oatmeal-peach inner hollow
+      let r = 0.26 * (1 - cw) + 0.95 * cw;
+      let g = 0.22 * (1 - cw) + 0.91 * cw;
+      let b = 0.19 * (1 - cw) + 0.83 * cw;
+      const bw = clamp01(innerOat * 0.72);
       r = r * (1 - bw) + 0.86 * bw;
-      g = g * (1 - bw) + 0.66 * bw;
-      b = b * (1 - bw) + 0.60 * bw;
+      g = g * (1 - bw) + 0.76 * bw;
+      b = b * (1 - bw) + 0.66 * bw;
       const idx = (iy * w + ix) * 4;
       img.data[idx] = Math.round(clamp01(r) * 255);
       img.data[idx + 1] = Math.round(clamp01(g) * 255);
@@ -413,8 +468,61 @@ function makeEarFurTexture(): THREE.CanvasTexture {
     }
   }
   ctx.putImageData(img, 0, 0);
+  const rng = makeSeededRng(4271);
+  ctx.lineCap = "round";
+  for (let i = 0; i < 420; i++) {
+    const px = rng() * w;
+    const py = rng() * h;
+    const ang = -Math.PI * 0.5 + ((px / w) - 0.5) * 0.75 + (rng() - 0.5) * 0.35;
+    const len = 4 + rng() * 8;
+    ctx.strokeStyle =
+      i % 3 === 0
+        ? "rgba(247, 239, 224, 0.24)"
+        : i % 3 === 1
+          ? "rgba(153, 141, 124, 0.18)"
+          : "rgba(51, 41, 34, 0.20)";
+    ctx.lineWidth = 1.0 + rng() * 1.1;
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    ctx.lineTo(px + Math.cos(ang) * len, py + Math.sin(ang) * len);
+    ctx.stroke();
+  }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function makeNeckRuffTexture(): THREE.CanvasTexture {
+  const w = 256;
+  const h = 128;
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d")!;
+  ctx.fillStyle = "#e9dfc9";
+  ctx.fillRect(0, 0, w, h);
+  const rng = makeSeededRng(6183);
+  ctx.lineCap = "round";
+  for (let i = 0; i < 900; i++) {
+    const px = rng() * w;
+    const py = rng() * h;
+    const len = 7 + rng() * 13;
+    const ang = Math.PI * 0.5 + (rng() - 0.5) * 0.34;
+    ctx.strokeStyle =
+      i % 3 === 0
+        ? "rgba(250, 244, 230, 0.26)"
+        : i % 3 === 1
+          ? "rgba(153, 141, 124, 0.22)"
+          : "rgba(92, 76, 62, 0.16)";
+    ctx.lineWidth = 1.1 + rng() * 1.4;
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    ctx.lineTo(px + Math.cos(ang) * len, py + Math.sin(ang) * len);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
   return tex;
 }
 
@@ -429,12 +537,13 @@ function makeTailFurTexture(): THREE.CanvasTexture {
   for (let iy = 0; iy < h; iy++) {
     const t = 1 - (iy + 0.5) / h; // 0 = base .. 1 = fluffy tip
     for (let ix = 0; ix < w; ix++) {
-      const jitter = Math.sin(ix * 0.17) * 0.018;
+      const jitter = Math.sin(ix * 0.17) * 0.022 + Math.sin(ix * 0.43 + iy * 0.19) * 0.01;
       const wave = Math.sin((t + jitter) * Math.PI * 9.0);
-      const stripe = smoothstep(-0.22, 0.22, wave);
-      const r = 0.14 * (1 - stripe) + 0.88 * stripe;
-      const g = 0.11 * (1 - stripe) + 0.82 * stripe;
-      const b = 0.095 * (1 - stripe) + 0.74 * stripe;
+      const stripe = smoothstep(-0.24, 0.24, wave);
+      // Warm cream-parchment & warm charcoal-umber bands
+      const r = 0.19 * (1 - stripe) + 0.93 * stripe;
+      const g = 0.15 * (1 - stripe) + 0.89 * stripe;
+      const b = 0.13 * (1 - stripe) + 0.81 * stripe;
       const idx = (iy * w + ix) * 4;
       img.data[idx] = Math.round(clamp01(r) * 255);
       img.data[idx + 1] = Math.round(clamp01(g) * 255);
@@ -444,14 +553,22 @@ function makeTailFurTexture(): THREE.CanvasTexture {
   }
   ctx.putImageData(img, 0, 0);
   const rng = makeSeededRng(8842);
-  for (let i = 0; i < 650; i++) {
-    ctx.strokeStyle = rng() > 0.5 ? "rgba(255,248,236,0.16)" : "rgba(35,25,20,0.16)";
-    ctx.lineWidth = 1.6;
+  ctx.lineCap = "round";
+  for (let i = 0; i < 1100; i++) {
     const x = rng() * w;
     const y = rng() * h;
+    const dx = (rng() - 0.5) * 8 + (x < w * 0.5 ? -3 : 3);
+    const dy = 7 + rng() * 9;
+    ctx.strokeStyle =
+      i % 4 === 0
+        ? "rgba(255, 250, 238, 0.24)"
+        : i % 4 === 1
+          ? "rgba(235, 224, 204, 0.18)"
+          : "rgba(44, 34, 28, 0.20)";
+    ctx.lineWidth = 1.1 + rng() * 1.3;
     ctx.beginPath();
     ctx.moveTo(x, y);
-    ctx.lineTo(x + (rng() - 0.5) * 6, y + 7 + rng() * 6);
+    ctx.lineTo(x + dx, y + dy);
     ctx.stroke();
   }
   const tex = new THREE.CanvasTexture(c);
@@ -693,6 +810,7 @@ export class RaccoonBodyRig {
     const bowtieTex = makeBowtieTexture();
     const headFurTex = makeHeadFurTexture();
     const earFurTex = makeEarFurTexture();
+    const neckRuffTex = makeNeckRuffTexture();
     const tailFurTex = makeTailFurTexture();
     this.disposables.push(
       this.woolTex,
@@ -701,42 +819,43 @@ export class RaccoonBodyRig {
       bowtieTex,
       headFurTex,
       earFurTex,
+      neckRuffTex,
       tailFurTex,
     );
 
     const woolMat = new THREE.MeshLambertMaterial({
       map: this.woolTex,
       vertexColors: true,
-      emissive: new THREE.Color(0x111a30),
-      emissiveIntensity: 0.25,
+      emissive: new THREE.Color(0x16223d),
+      emissiveIntensity: 0.22,
     });
     const satinMat = new THREE.MeshLambertMaterial({
       map: satinTex,
       vertexColors: true,
-      emissive: new THREE.Color(0x0c1426),
-      emissiveIntensity: 0.22,
+      emissive: new THREE.Color(0x21242d),
+      emissiveIntensity: 0.20,
     });
     const shirtMat = new THREE.MeshLambertMaterial({
       map: shirtTex,
       vertexColors: true,
-      emissive: new THREE.Color(0x282118),
-      emissiveIntensity: 0.20,
+      emissive: new THREE.Color(0x2a231a),
+      emissiveIntensity: 0.16,
     });
     const bowtieMat = new THREE.MeshLambertMaterial({
       map: bowtieTex,
       vertexColors: true,
-      emissive: new THREE.Color(0x24070b),
-      emissiveIntensity: 0.22,
+      emissive: new THREE.Color(0x3a0f18),
+      emissiveIntensity: 0.24,
     });
     const studMat = new THREE.MeshLambertMaterial({
-      color: 0x1a1c22,
-      emissive: new THREE.Color(0x161412),
-      emissiveIntensity: 0.15,
+      color: 0x22201f,
+      emissive: new THREE.Color(0x181512),
+      emissiveIntensity: 0.16,
     });
     const shoeMat = new THREE.MeshLambertMaterial({
-      color: 0x18171a,
-      emissive: new THREE.Color(0x111114),
-      emissiveIntensity: 0.22,
+      color: 0x201d1c,
+      emissive: new THREE.Color(0x141212),
+      emissiveIntensity: 0.18,
     });
     const suitMaterials = [woolMat, satinMat, shirtMat, bowtieMat, studMat, shoeMat];
     for (const m of suitMaterials) this.disposables.push(m);
@@ -916,7 +1035,7 @@ export class RaccoonBodyRig {
     // ------------------------------------------------------------------
     // 4. Sculpted fluffy 3D raccoon head (attached directly to `head` bone)
     // ------------------------------------------------------------------
-    this.buildFluffyHead(headFurTex, earFurTex, contourMat);
+    this.buildFluffyHead(headFurTex, earFurTex, neckRuffTex, contourMat);
     this.bones.head.add(this.headPivot);
 
     // ------------------------------------------------------------------
@@ -925,7 +1044,7 @@ export class RaccoonBodyRig {
     const tailGeo = this.buildTailGeometry(restPosDef);
     const tailMat = new THREE.MeshLambertMaterial({
       map: tailFurTex,
-      emissive: new THREE.Color(0x16100c),
+      emissive: new THREE.Color(0x221b15),
       emissiveIntensity: 0.18,
     });
     this.disposables.push(tailGeo, tailMat);
@@ -1164,17 +1283,17 @@ export class RaccoonBodyRig {
     const bGrid: number[][] = [];
     for (let iu = 0; iu <= bU; iu++) {
       const tu = iu / bU;
-      const sx = (tu * 2 - 1) * 1.9;
+      const sx = (tu * 2 - 1) * 2.05;
       const ax = Math.abs(sx);
       const pinch = 0.36 + 0.64 * smoothstep(0.22, 0.9, ax);
-      const h = 0.62 * pinch;
+      const h = 0.66 * pinch;
       const row: number[] = [];
       for (let iv = 0; iv <= bV; iv++) {
         const a = (iv / bV) * Math.PI * 2;
         const pleat = 0.06 * Math.sin(Math.sin(a) * Math.PI * 2) * smoothstep(0.25, 1.0, ax);
-        const y = yBase + 10.9 + Math.sin(a) * h;
-        const z = SEAT_Z - 3.45 - Math.cos(a) * 0.28 + ax * ax * 0.08 - pleat;
-        const vi = gb.addVertex(sx, y, z, tu * 2, iv / bV, 0.92 - 0.16 * Math.abs(Math.sin(a)), [["chest", 0.7], ["neck", 0.3]]);
+        const y = yBase + 10.85 + Math.sin(a) * h;
+        const z = SEAT_Z - 3.59 - Math.cos(a) * 0.28 + ax * ax * 0.08 - pleat;
+        const vi = gb.addVertex(sx, y, z, tu * 2, iv / bV, 0.96 - 0.14 * Math.abs(Math.sin(a)), [["chest", 0.7], ["neck", 0.3]]);
         row.push(vi);
       }
       bGrid.push(row);
@@ -1379,24 +1498,41 @@ export class RaccoonBodyRig {
   private buildFluffyHead(
     headFurTex: THREE.Texture,
     earFurTex: THREE.Texture,
+    neckRuffTex: THREE.Texture,
     contourMat: THREE.MeshBasicMaterial,
   ): void {
     const headFurMat = new THREE.MeshLambertMaterial({
       map: headFurTex,
-      emissive: new THREE.Color(0x18110c),
-      emissiveIntensity: 0.22,
+      emissive: new THREE.Color(0x28211a),
+      emissiveIntensity: 0.20,
     });
     const earFurMat = new THREE.MeshLambertMaterial({
       map: earFurTex,
-      emissive: new THREE.Color(0x18110c),
+      emissive: new THREE.Color(0x261f18),
+      emissiveIntensity: 0.18,
+    });
+    const neckRuffMat = new THREE.MeshLambertMaterial({
+      map: neckRuffTex,
+      emissive: new THREE.Color(0x2c241b),
       emissiveIntensity: 0.20,
     });
-    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x160d0a });
-    const glintMat = new THREE.MeshBasicMaterial({ color: 0xfffaf2 });
-    const noseMat = new THREE.MeshBasicMaterial({ color: 0x181414 });
-    const lidMat = new THREE.MeshLambertMaterial({ color: 0x26201e });
-    const whiskerMat = new THREE.MeshBasicMaterial({ color: 0xefe7da });
-    this.disposables.push(headFurMat, earFurMat, eyeMat, glintMat, noseMat, lidMat, whiskerMat);
+    const irisMat = new THREE.MeshBasicMaterial({ color: 0x542913 });
+    const pupilMat = new THREE.MeshBasicMaterial({ color: 0x120a07 });
+    const glintMat = new THREE.MeshBasicMaterial({ color: 0xfffaf0 });
+    const noseMat = new THREE.MeshBasicMaterial({ color: 0x221b18 });
+    const lidMat = new THREE.MeshLambertMaterial({ color: 0x352922 });
+    const whiskerMat = new THREE.MeshBasicMaterial({ color: 0xf4ecdc });
+    this.disposables.push(
+      headFurMat,
+      earFurMat,
+      neckRuffMat,
+      irisMat,
+      pupilMat,
+      glintMat,
+      noseMat,
+      lidMat,
+      whiskerMat,
+    );
 
     // Heart-shaped fluffy sculpted raccoon cranium with cheek ruffs & rounded snout
     const headGeo = new THREE.SphereGeometry(1, 32, 24);
@@ -1431,7 +1567,7 @@ export class RaccoonBodyRig {
     const ruffGeo = new THREE.SphereGeometry(2.38, 18, 12);
     ruffGeo.scale(1.12, 0.72, 1.0);
     assignFrontSphericalUV(ruffGeo);
-    const ruffMesh = new THREE.Mesh(ruffGeo, headFurMat);
+    const ruffMesh = new THREE.Mesh(ruffGeo, neckRuffMat);
     ruffMesh.position.set(0, -1.15, 0.05);
     addWeldedBackfaceContour(ruffMesh, 0.10, contourMat);
     this.disposables.push(ruffGeo);
@@ -1457,23 +1593,26 @@ export class RaccoonBodyRig {
       this.disposables.push(earGeo);
       this.headPivot.add(ear);
 
-      // Glossy dark espresso eye tucked naturally into mask + dual crisp catchlights + eyelid
+      // Soulful layered eye: warm chestnut-amber iris + inset espresso pupil + dual warm catchlights
       const eyeGeo = new THREE.SphereGeometry(0.76, 16, 12);
-      const eye = new THREE.Mesh(eyeGeo, eyeMat);
+      const eye = new THREE.Mesh(eyeGeo, irisMat);
       eye.position.set(sgn * 1.48, 1.75, -2.72);
+      const pupilGeo = new THREE.SphereGeometry(0.56, 14, 10);
+      const pupil = new THREE.Mesh(pupilGeo, pupilMat);
+      pupil.position.set(sgn * 1.50, 1.75, -2.96);
       const g1Geo = new THREE.SphereGeometry(0.15, 8, 6);
       const g1 = new THREE.Mesh(g1Geo, glintMat);
-      g1.position.set(sgn * 1.48 + 0.20, 1.97, -3.41);
+      g1.position.set(sgn * 1.48 + 0.20, 1.97, -3.45);
       const g2Geo = new THREE.SphereGeometry(0.08, 8, 6);
       const g2 = new THREE.Mesh(g2Geo, glintMat);
-      g2.position.set(sgn * 1.48 - 0.16, 1.53, -3.39);
+      g2.position.set(sgn * 1.48 - 0.16, 1.53, -3.42);
       const lidGeo = new THREE.SphereGeometry(0.80, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.52);
       const lid = new THREE.Mesh(lidGeo, lidMat);
       lid.position.copy(eye.position);
       lid.rotation.x = 1.05; // tucked behind brow when open
       this.eyelids.push(lid);
-      this.disposables.push(eyeGeo, g1Geo, g2Geo, lidGeo);
-      this.headPivot.add(eye, g1, g2, lid);
+      this.disposables.push(eyeGeo, pupilGeo, g1Geo, g2Geo, lidGeo);
+      this.headPivot.add(eye, pupil, g1, g2, lid);
 
       // 3 gracefully curved whiskers per cheek
       for (const [dy, len] of [
