@@ -1592,8 +1592,8 @@ def _main_blender() -> None:
         rad_mul = (1.0 + math.sin(t * math.pi * 0.88) * 1.48) * (1.28 if t > 0.05 else 0.72)
         v.co = Vector(
             (
-                v.co.x * rad_mul * 0.86 * WK_M,
-                (v.co.y * rad_mul * 0.86 - t * 11.8 - math.sin(t * math.pi) * 2.1) * WK_M,
+                v.co.x * rad_mul * 0.94 * WK_M,
+                (v.co.y * rad_mul * 0.94 - t * 11.8 - math.sin(t * math.pi) * 2.1) * WK_M,
                 (t * 13.0 + (t * t) * 3.4) * WK_M,
             )
         )
@@ -1748,15 +1748,15 @@ def _main_blender() -> None:
             * _smoothstep(-0.20, 0.50, d.y)
             * _smoothstep(0.15, -0.35, d.z)
         )
-        length = (0.025 + 0.017 * cheek_boost) * (1.0 - 0.60 * face_short)
+        length = (0.0145 + 0.0085 * cheek_boost) * (1.0 - 0.52 * face_short)
         nrm = d.normalized()
         comb = Vector((nrm.x * 0.6, nrm.y * 0.3 - 0.35, -0.65)).normalized()
         if cheek_boost > 0.25:
             comb = Vector((math.copysign(0.84, d.x), -0.22, -0.34)).normalized()
         return face_short, cheek_boost, length, comb
 
-    # Layer 1: Dense plush woolly undercoat (~64k head strands for zero bare-skin show-through)
-    for _ in range(64000):
+    # Layer 1: Dense plush woolly undercoat (~70k shorter, thicker head strands!)
+    for _ in range(70000):
         d = _sample_head_unit()
         p_rel = sculpt_head_local(d)
         if (p_rel - eye_l_rel).length < 1.12 * WK_M or (p_rel - eye_r_rel).length < 1.12 * WK_M:
@@ -1777,13 +1777,13 @@ def _main_blender() -> None:
             root,
             d.normalized(),
             comb,
-            base_len * 0.74 * rng.uniform(0.86, 1.14),
-            droop=0.20,
-            curl_amp=0.0020,
+            base_len * 0.76 * rng.uniform(0.86, 1.14),
+            droop=0.16,
+            curl_amp=0.0014,
         )
-        groups_head[grp].append((pts, 0.00072, 0.00018))
+        groups_head[grp].append((pts, 0.00130, 0.00042))
 
-    # Layer 2: Clumped feathery mid-coat (~78k strands clustered organically around 680 clump guides!)
+    # Layer 2: Thick plush clumped mid-coat (~80k strands clustered around 680 clump guides!)
     n_clumps_head = 680
     for _ in range(n_clumps_head):
         d0 = _sample_head_unit()
@@ -1794,9 +1794,9 @@ def _main_blender() -> None:
             continue
         fs, _cb, base_len, comb0 = _head_fur_metrics(d0)
         guide_root = head_center_rel + p0
-        guide_len = base_len * rng.uniform(0.95, 1.24)
+        guide_len = base_len * rng.uniform(0.90, 1.12)
         guide_tip = guide_root + (d0.normalized() * 0.38 + comb0 * 0.62).normalized() * guide_len
-        guide_tip.z -= 0.24 * guide_len
+        guide_tip.z -= 0.18 * guide_len
         # Build tangent basis for jittering clump member roots on surface
         ref = Vector((0.0, 0.0, 1.0)) if abs(d0.z) < 0.88 else Vector((1.0, 0.0, 0.0))
         t1 = d0.cross(ref).normalized()
@@ -1824,29 +1824,29 @@ def _main_blender() -> None:
                 d.normalized(),
                 comb0,
                 len_m,
-                droop=0.22,
-                curl_amp=0.0024,
+                droop=0.16,
+                curl_amp=0.0018,
                 clump_tip=guide_tip,
-                clump_pull=rng.uniform(0.42, 0.64),
+                clump_pull=rng.uniform(0.36, 0.54),
             )
-            groups_head[grp].append((pts, 0.00056, 0.00008))
+            groups_head[grp].append((pts, 0.00105, 0.00024))
 
-            # Layer 3: Backlit fine silver-cream guard halo (~15k strands!)
+            # Layer 3: Compact thick silver-cream guard halo (~15k strands!)
             if fs < 0.25 and grp != "mask" and rng.random() < 0.22:
                 g_pts = make_strand(
                     root,
                     d.normalized(),
                     comb0,
-                    len_m * rng.uniform(1.26, 1.48),
-                    droop=0.14,
-                    curl_amp=0.0032,
+                    len_m * rng.uniform(1.12, 1.24),
+                    droop=0.10,
+                    curl_amp=0.0020,
                     clump_tip=guide_tip,
-                    clump_pull=0.22,
+                    clump_pull=0.20,
                 )
-                groups_head["guard"].append((g_pts, 0.00038, 0.00005))
+                groups_head["guard"].append((g_pts, 0.00072, 0.00015))
 
     # Extra dense plush short velvet around the classic bandit eye mask
-    for _ in range(9500):
+    for _ in range(12000):
         dx = rng.uniform(-0.82, 0.82)
         dz = rng.uniform(-0.22, 0.38)
         dy_sq = 1.0 - dx * dx - dz * dz
@@ -1864,29 +1864,29 @@ def _main_blender() -> None:
             head_center_rel + p_rel,
             d.normalized(),
             comb,
-            rng.uniform(0.011, 0.017),
-            droop=0.12,
-            curl_amp=0.0012,
+            rng.uniform(0.0075, 0.0115),
+            droop=0.10,
+            curl_amp=0.0009,
         )
-        groups_head["mask"].append((pts, 0.00058, 0.00010))
+        groups_head["mask"].append((pts, 0.00110, 0.00032))
 
-    # Lush fluffy neck ruff strands bridging collar seamlessly into tuxedo lapels!
-    for _ in range(11500):
+    # Compact plush neck ruff strands bridging collar seamlessly into tuxedo lapels!
+    for _ in range(14000):
         th = rng.uniform(0.0, math.tau)
         u = rng.uniform(-0.72, 0.65)
         sr = math.sqrt(max(0.0, 1.0 - u * u))
         d = Vector((sr * math.cos(th), sr * math.sin(th), u))
         root = Vector((d.x * 3.35 * WK_M, d.y * 2.85 * WK_M, -0.6 * WK_M + d.z * 2.1 * WK_M))
         comb = Vector((d.x * 0.45, d.y * 0.35, -0.82)).normalized()
-        pts = make_strand(root, d, comb, rng.uniform(0.022, 0.036), droop=0.36, curl_amp=0.0028)
-        groups_head["cream"].append((pts, 0.00064, 0.00010))
+        pts = make_strand(root, d, comb, rng.uniform(0.013, 0.021), droop=0.22, curl_amp=0.0018)
+        groups_head["cream"].append((pts, 0.00120, 0.00034))
 
-    # Dense clumped Ear fur groups (both undercoat + plush cream rim fluff)
+    # Dense plush Ear fur groups (shorter & thicker velvety ears)
     ear_groups: dict[str, list[tuple[list[Vector], float, float]]] = {"dark": [], "cream": []}
     for sgn, _sf in ((-1.0, "l"), (1.0, "r")):
         rot_e = Euler((-0.10, sgn * 0.36, sgn * -0.25), "XYZ").to_matrix()
         ear_rel = r_bl(sgn * 4.05, 0.30, 29.0) - head_bone_origin
-        for _ in range(11000):
+        for _ in range(12000):
             u = rng.uniform(-1.0, 1.0)
             th = rng.uniform(0.0, math.tau)
             sr = math.sqrt(max(0.0, 1.0 - u * u))
@@ -1901,13 +1901,13 @@ def _main_blender() -> None:
                 ear_rel + p_loc,
                 n_loc,
                 Vector((sgn * 0.25, 0.08, 0.72)).normalized(),
-                rng.uniform(0.018, 0.028) if is_cream else rng.uniform(0.013, 0.020),
-                droop=0.10,
-                curl_amp=0.0018,
+                rng.uniform(0.010, 0.015) if is_cream else rng.uniform(0.0075, 0.0115),
+                droop=0.08,
+                curl_amp=0.0012,
             )
-            ear_groups["cream" if is_cream else "dark"].append((pts, 0.00054, 0.00008))
+            ear_groups["cream" if is_cream else "dark"].append((pts, 0.00100, 0.00028))
 
-    # Striped ultra-bushy 3-layer clumped raccoon tail fur (~50k strands, ZERO bare cone peek-through!)
+    # Striped ultra-plush short/thick 3-layer raccoon tail fur (zero bare cone peek-through!)
     tail_groups: dict[str, list[tuple[list[Vector], float, float]]] = {
         "dark": [],
         "cream": [],
@@ -1920,7 +1920,7 @@ def _main_blender() -> None:
         cx = 0.0
         cy = (-t * 11.8 - math.sin(t * math.pi) * 2.1) * WK_M
         cz = (t * 13.0 + (t * t) * 3.4) * WK_M
-        rt = rad_mul * 0.90 * sr * WK_M
+        rt = rad_mul * 0.96 * sr * WK_M
         root = Vector((cx + math.cos(th) * rt, cy + math.sin(th) * rt, cz))
         # Exact orthonormal frame around the curved tail spine so strands shingle 360 deg without ever dipping inside!
         t_tan = Vector(
@@ -1929,28 +1929,28 @@ def _main_blender() -> None:
         b_x = Vector((1.0, 0.0, 0.0))
         b_y = t_tan.cross(b_x).normalized()
         nrm = (b_x * math.cos(th) + b_y * math.sin(th)).normalized()
-        # Natural ~37 deg shingled plush fur loft sweeping smoothly toward the tip!
-        comb = (t_tan * 0.80 + nrm * 0.60).normalized()
+        # Tight plush shingled loft sweeping smoothly toward the tip!
+        comb = (t_tan * 0.84 + nrm * 0.54).normalized()
         return root, nrm, comb
 
-    # Tail Layer 1: Dense plush shingled undercoat (~30k — completely covers inner core from all angles!)
-    for _ in range(30000):
+    # Tail Layer 1: Dense thick shingled undercoat (~36k — plush velvety coverage from all angles!)
+    for _ in range(36000):
         t = rng.uniform(0.02, 0.995)
         th = rng.uniform(0.0, math.tau)
         root, nrm, comb = _tail_surface(t, th)
         jitter = math.sin(th * 3.0) * 0.015
         is_cream = math.sin((t + jitter) * math.pi * 9.0) > 0.0
-        pts = make_strand(root, nrm, comb, rng.uniform(0.036, 0.052), droop=0.05, curl_amp=0.0022)
-        tail_groups["cream" if is_cream else "dark"].append((pts, 0.00125, 0.00030))
+        pts = make_strand(root, nrm, comb, rng.uniform(0.020, 0.029), droop=0.04, curl_amp=0.0014)
+        tail_groups["cream" if is_cream else "dark"].append((pts, 0.00210, 0.00065))
 
-    # Tail Layer 2: Soft clumped plush ringed mid-coat (~28k) + delicate backlit guard halo
+    # Tail Layer 2: Thick soft clumped ringed mid-coat (~28k) + compact backlit guard halo
     for _ in range(280):
         t0 = rng.uniform(0.04, 0.97)
         th0 = rng.uniform(0.0, math.tau)
         r0, n0, c0 = _tail_surface(t0, th0)
-        glen = rng.uniform(0.044, 0.062)
+        glen = rng.uniform(0.024, 0.034)
         gtip = r0 + (n0 * 0.35 + c0 * 0.65).normalized() * glen
-        gtip.z -= 0.06 * glen
+        gtip.z -= 0.04 * glen
         for _m in range(100):
             t = max(0.02, min(0.995, t0 + rng.gauss(0.0, 0.024)))
             th = th0 + rng.gauss(0.0, 0.18)
@@ -1963,32 +1963,32 @@ def _main_blender() -> None:
                 nrm,
                 comb,
                 ln,
-                droop=0.06,
-                curl_amp=0.0026,
+                droop=0.04,
+                curl_amp=0.0016,
                 clump_tip=gtip,
-                clump_pull=rng.uniform(0.32, 0.48),
+                clump_pull=rng.uniform(0.25, 0.38),
             )
-            tail_groups["cream" if is_cream else "dark"].append((pts, 0.00095, 0.00014))
+            tail_groups["cream" if is_cream else "dark"].append((pts, 0.00165, 0.00042))
             if is_cream and rng.random() < 0.32:
                 gp = make_strand(
                     root,
                     nrm,
                     comb,
-                    ln * 1.20,
-                    droop=0.05,
-                    curl_amp=0.0032,
+                    ln * 1.12,
+                    droop=0.03,
+                    curl_amp=0.0020,
                     clump_tip=gtip,
-                    clump_pull=0.20,
+                    clump_pull=0.18,
                 )
-                tail_groups["guard"].append((gp, 0.00046, 0.00006))
+                tail_groups["guard"].append((gp, 0.00090, 0.00020))
 
-    # Extra plush tail-tip cap strands burying the top sphere pole cleanly
-    for _ in range(1800):
+    # Extra thick plush tail-tip cap strands burying the top sphere pole cleanly
+    for _ in range(2500):
         t = rng.uniform(0.92, 0.998)
         th = rng.uniform(0.0, math.tau)
         root, nrm, comb = _tail_surface(t, th)
-        pts = make_strand(root, nrm, comb, rng.uniform(0.032, 0.048), droop=0.04, curl_amp=0.0020)
-        tail_groups["dark"].append((pts, 0.00110, 0.00022))
+        pts = make_strand(root, nrm, comb, rng.uniform(0.018, 0.026), droop=0.03, curl_amp=0.0012)
+        tail_groups["dark"].append((pts, 0.00190, 0.00055))
 
     groom_manifest: dict[str, Any] = {}
     for gname, gstrands, attach_bone in (

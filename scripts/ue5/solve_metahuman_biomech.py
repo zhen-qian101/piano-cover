@@ -436,25 +436,22 @@ def solve_all() -> dict[str, Any]:
             # Distal tip continues along `*_02 -> *_03` rest vector
             mh_rest_dir[f"{pref}_03_{s}"] = _norm(p3 - p2)
 
-    # Precompute MetaHuman rest hand basis (`hand_l/r`: fwd = hand->middle_01, up = dorsal normal)
+    # Precompute MetaHuman rest hand basis using MetaHuman's EXACT bone local axes!
+    # Verified from skm_body_skeleton.json: on L (+1), +X=fwd, +Y=dorsal; on R (-1), -X=fwd, -Y=dorsal.
     mh_hand_rest_basis: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     mh_mcp_in_hand: dict[str, dict[str, np.ndarray]] = {}
     for s in ("l", "r"):
+        s_mult = 1.0 if s == "l" else -1.0
         hp = mh_comp_p[f"hand_{s}"]
-        mid_p = mh_comp_p[f"middle_01_{s}"]
         idx_p = mh_comp_p[f"index_01_{s}"]
         pnk_p = mh_comp_p[f"pinky_01_{s}"]
-        fwd = _norm(mid_p - hp)
-        # Across palm toward +X (bass/left): for LH, pinky->index goes toward -X (right), so invert!
         to_bass = _norm(pnk_p - idx_p) if s == "l" else _norm(idx_p - pnk_p)
-        up = _norm(np.cross(to_bass, fwd))
-        # Ensure dorsal up points outward-upward in rest A-pose (positive Z or away from torso Y)
-        if up[2] < 0.0:
-            up = -up
-        # Re-orthogonalize right-pointing-to-bass axis cleanly
+        fwd = _norm(_qrot(mh_comp_q[f"hand_{s}"], np.array([s_mult, 0.0, 0.0], dtype=np.float64)))
+        up = _norm(_qrot(mh_comp_q[f"hand_{s}"], np.array([0.0, s_mult, 0.0], dtype=np.float64)))
         right_bass = _norm(np.cross(fwd, up))
         if np.dot(right_bass, to_bass) < 0.0:
             right_bass = -right_bass
+        up = _norm(np.cross(right_bass, fwd))
         mh_hand_rest_basis[s] = (right_bass, fwd, up)
         mh_mcp_in_hand[s] = {}
         for pref in ("thumb", "index", "middle", "ring", "pinky"):
@@ -510,6 +507,8 @@ def solve_all() -> dict[str, Any]:
         "clavicle_l",
         "upperarm_l",
         "lowerarm_l",
+        "lowerarm_twist_01_l",
+        "lowerarm_twist_02_l",
         "hand_l",
         "thumb_01_l",
         "thumb_02_l",
@@ -529,6 +528,8 @@ def solve_all() -> dict[str, Any]:
         "clavicle_r",
         "upperarm_r",
         "lowerarm_r",
+        "lowerarm_twist_01_r",
+        "lowerarm_twist_02_r",
         "hand_r",
         "thumb_01_r",
         "thumb_02_r",
@@ -824,15 +825,45 @@ def solve_all() -> dict[str, Any]:
             mh_world_q_frame[f"upperarm_{s}"] = q_ua_w
             mh_rot_tracks[f"upperarm_{s}"].append(_q_round(_qmul(_qconj(q_clav_w), q_ua_w)))
 
+            s_mult = 1.0 if s == "l" else -1.0
+            la_rest_up = _qrot(
+                mh_comp_q[f"lowerarm_{s}"], np.array([0.0, 0.0, s_mult], dtype=np.float64)
+            )
             q_la_d = _align_bone_q(
-                mh_rest_dir[f"lowerarm_{s}"], up_hint_arm, _norm(w_pos - elbow_mh), up_hint_arm
+                mh_rest_dir[f"lowerarm_{s}"], la_rest_up, _norm(w_pos - elbow_mh), palm_up_w
             )
             q_la_w = _qmul(q_la_d, mh_comp_q[f"lowerarm_{s}"])
             mh_world_q_frame[f"lowerarm_{s}"] = q_la_w
             mh_rot_tracks[f"lowerarm_{s}"].append(_q_round(_qmul(_qconj(q_ua_w), q_la_w)))
 
+            # Distribute residual forearm pronation/supination twist across twist_01/02
+            q_rel_hw = _qnorm(_qmul(_qconj(q_la_w), q_hand_w))
+            if q_rel_hw[3] < 0.0:
+                q_rel_hw = -q_rel_hw
+            twist_rad = 2.0 * math.atan2(float(q_rel_hw[0]), float(q_rel_hw[3]))
+            if twist_rad > math.pi:
+                twist_rad -= math.tau
+            elif twist_rad < -math.pi:
+                twist_rad += math.tau
+            twist_axis_x = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            for tb_name, frac in (
+                (f"lowerarm_twist_01_{s}", 0.35),
+                (f"lowerarm_twist_02_{s}", 0.70),
+            ):
+                q_tw_loc = _qmul(
+                    mh_loc_q[tb_name], _qfrom_axis_angle(twist_axis_x, twist_rad * frac)
+                )
+                mh_rot_tracks[tb_name].append(_q_round(q_tw_loc))
+                mh_world_q_frame[tb_name] = _qnorm(_qmul(q_la_w, q_tw_loc))
+
             mh_world_q_frame[f"hand_{s}"] = q_hand_w
             mh_rot_tracks[f"hand_{s}"].append(_q_round(_qmul(_qconj(q_la_w), q_hand_w)))
+
+            # Populate metacarpal world rotations so finger_01 local quats have exact parent frame!
+            for mp in ("index", "middle", "ring", "pinky"):
+                mb = f"{mp}_metacarpal_{s}"
+                if mb in mh_bones:
+                    mh_world_q_frame[mb] = _qnorm(_qmul(q_hand_w, mh_loc_q[mb]))
 
             # Sync Raccoon clavicle / upperarm / lowerarm cuff cleanly to exact same trajectory!
             rc_clav_d = _align_bone_q(
@@ -907,16 +938,25 @@ def solve_all() -> dict[str, Any]:
 
                 par_name = mh_bones[f"{pref}_01_{s}"]["parent"]
                 q_par_w = mh_world_q_frame.get(par_name, q_hand_w)
-                # Compute world rotations for 01, 02, 03 aligning rest bone dir -> solved segment dir
+                # Compute world rotations for 01, 02, 03 aligning exact MetaHuman bone axes
+                # (sm*X = distal length, sm*Y = dorsal nail normal) -> (t_dir, finger_target_up)!
                 seg_dirs = [
                     (f"{pref}_01_{s}", _norm(pip_w - mcp_w)),
                     (f"{pref}_02_{s}", _norm(dip_w - pip_w)),
                     (f"{pref}_03_{s}", _norm(tip_w - dip_w)),
                 ]
+                s_mult = 1.0 if s == "l" else -1.0
+                if pref == "thumb":
+                    # Natural pianist thumb: radial-dorsal (~38 deg outward) so outer pad strikes key
+                    finger_target_up = _norm(palm_up_w * 0.78 - side_sgn * palm_right_w * 0.62)
+                else:
+                    # Index, middle, ring, pinky: fingernails squarely centered on top dorsal side!
+                    finger_target_up = palm_up_w
                 prev_q = q_par_w
                 for bn, t_dir in seg_dirs:
-                    rd = mh_rest_dir[bn]
-                    d_q = _align_bone_q(rd, palm_up_w, t_dir, palm_up_w)
+                    rest_dir = _qrot(mh_comp_q[bn], np.array([s_mult, 0.0, 0.0], dtype=np.float64))
+                    rest_up = _qrot(mh_comp_q[bn], np.array([0.0, s_mult, 0.0], dtype=np.float64))
+                    d_q = _align_bone_q(rest_dir, rest_up, t_dir, finger_target_up)
                     q_w = _qnorm(_qmul(d_q, mh_comp_q[bn]))
                     mh_world_q_frame[bn] = q_w
                     mh_rot_tracks[bn].append(_q_round(_qmul(_qconj(prev_q), q_w)))

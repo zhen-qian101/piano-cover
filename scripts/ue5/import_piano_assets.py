@@ -17,6 +17,7 @@ Run:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -152,131 +153,156 @@ def _main_unreal() -> None:
         unreal.log(f"[ImportAssets] Dumped {label} skeleton ({len(all_names)} bones) -> {out_path}")
         return data
 
-    # 1. SkeletalMeshes
-    piano_mesh = import_skeletal_fbx(
-        ASSETS_DIR / "CrayonPiano.fbx", "/Game/PianoStage/Piano", "SKM_CrayonPiano"
+    scope_env = os.environ.get("UE_IMPORT_SCOPE", "all").strip().lower()
+    scopes = (
+        {"fbx", "textures", "grooms"}
+        if scope_env == "all"
+        else {s.strip() for s in scope_env.split(",") if s.strip()}
     )
-    raccoon_mesh = import_skeletal_fbx(
-        ASSETS_DIR / "RaccoonBody.fbx", "/Game/PianoStage/Raccoon", "SKM_Raccoon"
-    )
+    unreal.log(f"[ImportAssets] UE_IMPORT_SCOPE={scope_env!r} -> {sorted(scopes)}")
 
-    p_sk = dump_skeleton(piano_mesh, OUT_DIR / "piano_skeleton.json", "SKM_CrayonPiano")
-    r_sk = dump_skeleton(raccoon_mesh, OUT_DIR / "raccoon_skeleton.json", "SKM_Raccoon")
+    # 1. SkeletalMeshes
+    p_sk: dict[str, Any] | None = None
+    r_sk: dict[str, Any] | None = None
+    if "fbx" in scopes:
+        piano_mesh = import_skeletal_fbx(
+            ASSETS_DIR / "CrayonPiano.fbx", "/Game/PianoStage/Piano", "SKM_CrayonPiano"
+        )
+        raccoon_mesh = import_skeletal_fbx(
+            ASSETS_DIR / "RaccoonBody.fbx", "/Game/PianoStage/Raccoon", "SKM_Raccoon"
+        )
+        p_sk = dump_skeleton(piano_mesh, OUT_DIR / "piano_skeleton.json", "SKM_CrayonPiano")
+        r_sk = dump_skeleton(raccoon_mesh, OUT_DIR / "raccoon_skeleton.json", "SKM_Raccoon")
+    else:
+        unreal.log("[ImportAssets] Skipping FBX import (not in UE_IMPORT_SCOPE)")
 
     # 2. Textures
-    hide_tex = import_tex(
-        ASSETS_DIR / "T_HandsOnlyHideMask.png",
-        "/Game/PianoStage/Textures",
-        "T_HandsOnlyHideMask",
-        is_srgb=False,
-        comp=unreal.TextureCompressionSettings.TC_MASKS,
-    )
-    unreal.log(f"[ImportAssets] Hide mask imported: {hide_tex.get_path_name()}")
-    for png in sorted(TEX_DIR.glob("*.png")):
-        is_normal = png.stem.endswith("_N")
-        t = import_tex(
-            png,
+    if "textures" in scopes:
+        hide_tex = import_tex(
+            ASSETS_DIR / "T_HandsOnlyHideMask.png",
             "/Game/PianoStage/Textures",
-            png.stem,
-            is_srgb=not is_normal,
-            comp=(
-                unreal.TextureCompressionSettings.TC_NORMALMAP
-                if is_normal
-                else unreal.TextureCompressionSettings.TC_DEFAULT
-            ),
+            "T_HandsOnlyHideMask",
+            is_srgb=False,
+            comp=unreal.TextureCompressionSettings.TC_MASKS,
         )
-        unreal.log(
-            f"[ImportAssets] Texture imported ({'normal' if is_normal else 'color'}): {t.get_path_name()}"
-        )
+        unreal.log(f"[ImportAssets] Hide mask imported: {hide_tex.get_path_name()}")
+        for png in sorted(TEX_DIR.glob("*.png")):
+            is_normal = png.stem.endswith("_N")
+            t = import_tex(
+                png,
+                "/Game/PianoStage/Textures",
+                png.stem,
+                is_srgb=not is_normal,
+                comp=(
+                    unreal.TextureCompressionSettings.TC_NORMALMAP
+                    if is_normal
+                    else unreal.TextureCompressionSettings.TC_DEFAULT
+                ),
+            )
+            unreal.log(
+                f"[ImportAssets] Texture imported ({'normal' if is_normal else 'color'}): {t.get_path_name()}"
+            )
+    else:
+        unreal.log("[ImportAssets] Skipping texture import (not in UE_IMPORT_SCOPE)")
 
     # 3. Groom Alembic HairStrands
-    groom_bounds: dict[str, Any] = {}
-    for abc in sorted(ASSETS_DIR.glob("RaccoonFur_*.abc")):
-        gname = f"GR_{abc.stem}"
-        dst_path = f"/Game/PianoStage/Raccoon/Grooms/{gname}"
-        if eal.does_asset_exist(dst_path):
-            eal.delete_asset(dst_path)
-        task = unreal.AssetImportTask()
-        task.filename = str(abc)
-        task.destination_path = "/Game/PianoStage/Raccoon/Grooms"
-        task.destination_name = gname
-        task.automated = True
-        task.save = True
-        task.replace_existing = True
-        # Configure GroomImportOptions with explicit zero-rotation conversion matching Blender Z-up -> UE Z-up
-        if hasattr(unreal, "GroomImportOptions"):
-            gopts = unreal.GroomImportOptions()
-            if hasattr(gopts, "conversion_settings"):
-                cs = gopts.conversion_settings
-                # Blender meters*100 exported directly as Z-up; keep scale (1,1,1) and test Y mirror in bounds report!
-                cs.set_editor_property("rotation", unreal.Vector(0.0, 0.0, 0.0))
-                cs.set_editor_property("scale", unreal.Vector(1.0, 1.0, 1.0))
-            task.options = gopts
-        at.import_asset_tasks([task])
-        gasset = eal.load_asset(dst_path)
-        if gasset is None and task.imported_object_paths:
-            gasset = eal.load_asset(task.imported_object_paths[0])
-        if gasset is None:
-            unreal.log_warning(
-                f"[ImportAssets] Groom failed to import: {abc.name} (paths={task.imported_object_paths})"
-            )
-            continue
-        info: dict[str, Any] = {
-            "path": gasset.get_path_name(),
-            "class": gasset.get_class().get_name(),
-        }
-        for _prop in ("bounds",):
-            if hasattr(gasset, "get_bounds"):
-                try:
-                    gb = gasset.get_bounds()
-                    info["origin"] = _vec(gb.origin)
-                    info["box_extent"] = _vec(gb.box_extent)
-                except Exception:
-                    pass
-        try:
-            groups = gasset.get_editor_property("hair_groups_info")
-            info["groups"] = [
-                {
-                    "num_curves": int(g.get_editor_property("num_curves")),
-                    "num_guides": int(g.get_editor_property("num_guides")),
-                    "max_curve_length": round(float(g.get_editor_property("max_curve_length")), 3),
-                }
-                for g in groups
-            ]
-        except Exception as exc:
-            info["groups_err"] = str(exc)
-        groom_bounds[gname] = info
-        eal.save_asset(gasset.get_path_name())
-        unreal.log(f"[ImportAssets] Groom imported: {gname} -> {info}")
+    if "grooms" in scopes:
+        groom_bounds: dict[str, Any] = {}
+        for abc in sorted(ASSETS_DIR.glob("RaccoonFur_*.abc")):
+            gname = f"GR_{abc.stem}"
+            dst_path = f"/Game/PianoStage/Raccoon/Grooms/{gname}"
+            if eal.does_asset_exist(dst_path):
+                eal.delete_asset(dst_path)
+            task = unreal.AssetImportTask()
+            task.filename = str(abc)
+            task.destination_path = "/Game/PianoStage/Raccoon/Grooms"
+            task.destination_name = gname
+            task.automated = True
+            task.save = True
+            task.replace_existing = True
+            # Configure GroomImportOptions with explicit zero-rotation conversion matching Blender Z-up -> UE Z-up
+            if hasattr(unreal, "GroomImportOptions"):
+                gopts = unreal.GroomImportOptions()
+                if hasattr(gopts, "conversion_settings"):
+                    cs = gopts.conversion_settings
+                    # Blender meters*100 exported directly as Z-up; keep scale (1,1,1) and test Y mirror in bounds report!
+                    cs.set_editor_property("rotation", unreal.Vector(0.0, 0.0, 0.0))
+                    cs.set_editor_property("scale", unreal.Vector(1.0, 1.0, 1.0))
+                task.options = gopts
+            at.import_asset_tasks([task])
+            gasset = eal.load_asset(dst_path)
+            if gasset is None and task.imported_object_paths:
+                gasset = eal.load_asset(task.imported_object_paths[0])
+            if gasset is None:
+                unreal.log_warning(
+                    f"[ImportAssets] Groom failed to import: {abc.name} (paths={task.imported_object_paths})"
+                )
+                continue
+            info: dict[str, Any] = {
+                "path": gasset.get_path_name(),
+                "class": gasset.get_class().get_name(),
+            }
+            for _prop in ("bounds",):
+                if hasattr(gasset, "get_bounds"):
+                    try:
+                        gb = gasset.get_bounds()
+                        info["origin"] = _vec(gb.origin)
+                        info["box_extent"] = _vec(gb.box_extent)
+                    except Exception:
+                        pass
+            try:
+                groups = gasset.get_editor_property("hair_groups_info")
+                info["groups"] = [
+                    {
+                        "num_curves": int(g.get_editor_property("num_curves")),
+                        "num_guides": int(g.get_editor_property("num_guides")),
+                        "max_curve_length": round(
+                            float(g.get_editor_property("max_curve_length")), 3
+                        ),
+                    }
+                    for g in groups
+                ]
+            except Exception as exc:
+                info["groups_err"] = str(exc)
+            groom_bounds[gname] = info
+            eal.save_asset(gasset.get_path_name())
+            unreal.log(f"[ImportAssets] Groom imported: {gname} -> {info}")
 
-    (OUT_DIR / "groom_bounds.json").write_text(json.dumps(groom_bounds, indent=2), encoding="utf-8")
+        (OUT_DIR / "groom_bounds.json").write_text(
+            json.dumps(groom_bounds, indent=2), encoding="utf-8"
+        )
+    else:
+        unreal.log("[ImportAssets] Skipping Groom import (not in UE_IMPORT_SCOPE)")
 
-    # Key chirality sanity print
-    for label, d, keys in (
-        ("PIANO", p_sk, ("piano_root", "key_021", "key_060", "key_108", "pedal_sustain")),
-        (
-            "RACCOON",
-            r_sk,
+    # Key chirality sanity print (when FBXs were re-imported)
+    if p_sk is not None and r_sk is not None:
+        for label, d, keys in (
+            ("PIANO", p_sk, ("piano_root", "key_021", "key_060", "key_108", "pedal_sustain")),
             (
-                "pelvis",
-                "chest",
-                "neck",
-                "head",
-                "ear_l",
-                "ear_r",
-                "clavicle_l",
-                "clavicle_r",
-                "upperarm_l",
-                "upperarm_r",
-                "lowerarm_l",
-                "lowerarm_r",
-                "tail_01",
+                "RACCOON",
+                r_sk,
+                (
+                    "pelvis",
+                    "chest",
+                    "neck",
+                    "head",
+                    "ear_l",
+                    "ear_r",
+                    "clavicle_l",
+                    "clavicle_r",
+                    "upperarm_l",
+                    "upperarm_r",
+                    "lowerarm_l",
+                    "lowerarm_r",
+                    "tail_01",
+                ),
             ),
-        ),
-    ):
-        for k in keys:
-            if k in d["bones"]:
-                unreal.log(f"[ImportAssets] {label} {k}: comp={d['bones'][k]['comp_translation']}")
+        ):
+            for k in keys:
+                if k in d["bones"]:
+                    unreal.log(
+                        f"[ImportAssets] {label} {k}: comp={d['bones'][k]['comp_translation']}"
+                    )
 
 
 if __name__ == "__main__":

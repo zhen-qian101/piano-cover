@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -284,17 +285,21 @@ def _main_unreal() -> None:
     )
     mel.set_material_instance_parent(mh_mic, base_body_mat)
     for pname, tpath in (
-        ("Basecolor", "/MetaHumanCharacter/Optional/BodyTextures/T_Skin_V2_Body_BC"),
-        ("Basecolor Original", "/MetaHumanCharacter/Optional/BodyTextures/T_Skin_V2_Body_BC"),
-        ("Normal", "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0005_Body_N"),
+        ("Basecolor", "/MetaHumanCharacter/Optional/BodyTextures/T_Skin_V1_Body_BC"),
+        ("Basecolor Original", "/MetaHumanCharacter/Optional/BodyTextures/T_Skin_V1_Body_BC"),
+        ("Normal", "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0011_Body_N"),
         (
             "Normal Original",
-            "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0005_Body_N",
+            "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0011_Body_N",
         ),
-        ("Cavity", "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0005_Body_Ca"),
+        ("Cavity", "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0011_Body_Ca"),
         (
             "Micro Skin Details Normal",
             "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/T_SkinMicroNormal",
+        ),
+        (
+            "Bent Normal",
+            "/MetaHumanCharacter/Lookdev_UHM/Common/Textures/T_MH_BentNormal_AO",
         ),
         ("HideMaskTexture", "/Game/PianoStage/Textures/T_HandsOnlyHideMask"),
     ):
@@ -305,25 +310,41 @@ def _main_unreal() -> None:
         else:
             unreal.log_warning(f"[Stage] Missing texture {tpath}")
     for vname, vcol in (
-        ("Basecolor Global Multiply", (0.90, 0.72, 0.60, 1.0)),
-        ("Basecolor Body Hands Main", (1.0, 0.96, 0.93, 1.0)),
-        ("Basecolor Body Hands Nails", (1.12, 0.98, 0.96, 1.0)),
-        ("Basecolor Concavity Color Multiply", (0.86, 0.76, 0.72, 1.0)),
-        ("Basecolor Micro Cavity Color Multiply", (0.97, 0.95, 0.94, 1.0)),
+        ("Basecolor Global Multiply", (0.76, 0.54, 0.43, 1.0)),
+        ("Basecolor Body Hands Main", (0.96, 0.86, 0.80, 1.0)),
+        ("Basecolor Body Hands Nails", (1.12, 0.94, 0.89, 1.0)),
+        ("Basecolor Concavity Color Multiply", (0.64, 0.46, 0.40, 1.0)),
+        ("Basecolor Convexity Color Multiply", (1.06, 1.01, 0.98, 1.0)),
+        ("Basecolor Micro Cavity Color Multiply", (0.94, 0.90, 0.88, 1.0)),
     ):
         mel.set_material_instance_vector_parameter_value(mh_mic, vname, unreal.LinearColor(*vcol))
     for sname, sval in (
-        ("Fuzz Opacity", 0.06),
-        ("Fuzz Body Hands Main", 0.22),
+        ("Normal Global Strength", 1.50),
+        ("Normal Body", 1.45),
+        ("Normal Body Hands Main", 1.95),
+        ("Normal Body Hands Palm", 1.65),
+        ("Normal Body Arms Main", 1.50),
+        ("Normal Body Hands Nails", 1.35),
+        ("Normal Flatten", 0.0),
+        ("Micro Skin Normal Strength", 1.15),
+        ("Micro Skin Tiling", 2.0),
+        ("Material AO Power", 1.25),
+        ("Fake AO Strength", 0.36),
+        ("Fake AO Saturation", 1.12),
+        ("Fuzz Opacity", 0.08),
+        ("Fuzz Body Hands Main", 0.26),
         ("Fuzz Body Hands Palm", 0.0),
         ("Fuzz Body Hands Nails", 0.0),
-        ("Roughness Body Hands Main", 0.60),
-        ("Roughness Body Arms Main", 0.64),
-        ("Roughness Body Hands Palm", 0.56),
-        ("Roughness Body Hands Nails", 0.14),
-        ("Specular Body Hands Nails", 0.96),
-        ("Normal Body Hands Nails", 1.15),
-        ("Scatter Distance Global Multiply", 0.85),
+        ("Roughness Body Hands Main", 0.48),
+        ("Roughness Body Arms Main", 0.54),
+        ("Roughness Body Hands Palm", 0.46),
+        ("Roughness Body Hands Nails", 0.12),
+        ("Roughness Concavity Multiply", 1.24),
+        ("Roughness Convexity Multiply", 0.78),
+        ("Specular Body Hands Main", 0.52),
+        ("Specular Body Hands Nails", 0.98),
+        ("Scatter Distance Global Multiply", 1.05),
+        ("Scatter Distance Body Hands Main", 1.18),
         ("Roughness UI Multiply", 1.0),
         ("HideMaskMaxCullValue", 0.1),
         ("HideMaskMinKeepValue", 0.9),
@@ -335,7 +356,14 @@ def _main_unreal() -> None:
             "Basecolor Region Adjustments",
             "Normal Region Adjustments",
             "Use Cavity",
+            "Basecolor Cavity Adjustments",
+            "Roughness Cavity Adjustments",
+            "Specular Cavity Adjustments",
             "Use Micro Skin Details",
+            "Use Bent Normal",
+            "Use Material AO",
+            "UseFakeAO",
+            "Use Scatter Compensation",
         ):
             try:
                 mel.set_material_instance_static_switch_parameter_value(mh_mic, sw_name, True)
@@ -356,7 +384,7 @@ def _main_unreal() -> None:
             normal_path="/Game/PianoStage/Textures/T_Crayon_Paper_N",
             roughness=0.84,
             specular=0.16,
-            emissive_lift=0.26,
+            emissive_lift=0.18,
         ),
         "M_CrayonEbony": make_crayon_lit_mat(
             "M_CrayonEbony",
@@ -417,7 +445,7 @@ def _main_unreal() -> None:
         "/Game/PianoStage/Textures/T_Scene_SalonCenter",
         roughness=0.94,
         specular=0.06,
-        emissive_lift=0.72,
+        emissive_lift=0.82,
         two_sided=True,
     )
     m_salon_side = make_crayon_lit_mat(
@@ -425,7 +453,7 @@ def _main_unreal() -> None:
         "/Game/PianoStage/Textures/T_Scene_SalonSide",
         roughness=0.94,
         specular=0.06,
-        emissive_lift=0.68,
+        emissive_lift=0.78,
         two_sided=True,
     )
     m_floor_rug = make_pbr_mat(
@@ -623,7 +651,41 @@ def _main_unreal() -> None:
         )
         return anim
 
-    as_mh = bake_anim_sequence(
+    anim_scope_env = os.environ.get("UE_ANIM_SCOPE", "all").strip().lower()
+    if anim_scope_env == "all":
+        anim_scopes = {"metahuman", "raccoon", "piano"}
+    elif anim_scope_env == "none":
+        anim_scopes = set()
+    else:
+        anim_scopes = {s.strip() for s in anim_scope_env.split(",") if s.strip()}
+    unreal.log(f"[Stage] UE_ANIM_SCOPE={anim_scope_env!r} -> {sorted(anim_scopes)}")
+
+    def get_or_bake_anim(
+        scope_key: str,
+        asset_name: str,
+        target_mesh: Any,
+        ref_bones: dict[str, Any],
+        rot_tracks: dict[str, list[list[float]]],
+        pelvis_loc: list[list[float]] | None = None,
+        pelvis_bone: str = "pelvis",
+    ) -> Any:
+        full_path = f"{ANIM_DIR}/{asset_name}"
+        if scope_key not in anim_scopes and eal.does_asset_exist(full_path):
+            anim = eal.load_asset(full_path)
+            if anim is not None:
+                unreal.log(f"[Stage] Reused existing {asset_name}")
+                return anim
+        return bake_anim_sequence(
+            asset_name,
+            target_mesh,
+            ref_bones,
+            rot_tracks,
+            pelvis_loc=pelvis_loc,
+            pelvis_bone=pelvis_bone,
+        )
+
+    as_mh = get_or_bake_anim(
+        "metahuman",
         "AS_MetaHumanHands",
         mh_mesh,
         mh_sk,
@@ -631,7 +693,8 @@ def _main_unreal() -> None:
         pelvis_loc=motion["metahuman"]["pelvis_loc"],
         pelvis_bone="pelvis",
     )
-    as_rc = bake_anim_sequence(
+    as_rc = get_or_bake_anim(
+        "raccoon",
         "AS_RaccoonBody",
         raccoon_mesh,
         rc_sk,
@@ -639,7 +702,9 @@ def _main_unreal() -> None:
         pelvis_loc=motion["raccoon"]["pelvis_loc"],
         pelvis_bone="pelvis",
     )
-    as_pn = bake_anim_sequence("AS_CrayonPiano", piano_mesh, pn_sk, motion["piano"]["rot_tracks"])
+    as_pn = get_or_bake_anim(
+        "piano", "AS_CrayonPiano", piano_mesh, pn_sk, motion["piano"]["rot_tracks"]
+    )
 
     # ------------------------------------------------------------------
     # 6. Build `/Game/Maps/PianoRecitalMap`
@@ -741,7 +806,7 @@ def _main_unreal() -> None:
         plc = pt.light_component
         plc.set_editor_property("mobility", unreal.ComponentMobility.MOVABLE)
         plc.set_editor_property("intensity_units", unreal.LightUnits.CANDELAS)
-        plc.set_editor_property("intensity", 1.35)
+        plc.set_editor_property("intensity", 2.10)
         plc.set_editor_property("light_color", unreal.Color(255, 206, 138, 255))
         plc.set_editor_property("attenuation_radius", 380.0)
         plc.set_editor_property("cast_shadows", False)
@@ -843,7 +908,7 @@ def _main_unreal() -> None:
 
     sky = eas.spawn_actor_from_class(unreal.SkyLight, unreal.Vector(0.0, 0.0, 260.0))
     sky.set_actor_label("StudioSkyLight")
-    sky.light_component.set_editor_property("intensity", 0.14)
+    sky.light_component.set_editor_property("intensity", 0.34)
     sky.light_component.set_editor_property("real_time_capture", False)
 
     def add_rect(
@@ -872,20 +937,20 @@ def _main_unreal() -> None:
         lc.set_editor_property("cast_shadows", True)
         return act
 
-    # Warm golden-hour window key sculpting raccoon, piano, & soft finger contact shadows!
+    # Bright sunlit golden-hour key sculpting raccoon, piano, & crisp finger contact shadows!
     add_rect(
-        "KeyLight", (-115.0, 35.0, 145.0), (0.0, -24.0, 12.0), 1.65, (255, 232, 198), 140.0, 110.0
+        "KeyLight", (-115.0, 35.0, 145.0), (0.0, -24.0, 12.0), 2.65, (255, 238, 212), 140.0, 110.0
     )
     add_rect(
-        "FillLight", (135.0, -55.0, 105.0), (0.0, -24.0, 12.0), 0.52, (218, 224, 255), 160.0, 120.0
+        "FillLight", (135.0, -55.0, 105.0), (0.0, -24.0, 12.0), 0.95, (228, 236, 255), 160.0, 120.0
     )
-    # Warm golden rim backlight lighting the 248k clumped fur halo against the Parisian salon!
+    # Warm golden rim backlight lighting the plush fur halo against the Parisian salon!
     add_rect(
-        "RimLight", (35.0, -150.0, 98.0), (0.0, -54.0, 24.0), 1.65, (255, 222, 175), 95.0, 95.0
+        "RimLight", (35.0, -150.0, 98.0), (0.0, -54.0, 24.0), 2.40, (255, 232, 196), 95.0, 95.0
     )
-    # Wide soft diffused hand beauty softbox (smooth highlight rolloff, zero waxy glare!)
+    # Raking grazing hand light carving knuckles, dorsal extensor tendons, and bony contours!
     add_rect(
-        "HandsLight", (-48.0, -28.0, 52.0), (0.0, -3.0, 0.0), 0.36, (255, 244, 232), 95.0, 55.0
+        "HandsLight", (-72.0, -16.0, 26.0), (0.0, -4.0, 1.0), 0.58, (255, 240, 220), 62.0, 36.0
     )
 
     ppv = eas.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0.0, 0.0, 30.0))
@@ -896,13 +961,13 @@ def _main_unreal() -> None:
     ppv.settings.set_editor_property("override_auto_exposure_method", True)
     ppv.settings.set_editor_property("auto_exposure_method", unreal.AutoExposureMethod.AEM_MANUAL)
     ppv.settings.set_editor_property("override_auto_exposure_bias", True)
-    ppv.settings.set_editor_property("auto_exposure_bias", 0.0)
+    ppv.settings.set_editor_property("auto_exposure_bias", 0.38)
     ppv.settings.set_editor_property("override_bloom_intensity", True)
-    ppv.settings.set_editor_property("bloom_intensity", 0.22)
+    ppv.settings.set_editor_property("bloom_intensity", 0.18)
     ppv.settings.set_editor_property("override_bloom_threshold", True)
-    ppv.settings.set_editor_property("bloom_threshold", 1.25)
+    ppv.settings.set_editor_property("bloom_threshold", 1.35)
     ppv.settings.set_editor_property("override_vignette_intensity", True)
-    ppv.settings.set_editor_property("vignette_intensity", 0.22)
+    ppv.settings.set_editor_property("vignette_intensity", 0.16)
 
     # 3 Steady CineCameraActors (zero per-note wobble!)
     def add_cam(
