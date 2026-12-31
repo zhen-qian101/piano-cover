@@ -18,6 +18,7 @@ Outputs `outputs/stage3_ue5/studio_twin/ue5_twin_motion_solved.json`.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import sys
@@ -31,6 +32,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from solve_metahuman_biomech import (  # noqa: E402
+    BLACK_CLASSES,
     CLIP_PATH,
     FINGER_NAMES_BY_SIDE,
     PAD_RADIUS_CM,
@@ -411,10 +413,14 @@ def _solve_leg_ik_and_quats(
     return q_th_loc, q_ca_loc, q_ft_loc, q_ba_loc, flex_deg
 
 
-def solve_twin_all() -> dict[str, Any]:
-    clip = json.loads(CLIP_PATH.read_text(encoding="utf-8"))
+def solve_twin_all(clip_path: Path = CLIP_PATH, out_path: Path = OUT_PATH) -> dict[str, Any]:
+    clip = json.loads(clip_path.read_text(encoding="utf-8"))
     mh_sk = json.loads(TWIN_SKEL_PATH.read_text(encoding="utf-8"))
-    _pn_sk = json.loads(PN_SKEL_PATH.read_text(encoding="utf-8"))
+    pn_sk = json.loads(PN_SKEL_PATH.read_text(encoding="utf-8"))
+    pn_bones = pn_sk["bones"]
+    pn_loc_q = {
+        k: _qnorm(np.array(v["local_rotation_xyzw"], dtype=np.float64)) for k, v in pn_bones.items()
+    }
     key_map = _build_key_surface_map()
 
     fps = int(clip["fps"])
@@ -888,14 +894,15 @@ def solve_twin_all() -> dict[str, Any]:
             mh_w_q[sp_b] = q_w
             rot_tracks_q[sp_b].append(_qnorm(_qmul(_qconj(mh_w_q[par]), q_w)))
 
-        # Natural human neck & head gaze (40% distributed across neck_01/02, 60% on head)
+        # Natural human neck & head gaze looking down between sheet music and keys (-24..-29 deg)
+        # clip headPitch is positive when looking down; UE -X rotates +Y downward.
         h_yaw = float(np.clip(-head_yaw_s[f_idx], -0.38, 0.38))
-        h_pitch = float(np.clip(head_pitch_s[f_idx] - 0.36, -0.52, 0.12))  # ~20-26 deg toward keys!
+        h_pitch = float(np.clip(-head_pitch_s[f_idx] - 0.24, -0.58, -0.26))
         h_tilt = float(np.clip(-head_tilt_s[f_idx], -0.18, 0.18))
         for bn, fy, fp, ft in (
-            ("neck_01", 0.18, 0.20, 0.15),
-            ("neck_02", 0.22, 0.20, 0.20),
-            ("head", 0.60, 0.60, 0.65),
+            ("neck_01", 0.28, 0.28, 0.25),
+            ("neck_02", 0.58, 0.58, 0.55),
+            ("head", 1.00, 1.00, 1.00),
         ):
             par = mh_bones[bn]["parent"]
             qd = _qmul(
@@ -1133,6 +1140,51 @@ def solve_twin_all() -> dict[str, Any]:
         rot_tracks_q, SMOOTH_METRIC_BONES, finger_press_masks=finger_press_masks
     )
 
+    # Verify actual FK world head pitch relative to rest (negative = looking down)
+    head_pitch_degs: list[float] = []
+    head_chain = (
+        "pelvis",
+        "spine_01",
+        "spine_02",
+        "spine_03",
+        "spine_04",
+        "spine_05",
+        "neck_01",
+        "neck_02",
+        "head",
+    )
+    q_head_rest_inv = _qconj(mh_comp_q["head"])
+    fwd_y = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    for t in range(n_frames):
+        qw_cur = rot_tracks_q["pelvis"][t]
+        for bn in head_chain[1:]:
+            qw_cur = _qnorm(_qmul(qw_cur, rot_tracks_q[bn][t]))
+        q_delta = _qnorm(_qmul(qw_cur, q_head_rest_inv))
+        fwd_w = _qrot(q_delta, fwd_y)
+        head_pitch_degs.append(math.degrees(math.asin(float(np.clip(fwd_w[2], -1.0, 1.0)))))
+    head_pitch_mean_deg = float(np.mean(head_pitch_degs))
+
+    # Solve 88 piano keys + sustain pedal tracks matching `solve_metahuman_biomech.py`
+    pn_rot_tracks_q: dict[str, list[np.ndarray]] = {f"key_{m:03d}": [] for m in range(21, 109)}
+    pn_rot_tracks_q["pedal_sustain"] = []
+    x_axis = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    for t in range(n_frames):
+        deps = frames[t]["keyDepressions"]
+        for midi in range(21, 109):
+            bn = f"key_{midi:03d}"
+            is_blk = (midi % 12) in BLACK_CLASSES
+            d_val = float(np.clip(deps[midi - 21], 0.0, 1.0)) if (midi - 21) < len(deps) else 0.0
+            dip_ang = d_val * (0.088 if is_blk else 0.095)
+            q_dip = _qfrom_axis_angle(x_axis, dip_ang)
+            pn_rot_tracks_q[bn].append(_qnorm(_qmul(pn_loc_q[bn], q_dip)))
+        ped_t = float(np.clip(pedal_s[t], 0.0, 1.0))
+        q_ped = _qfrom_axis_angle(x_axis, ped_t * 0.11)
+        pn_rot_tracks_q["pedal_sustain"].append(_qnorm(_qmul(pn_loc_q["pedal_sustain"], q_ped)))
+    pn_rot_tracks: dict[str, list[list[float]]] = {
+        bn: [_q_round(q) for q in _enforce_quat_continuity(q_list)]
+        for bn, q_list in pn_rot_tracks_q.items()
+    }
+
     mean_tip_mm = float(np.mean(pressing_errs_mm)) if pressing_errs_mm else 0.0
     max_tip_mm = float(np.max(pressing_errs_mm)) if pressing_errs_mm else 0.0
     summary = {
@@ -1145,6 +1197,7 @@ def solve_twin_all() -> dict[str, Any]:
         "fingerCrossings": finger_crossings,
         "nailFlips": nail_flips,
         "maxPhalanxTwistDeg": round(max_phalanx_twist_deg, 3),
+        "headPitchMeanDeg": round(head_pitch_mean_deg, 2),
         "elbowFlexMinDeg": round(float(np.min(elbow_flex_samples)), 2),
         "elbowFlexMaxDeg": round(float(np.max(elbow_flex_samples)), 2),
         "kneeFlexMinDeg": round(float(np.min(knee_flex_samples)), 2),
@@ -1160,13 +1213,19 @@ def solve_twin_all() -> dict[str, Any]:
         "frameCount": n_frames,
         "metrics": summary,
         "body": {"pelvis_loc": pelvis_loc, "rot_tracks": rot_tracks},
+        "piano": {"rot_tracks": pn_rot_tracks},
     }
-    OUT_PATH.write_text(json.dumps(out_data), encoding="utf-8")
-    print(f"[SolveTwin] Wrote {OUT_PATH} ({OUT_PATH.stat().st_size} bytes)")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(out_data), encoding="utf-8")
+    print(f"[SolveTwin] Wrote {out_path} ({out_path.stat().st_size} bytes)")
     if back_bends > 0 or finger_crossings > 0 or nail_flips > 0:
         raise RuntimeError(f"Hard anatomical invariant violated: {summary}")
     return summary
 
 
 if __name__ == "__main__":
-    solve_twin_all()
+    parser = argparse.ArgumentParser(description="Solve Studio Twin UE5 pianist biomechanics.")
+    parser.add_argument("--clip", type=Path, default=CLIP_PATH, help="Input *.biomech.json path")
+    parser.add_argument("--out", type=Path, default=OUT_PATH, help="Output solved motion JSON")
+    args = parser.parse_args()
+    solve_twin_all(clip_path=args.clip, out_path=args.out)

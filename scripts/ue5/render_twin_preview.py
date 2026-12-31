@@ -10,8 +10,9 @@ Environment variables:
   UE_PREVIEW_JOBS  optional comma-separated job names (e.g. `twin_hero_0075`) or `all`
   UE_PT_HAIR_MODE  Path Tracer hair mode: `cards` (default, leak-free) or `strands`
   UE_FRAMES_DIR    output directory for full frame sequence
+  UE_SEQ_NAME      LevelSequence name for `full` mode (default `LS_TwinPreviewHero`)
   UE_START_FRAME   optional start frame for `full` (default `0`)
-  UE_END_FRAME     optional exclusive end frame for `full` (default `801`)
+  UE_END_FRAME     optional exclusive end frame for `full` (defaults to sequence playback end)
 
 Run `--mux-only` from conda Python to mux PNG sequence + MP3 audio via `imageio-ffmpeg`.
 """
@@ -40,7 +41,14 @@ _T_START = 0.0
 _JOB_COUNT = 0
 
 
-def _mux_video(frames_dir: Path, audio_path: Path, out_mp4: Path, fps: int = 30) -> None:
+def _mux_video(
+    frames_dir: Path,
+    audio_path: Path,
+    out_mp4: Path,
+    fps: int = 30,
+    duration: float | None = None,
+    fade_out: float = 0.0,
+) -> None:
     import imageio_ffmpeg  # type: ignore[import-not-found]
 
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
@@ -60,23 +68,32 @@ def _mux_video(frames_dir: Path, audio_path: Path, out_mp4: Path, fps: int = 30)
         pattern,
         "-i",
         str(audio_path),
-        "-c:v",
-        "libx264",
-        "-crf",
-        "17",
-        "-preset",
-        "medium",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-shortest",
-        "-movflags",
-        "+faststart",
-        str(out_mp4),
     ]
+    if duration is not None and duration > 0.0:
+        cmd.extend(["-t", f"{duration:.3f}"])
+    if duration is not None and duration > 0.0 and fade_out > 0.0:
+        fade_st = max(0.0, duration - fade_out)
+        cmd.extend(["-af", f"afade=t=out:st={fade_st:.3f}:d={fade_out:.3f}"])
+    cmd.extend(
+        [
+            "-c:v",
+            "libx264",
+            "-crf",
+            "17",
+            "-preset",
+            "medium",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ]
+    )
     print(f"[TwinMux] Running: {' '.join(cmd)}")
     subprocess.run(cmd, check=True)
     print(f"[TwinMux] Wrote {out_mp4} ({out_mp4.stat().st_size} bytes, {len(frames)} frames)")
@@ -197,17 +214,21 @@ def _main_unreal() -> None:
     elif mode == "full":
         out_dir = Path(os.environ.get("UE_FRAMES_DIR", str(DEFAULT_FRAMES_DIR)))
         out_dir.mkdir(parents=True, exist_ok=True)
+        seq_name = os.environ.get("UE_SEQ_NAME", "LS_TwinPreviewHero").strip()
+        seq_path = f"/Game/Sequencer/{seq_name}.{seq_name}"
         f_start = int(os.environ.get("UE_START_FRAME", "0"))
-        f_end = int(os.environ.get("UE_END_FRAME", "801"))
+        if "UE_END_FRAME" in os.environ and os.environ["UE_END_FRAME"].strip():
+            f_end = int(os.environ["UE_END_FRAME"])
+        else:
+            seq_obj = unreal.load_asset(seq_path)
+            f_end = int(seq_obj.get_playback_end()) if seq_obj else 801
         if f_start == 0:
             for old in out_dir.glob("frame.*.png"):
                 old.unlink()
         job = _NEW_QUEUE.allocate_new_job(unreal.MoviePipelineExecutorJob)
-        job.job_name = "studio_twin_full"
+        job.job_name = f"studio_twin_{seq_name}"
         job.map = unreal.SoftObjectPath(map_path)
-        job.sequence = unreal.SoftObjectPath(
-            "/Game/Sequencer/LS_TwinPreviewHero.LS_TwinPreviewHero"
-        )
+        job.sequence = unreal.SoftObjectPath(seq_path)
         cfg = job.get_configuration()
         out_s = cfg.find_or_add_setting_by_class(unreal.MoviePipelineOutputSetting)
         out_s.output_directory = unreal.DirectoryPath(str(out_dir))
@@ -252,8 +273,17 @@ if __name__ == "__main__":
         parser.add_argument("--audio", type=Path, default=DEFAULT_AUDIO)
         parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
         parser.add_argument("--fps", type=int, default=30)
+        parser.add_argument("--duration", type=float, default=None)
+        parser.add_argument("--fade-out", type=float, default=0.0)
         args = parser.parse_args()
         if args.mux_only:
-            _mux_video(args.frames, args.audio, args.out, fps=args.fps)
+            _mux_video(
+                args.frames,
+                args.audio,
+                args.out,
+                fps=args.fps,
+                duration=args.duration,
+                fade_out=args.fade_out,
+            )
         else:
             parser.error("Run inside UnrealEditor for rendering, or pass --mux-only from Python.")

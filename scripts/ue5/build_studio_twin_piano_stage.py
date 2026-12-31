@@ -46,6 +46,7 @@ MAP_PATH = "/Game/Maps/PianoRecitalTwinMap"
 STUDY_MAT_DIR = "/Game/PianoStage/Materials"
 PIANO_MESH_PATH = "/Game/PianoStage/Piano/SKM_CrayonPiano"
 PIANO_ANIM_PATH = "/Game/PianoStage/Animations/AS_CrayonPiano"
+PIANO_SKEL_PATH = REPO_ROOT / "outputs/stage3_ue5/piano_skeleton.json"
 
 
 def _main_unreal() -> None:
@@ -60,6 +61,189 @@ def _main_unreal() -> None:
     for d in (TWIN_ROOT, MAT_DIR, GROOM_DIR, ANIM_DIR, SEQ_DIR, "/Game/Maps"):
         if not eal.does_directory_exist(d):
             eal.make_directory(d)
+
+    def _bake_anim(
+        asset_name: str,
+        target_mesh: Any,
+        ref_bones: dict[str, Any],
+        rot_tracks: dict[str, list[list[float]]],
+        fps_in: int,
+        n_frames_in: int,
+        pelvis_loc_in: list[list[float]] | None = None,
+        retarget_asset: Any = None,
+        preserve_roots: tuple[str, ...] = (),
+    ) -> Any:
+        full_path = f"{ANIM_DIR}/{asset_name}"
+        if eal.does_asset_exist(full_path):
+            eal.delete_asset(full_path)
+        factory = unreal.AnimSequenceFactory()
+        factory.target_skeleton = target_mesh.get_editor_property("skeleton")
+        anim = at.create_asset(asset_name, ANIM_DIR, unreal.AnimSequence, factory)
+        ctrl = anim.controller
+        ctrl.open_bracket(unreal.Text(f"Bake {asset_name}"), False)
+        if hasattr(ctrl, "initialize_model"):
+            ctrl.initialize_model()
+        ctrl.set_frame_rate(unreal.FrameRate(fps_in, 1), False)
+        ctrl.set_number_of_frames(unreal.FrameNumber(n_frames_in), False)
+        ones = [unreal.Vector(1.0, 1.0, 1.0)] * n_frames_in
+        for bname, q_list in rot_tracks.items():
+            if bname not in ref_bones:
+                continue
+            ref = ref_bones[bname]
+            rt_v = unreal.Vector(*ref["local_translation"])
+            rs_v = unreal.Vector(*ref["local_scale"])
+            pos_keys = (
+                [unreal.Vector(*p) for p in pelvis_loc_in]
+                if pelvis_loc_in is not None and bname == "pelvis"
+                else [rt_v] * n_frames_in
+            )
+            rot_keys = [unreal.Quat(q[0], q[1], q[2], q[3]) for q in q_list]
+            sca_keys = (
+                [rs_v] * n_frames_in
+                if any(abs(c - 1.0) > 1e-4 for c in ref["local_scale"])
+                else ones
+            )
+            if hasattr(ctrl, "add_bone_curve"):
+                ctrl.add_bone_curve(unreal.Name(bname), False)
+            ctrl.set_bone_track_keys(unreal.Name(bname), pos_keys, rot_keys, sca_keys, False)
+        # Preserve root scale=100 on Blender-exported armatures (e.g. PianoArmature)
+        for root_name in preserve_roots:
+            if root_name in ref_bones and root_name not in rot_tracks:
+                ref = ref_bones[root_name]
+                if hasattr(ctrl, "add_bone_curve"):
+                    ctrl.add_bone_curve(unreal.Name(root_name), False)
+                ctrl.set_bone_track_keys(
+                    unreal.Name(root_name),
+                    [unreal.Vector(*ref["local_translation"])] * n_frames_in,
+                    [unreal.Quat(*ref["local_rotation_xyzw"])] * n_frames_in,
+                    [unreal.Vector(*ref["local_scale"])] * n_frames_in,
+                    False,
+                )
+        if hasattr(ctrl, "notify_populated"):
+            ctrl.notify_populated()
+        ctrl.close_bracket(False)
+        if retarget_asset is not None:
+            anim.set_editor_property("retarget_source_asset", retarget_asset)
+            if hasattr(anim, "update_retarget_source_asset_data"):
+                anim.update_retarget_source_asset_data()
+        eal.save_asset(full_path)
+        unreal.log(
+            f"[TwinStage] Baked {asset_name}: {len(rot_tracks)} tracks, {n_frames_in} frames "
+            f"@ {fps_in} fps"
+        )
+        return anim
+
+    def _make_clip_seq(
+        seq_name: str,
+        cam_act: Any,
+        piano_act_in: Any,
+        piano_anim_in: Any,
+        body_act_in: Any,
+        body_anim_in: Any,
+        outfit_act_in: Any,
+        fps_in: int,
+        n_frames_in: int,
+    ) -> Any:
+        spath = f"{SEQ_DIR}/{seq_name}"
+        if eal.does_asset_exist(spath):
+            eal.delete_asset(spath)
+        seq = at.create_asset(
+            seq_name, SEQ_DIR, unreal.LevelSequence, unreal.LevelSequenceFactoryNew()
+        )
+        seq.set_display_rate(unreal.FrameRate(fps_in, 1))
+        seq.set_playback_start(0)
+        seq.set_playback_end(n_frames_in)
+        for act, anim in (
+            (piano_act_in, piano_anim_in),
+            (body_act_in, body_anim_in),
+            (outfit_act_in, body_anim_in),
+        ):
+            b = seq.add_possessable(act)
+            trk = b.add_track(unreal.MovieSceneSkeletalAnimationTrack)
+            sec = trk.add_section()
+            sec.set_range(0, n_frames_in)
+            params = unreal.MovieSceneSkeletalAnimationParams()
+            params.animation = anim
+            sec.set_editor_property("params", params)
+        cb = seq.add_possessable(cam_act)
+        cut_trk = seq.add_track(unreal.MovieSceneCameraCutTrack)
+        cut_sec = cut_trk.add_section()
+        cut_sec.set_range(0, n_frames_in)
+        bid = unreal.MovieSceneObjectBindingID()
+        bid.set_editor_property("guid", cb.get_id())
+        cut_sec.set_editor_property("camera_binding_id", bid)
+        eal.save_asset(spath)
+        unreal.log(f"[TwinStage] Saved sequence {spath}")
+        return seq
+
+    motion_path = Path(os.environ.get("TWIN_MOTION_PATH", str(MOTION_PATH)))
+    add_clip_tag = os.environ.get("TWIN_ADD_CLIP", "").strip()
+    if add_clip_tag:
+        unreal.log(f"[TwinStage] Additive clip mode: tag={add_clip_tag!r}, motion={motion_path}")
+        les.load_level(MAP_PATH)
+        actors_by_label = {a.get_actor_label(): a for a in eas.get_all_level_actors()}
+        required_labels = (
+            "CrayonPiano",
+            "StudioTwin_Body",
+            "StudioTwin_Outfit",
+            "Cam_TwinHero",
+            "Cam_TwinHands",
+        )
+        missing = [lbl for lbl in required_labels if lbl not in actors_by_label]
+        if missing:
+            raise RuntimeError(f"Missing actors in {MAP_PATH}: {missing}")
+        body_mesh = eal.load_asset(f"{TWIN_ROOT}/SKM_StudioTwin_Body")
+        piano_mesh = eal.load_asset(PIANO_MESH_PATH)
+        motion = json.loads(motion_path.read_text(encoding="utf-8"))
+        if "piano" not in motion or "rot_tracks" not in motion["piano"]:
+            raise RuntimeError(f"Motion JSON missing piano.rot_tracks: {motion_path}")
+        ref_bones = json.loads(SKEL_PATH.read_text(encoding="utf-8"))["bones"]
+        pn_ref_bones = json.loads(PIANO_SKEL_PATH.read_text(encoding="utf-8"))["bones"]
+        fps = int(motion["fps"])
+        n_frames = int(motion["frameCount"])
+        as_body = _bake_anim(
+            f"AS_StudioTwinBody_{add_clip_tag}",
+            body_mesh,
+            ref_bones,
+            motion["body"]["rot_tracks"],
+            fps,
+            n_frames,
+            pelvis_loc_in=motion["body"]["pelvis_loc"],
+            retarget_asset=body_mesh,
+        )
+        as_piano = _bake_anim(
+            f"AS_CrayonPiano_{add_clip_tag}",
+            piano_mesh,
+            pn_ref_bones,
+            motion["piano"]["rot_tracks"],
+            fps,
+            n_frames,
+            preserve_roots=("PianoArmature",),
+        )
+        _make_clip_seq(
+            f"LS_Twin{add_clip_tag}",
+            actors_by_label["Cam_TwinHero"],
+            actors_by_label["CrayonPiano"],
+            as_piano,
+            actors_by_label["StudioTwin_Body"],
+            as_body,
+            actors_by_label["StudioTwin_Outfit"],
+            fps,
+            n_frames,
+        )
+        _make_clip_seq(
+            f"LS_Twin{add_clip_tag}Hands",
+            actors_by_label["Cam_TwinHands"],
+            actors_by_label["CrayonPiano"],
+            as_piano,
+            actors_by_label["StudioTwin_Body"],
+            as_body,
+            actors_by_label["StudioTwin_Outfit"],
+            fps,
+            n_frames,
+        )
+        unreal.log(f"[TwinStage] ADD_CLIP COMPLETE: tag={add_clip_tag!r}, frames={n_frames}")
+        return
 
     def create_or_replace_mic(asset_name: str, parent_mat: Any) -> Any:
         full = f"{MAT_DIR}/{asset_name}"
@@ -788,7 +972,7 @@ def _main_unreal() -> None:
     # ------------------------------------------------------------------
     # 3. Bake `AS_StudioTwinBody` (801 frames @ 30 fps)
     # ------------------------------------------------------------------
-    motion = json.loads(MOTION_PATH.read_text(encoding="utf-8"))
+    motion = json.loads(motion_path.read_text(encoding="utf-8"))
     ref_bones = json.loads(SKEL_PATH.read_text(encoding="utf-8"))["bones"]
     fps = int(motion["fps"])
     n_frames = int(motion["frameCount"])
