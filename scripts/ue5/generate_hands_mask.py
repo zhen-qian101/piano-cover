@@ -69,7 +69,7 @@ def generate_hands_mask(
     min_abs_x_m: float = 0.34,
     wrist_y_min_m: float = 0.86,
     wrist_y_max_m: float = 1.18,
-    forearm_proximal_cm: float = 12.0,
+    forearm_proximal_cm: float = 8.6,
     flip_v: bool = False,
     invert: bool = False,
 ) -> dict[str, Any]:

@@ -285,14 +285,14 @@ def _main_unreal() -> None:
     )
     mel.set_material_instance_parent(mh_mic, base_body_mat)
     for pname, tpath in (
-        ("Basecolor", "/MetaHumanCharacter/Optional/BodyTextures/T_Skin_V1_Body_BC"),
-        ("Basecolor Original", "/MetaHumanCharacter/Optional/BodyTextures/T_Skin_V1_Body_BC"),
-        ("Normal", "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0011_Body_N"),
+        ("Basecolor", "/MetaHumanCharacter/Optional/BodyTextures/T_Skin_V2_Body_BC"),
+        ("Basecolor Original", "/MetaHumanCharacter/Optional/BodyTextures/T_Skin_V2_Body_BC"),
+        ("Normal", "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0005_Body_N"),
         (
             "Normal Original",
-            "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0011_Body_N",
+            "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0005_Body_N",
         ),
-        ("Cavity", "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0011_Body_Ca"),
+        ("Cavity", "/MetaHumanCharacter/Optional/BodyTextures/SurfaceDetail/T_Chr0005_Body_Ca"),
         (
             "Micro Skin Details Normal",
             "/MetaHumanCharacter/Lookdev_UHM/Skin/Textures/T_SkinMicroNormal",
@@ -310,41 +310,41 @@ def _main_unreal() -> None:
         else:
             unreal.log_warning(f"[Stage] Missing texture {tpath}")
     for vname, vcol in (
-        ("Basecolor Global Multiply", (0.76, 0.54, 0.43, 1.0)),
-        ("Basecolor Body Hands Main", (0.96, 0.86, 0.80, 1.0)),
-        ("Basecolor Body Hands Nails", (1.12, 0.94, 0.89, 1.0)),
-        ("Basecolor Concavity Color Multiply", (0.64, 0.46, 0.40, 1.0)),
-        ("Basecolor Convexity Color Multiply", (1.06, 1.01, 0.98, 1.0)),
-        ("Basecolor Micro Cavity Color Multiply", (0.94, 0.90, 0.88, 1.0)),
+        ("Basecolor Global Multiply", (0.84, 0.63, 0.51, 1.0)),
+        ("Basecolor Body Hands Main", (0.98, 0.90, 0.85, 1.0)),
+        ("Basecolor Body Hands Nails", (1.14, 0.98, 0.94, 1.0)),
+        ("Basecolor Concavity Color Multiply", (0.86, 0.75, 0.72, 1.0)),
+        ("Basecolor Convexity Color Multiply", (1.03, 1.01, 1.00, 1.0)),
+        ("Basecolor Micro Cavity Color Multiply", (0.98, 0.97, 0.96, 1.0)),
     ):
         mel.set_material_instance_vector_parameter_value(mh_mic, vname, unreal.LinearColor(*vcol))
     for sname, sval in (
-        ("Normal Global Strength", 1.50),
-        ("Normal Body", 1.45),
-        ("Normal Body Hands Main", 1.95),
-        ("Normal Body Hands Palm", 1.65),
-        ("Normal Body Arms Main", 1.50),
-        ("Normal Body Hands Nails", 1.35),
+        ("Normal Global Strength", 1.05),
+        ("Normal Body", 1.0),
+        ("Normal Body Hands Main", 1.30),
+        ("Normal Body Hands Palm", 1.05),
+        ("Normal Body Arms Main", 0.95),
+        ("Normal Body Hands Nails", 1.20),
         ("Normal Flatten", 0.0),
-        ("Micro Skin Normal Strength", 1.15),
-        ("Micro Skin Tiling", 2.0),
-        ("Material AO Power", 1.25),
-        ("Fake AO Strength", 0.36),
-        ("Fake AO Saturation", 1.12),
-        ("Fuzz Opacity", 0.08),
-        ("Fuzz Body Hands Main", 0.26),
+        ("Micro Skin Normal Strength", 0.45),
+        ("Micro Skin Tiling", 2.8),
+        ("Material AO Power", 0.85),
+        ("Fake AO Strength", 0.22),
+        ("Fake AO Saturation", 1.05),
+        ("Fuzz Opacity", 0.06),
+        ("Fuzz Body Hands Main", 0.22),
         ("Fuzz Body Hands Palm", 0.0),
         ("Fuzz Body Hands Nails", 0.0),
         ("Roughness Body Hands Main", 0.48),
-        ("Roughness Body Arms Main", 0.54),
+        ("Roughness Body Arms Main", 0.52),
         ("Roughness Body Hands Palm", 0.46),
         ("Roughness Body Hands Nails", 0.12),
-        ("Roughness Concavity Multiply", 1.24),
-        ("Roughness Convexity Multiply", 0.78),
-        ("Specular Body Hands Main", 0.52),
+        ("Roughness Concavity Multiply", 1.08),
+        ("Roughness Convexity Multiply", 0.90),
+        ("Specular Body Hands Main", 0.50),
         ("Specular Body Hands Nails", 0.98),
-        ("Scatter Distance Global Multiply", 1.05),
-        ("Scatter Distance Body Hands Main", 1.18),
+        ("Scatter Distance Global Multiply", 1.15),
+        ("Scatter Distance Body Hands Main", 1.30),
         ("Roughness UI Multiply", 1.0),
         ("HideMaskMaxCullValue", 0.1),
         ("HideMaskMinKeepValue", 0.9),
@@ -948,9 +948,9 @@ def _main_unreal() -> None:
     add_rect(
         "RimLight", (35.0, -150.0, 98.0), (0.0, -54.0, 24.0), 2.40, (255, 232, 196), 95.0, 95.0
     )
-    # Raking grazing hand light carving knuckles, dorsal extensor tendons, and bony contours!
+    # Soft beauty softbox modeling youthful knuckles & tendons without harsh wrinkle shadows!
     add_rect(
-        "HandsLight", (-72.0, -16.0, 26.0), (0.0, -4.0, 1.0), 0.58, (255, 240, 220), 62.0, 36.0
+        "HandsLight", (-65.0, -22.0, 34.0), (0.0, -4.0, 1.0), 0.52, (255, 242, 226), 85.0, 50.0
     )
 
     ppv = eas.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0.0, 0.0, 30.0))
@@ -993,7 +993,7 @@ def _main_unreal() -> None:
         cc.set_editor_property("focus_settings", fs)
         return c
 
-    cam_hero = add_cam("Cam_Hero", (-172.0, 32.0, 58.0), (0.0, -18.0, 17.5), 27.0, fstop=4.0)
+    cam_hero = add_cam("Cam_Hero", (-134.0, 2.0, 68.0), (2.0, -24.0, 17.5), 22.0, fstop=6.3)
     cam_hands = add_cam("Cam_HandsCloseup", (-34.0, -32.0, 24.0), (0.0, -2.5, 0.5), 44.0, fstop=2.8)
     cam_face = add_cam("Cam_RaccoonFace", (-28.0, 18.0, 42.0), (0.0, -56.0, 31.0), 36.0, fstop=2.5)
     cam_side = add_cam("Cam_SideKeys", (-108.0, -14.0, 18.0), (18.0, 4.0, 4.0), 38.0, fstop=3.2)
@@ -1042,17 +1042,8 @@ def _main_unreal() -> None:
         unreal.log(f"[Stage] Saved LevelSequence {spath} ({len(cam_segments)} camera cuts)")
         return seq
 
-    # 5-segment musical phrasing camera choreography across 26.7s (801 frames @ 30 fps)
-    make_sequence(
-        "LS_NickeyPiano",
-        [
-            (0, 180, cam_hero),
-            (180, 345, cam_hands),
-            (345, 465, cam_face),
-            (465, 615, cam_side),
-            (615, n_frames, cam_hero),
-        ],
-    )
+    # Single static recital camera framing raccoon, full piano keys, and both hands cleanly
+    make_sequence("LS_NickeyPiano", [(0, n_frames, cam_hero)])
     make_sequence("LS_PreviewHero", [(0, n_frames, cam_hero)])
     make_sequence("LS_PreviewHands", [(0, n_frames, cam_hands)])
     make_sequence("LS_PreviewFace", [(0, n_frames, cam_face)])
