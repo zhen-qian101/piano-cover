@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import traceback
 from pathlib import Path
 from typing import Any
@@ -292,15 +293,23 @@ def _main_unreal() -> None:
     # ------------------------------------------------------------------
     # 1. Load Core Assets & Import Skinned Outfit onto Exact Body Skeleton
     # ------------------------------------------------------------------
-    face_mesh = eal.load_asset(f"{TWIN_ROOT}/SKM_StudioTwin_Face")
+    preset_override = os.environ.get("TWIN_FACE_PRESET", "").strip()
+    if preset_override:
+        face_asset_path = f"{TWIN_ROOT}/Presets/SKM_Preset_{preset_override}_Face"
+    else:
+        face_asset_path = f"{TWIN_ROOT}/SKM_StudioTwin_Face"
+    face_mesh = eal.load_asset(face_asset_path)
     body_mesh = eal.load_asset(f"{TWIN_ROOT}/SKM_StudioTwin_Body")
     piano_mesh = eal.load_asset(PIANO_MESH_PATH)
     piano_anim = eal.load_asset(PIANO_ANIM_PATH)
     if not face_mesh or not body_mesh or not piano_mesh or not piano_anim:
         raise RuntimeError(
-            f"Missing base assets: face={face_mesh}, body={body_mesh}, "
+            f"Missing base assets: face={face_mesh} ({face_asset_path}), body={body_mesh}, "
             f"piano={piano_mesh}, piano_anim={piano_anim}"
         )
+    unreal.log(
+        f"[TwinStage] Using face_mesh={face_asset_path} (preset_override={preset_override!r})"
+    )
 
     body_skeleton = body_mesh.get_editor_property("skeleton")
     outfit_dst = f"{TWIN_ROOT}/SKM_StudioTwin_Outfit"
@@ -679,13 +688,75 @@ def _main_unreal() -> None:
             "/MetaHumanCharacter/Materials/MI_Eyelashes_HigherLODs"
         ),
     }
-    f_mats = list(face_mesh.get_editor_property("materials"))
-    for sm in f_mats:
-        sn = str(sm.get_editor_property("material_slot_name"))
-        if sn in face_slot_map and face_slot_map[sn] is not None:
-            sm.set_editor_property("material_interface", face_slot_map[sn])
-    face_mesh.set_editor_property("materials", f_mats)
-    eal.save_asset(face_mesh.get_path_name())
+    if preset_override:
+        p_tex_root = f"{TWIN_ROOT}/Presets/Textures_{preset_override}"
+        p_bc = unreal.load_asset(f"{p_tex_root}/T_{preset_override}_Basecolor")
+        p_nm = unreal.load_asset(f"{p_tex_root}/T_{preset_override}_Normal")
+        p_head_mic = create_or_replace_mic(f"MI_Preset_{preset_override}_Head", base_head_mat)
+        for pname, tex_obj in (
+            ("Basecolor", p_bc),
+            ("Normal", p_nm),
+            ("Micro Skin Details Normal", micro_nm),
+            ("Bent Normal", bent_nm),
+        ):
+            if tex_obj and pname in head_tex_p:
+                mel.set_material_instance_texture_parameter_value(p_head_mic, pname, tex_obj)
+        for sname, sval in (
+            ("Use Cavity", 0.0),
+            ("Use Animated Maps", 0.0),
+            ("Roughness UI Multiply", 1.0),
+            ("Use Texture Override", 0.0),
+            ("Micro Skin Normal Strength", 0.65),
+            ("Micro Skin Tiling", 2.8),
+            ("Material AO Power", 0.85),
+            ("Show Top Underwear", 0.0),
+        ):
+            if sname in head_scl_p:
+                mel.set_material_instance_scalar_parameter_value(p_head_mic, sname, sval)
+        if hasattr(mel, "set_material_instance_static_switch_parameter_value"):
+            for sw_name in (
+                "Use Normal Map",
+                "Use Micro Skin Details",
+                "Use Bent Normal",
+                "Use Material AO",
+                "Use Scatter Compensation",
+            ):
+                with contextlib.suppress(Exception):
+                    mel.set_material_instance_static_switch_parameter_value(
+                        p_head_mic, sw_name, True
+                    )
+        disable_underwear_params(p_head_mic, base_head_mat, f"MI_Preset_{preset_override}_Head")
+        mel.update_material_instance(p_head_mic)
+        eal.save_asset(p_head_mic.get_path_name())
+        p_slot_map = dict(face_slot_map)
+        for hk in (
+            "head_shader_shader",
+            "head_LOD1_shader_shader",
+            "head_LOD2_shader_shader",
+            "head_LOD3_shader_shader",
+            "head_LOD4_shader_shader",
+            "head_LOD57_shader_shader",
+        ):
+            p_slot_map[hk] = p_head_mic
+        f_mats = list(face_mesh.get_editor_property("materials"))
+        for sm in f_mats:
+            sn = str(sm.get_editor_property("material_slot_name"))
+            if sn in p_slot_map and p_slot_map[sn] is not None:
+                sm.set_editor_property("material_interface", p_slot_map[sn])
+        face_mesh.set_editor_property("materials", f_mats)
+        eal.save_asset(face_mesh.get_path_name())
+        unreal.log(
+            f"[TwinStage] Wired persistent preset head {preset_override} "
+            f"(bc={p_bc}, nm={p_nm}) onto {face_mesh.get_path_name()}"
+        )
+    else:
+        f_mats = list(face_mesh.get_editor_property("materials"))
+        for sm in f_mats:
+            sn = str(sm.get_editor_property("material_slot_name"))
+            if sn in face_slot_map and face_slot_map[sn] is not None:
+                sm.set_editor_property("material_interface", face_slot_map[sn])
+        face_mesh.set_editor_property("materials", f_mats)
+        eal.save_asset(face_mesh.get_path_name())
 
     b_mats = list(body_mesh.get_editor_property("materials"))
     for sm in b_mats:

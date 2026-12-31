@@ -228,7 +228,7 @@ def _main_blender() -> None:
         bpy.ops.object.mode_set(mode="EDIT")
         bpy.ops.mesh.select_all(action="SELECT")
         bpy.ops.object.vertex_group_smooth(
-            group_select_mode="ALL", factor=0.55, repeat=4, expand=0.0
+            group_select_mode="ALL", factor=0.60, repeat=8, expand=0.0
         )
         bpy.ops.object.mode_set(mode="OBJECT")
         to_body_frame(obj)
@@ -293,6 +293,7 @@ def _main_blender() -> None:
     # Classify raw CLO3D panels BEFORE decimation: hood vs left/right sleeves vs torso
     bm_h = bmesh.new()
     bm_h.from_mesh(hoodie_obj.data)
+    bm_h.normal_update()
     bm_h.verts.ensure_lookup_table()
     comps = _connected_components(bm_h)
 
@@ -361,7 +362,7 @@ def _main_blender() -> None:
     hood_hinge = Vector((0.0, 0.092, 0.662))
     rot_hood = Matrix.Rotation(math.radians(-148.0), 3, "X")
 
-    n_hood = n_sl_l = n_sl_r = n_torso = n_drop = 0
+    n_hood = n_sl_l = n_sl_r = n_torso = n_drop = n_inner = n_collar_trim = 0
     drop_verts: list[Any] = []
     for comp in comps:
         xs = [v.co.x for v in comp]
@@ -376,16 +377,49 @@ def _main_blender() -> None:
             drop_verts.extend(comp)
             continue
 
+        # Drop thin inner front-collar trim strips causing jagged front neckline lip
+        if len(comp) < 2500 and z_mn > 0.62 and y_mx < 0.02:
+            n_collar_trim += 1
+            drop_verts.extend(comp)
+            continue
+
         cx = sum(xs) / len(xs)
+        cy = sum(ys) / len(ys)
         cz = sum(zs) / len(zs)
         is_hood = z_mx > 0.745 and z_mn > 0.60
         is_sleeve_l = (cx > 0.175 and cz < 0.655 and x_mn > 0.125) or (cx > 0.20 and cz < 0.28)
         is_sleeve_r = (cx < -0.175 and cz < 0.655 and x_mx < -0.125) or (cx < -0.20 and cz < 0.28)
-        _ = y_mx
+
+        # Drop hidden inward-facing inner-lining duplicate shells on sleeves & main torso panels
+        if is_sleeve_l or is_sleeve_r:
+            if len(comp) > 3000:
+                sgn_s = 1.0 if is_sleeve_l else -1.0
+                # Sleeve centerline drifts x=0.182..0.256 as z=0.612..0.076
+                dots = []
+                for v in comp:
+                    t_s = max(0.0, min(1.0, (0.612 - v.co.z) / (0.612 - 0.076)))
+                    ax_x = (0.182 + (0.256 - 0.182) * t_s) * sgn_s
+                    ax_y = 0.020 + (-0.012 - 0.020) * t_s
+                    dots.append((v.co.x - ax_x) * v.normal.x + (v.co.y - ax_y) * v.normal.y)
+                if sum(dots) / len(dots) < 0.0:
+                    n_inner += 1
+                    drop_verts.extend(comp)
+                    continue
+        elif not is_hood and len(comp) > 5000:
+            dots = [v.co.x * v.normal.x + (v.co.y - cy * 0.2) * v.normal.y for v in comp]
+            if sum(dots) / len(dots) < 0.0:
+                n_inner += 1
+                drop_verts.extend(comp)
+                continue
 
         if is_hood:
             n_hood += 1
             for v in comp:
+                # Gently tuck front collar opening down & inward so neckline reads clean
+                if v.co.y < 0.02 and v.co.z < 0.72:
+                    t_c = _smoothstep(0.02, -0.07, v.co.y) * _smoothstep(0.72, 0.65, v.co.z)
+                    v.co.z -= 0.010 * t_c
+                    v.co.y += 0.006 * t_c
                 # Keep collar seam pinned cleanly; fold upper hood flat down against upper back
                 wf = _smoothstep(0.665, 0.745, v.co.z)
                 rel = v.co - hood_hinge
@@ -425,7 +459,8 @@ def _main_blender() -> None:
     hoodie_obj.data.update()
     print(
         f"[TwinOutfit] Hoodie panels: hood={n_hood}, sleeve_l={n_sl_l}, "
-        f"sleeve_r={n_sl_r}, torso={n_torso}, dropped_scraps={n_drop}"
+        f"sleeve_r={n_sl_r}, torso={n_torso}, dropped_scraps={n_drop}, "
+        f"dropped_inner={n_inner}, dropped_collar_trim={n_collar_trim}"
     )
 
     # Keep higher decimation ratio (0.24) so folded wrist cuffs & collar stay crisp and round
