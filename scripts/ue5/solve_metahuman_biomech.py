@@ -285,10 +285,17 @@ def _solve_3seg_finger(
     is_thumb: bool,
     side_sign: float,
     pressing: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, bool]:
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[np.ndarray, np.ndarray, np.ndarray],
+    float,
+    bool,
+]:
     """Closed-form physiological 3-phalanx finger solver (zero backward bends!).
 
-    Returns (pip, dip, tip, tip_err_cm, back_bend_viol).
+    Returns (pip, dip, tip, seg_ups, tip_err_cm, back_bend_viol).
     """
     rel = target_tip - mcp
     # Local finger coordinates: u_fwd along fingers (+Y), u_lat (+X bass->treble), u_up (+Z dorsal)
@@ -364,13 +371,39 @@ def _solve_3seg_finger(
                     improved = True
 
     r1, d1, r2, d2, r3, d3 = fk_2d(best_q1, best_q2)
+    q3 = float(np.clip(best_q2 * q3_ratio, math.radians(6.0), math.radians(58.0)))
+    a1 = best_q1
+    a2 = best_q1 + best_q2
+    a3 = best_q1 + best_q2 + q3
+    # Analytical flexion-plane dorsal normals: exact unit orthogonal to t_k for all a_k in [0, 180 deg]
+    # a_k=0 -> -down_n (+palm_up); a_k=90 deg -> +dir_h (outward/forward); never flips past 90 deg!
+    if is_thumb:
+        # Radial-outward axis perpendicular to (dir_h, down_n):
+        # LH (side_sign=+1) -> -X (treble); RH (side_sign=-1) -> +X (bass).
+        radial_axis = _norm(np.cross(dir_h, down_n) * side_sign)
+        thumb_roll = math.radians(38.0)
+        c_roll, s_roll = math.cos(thumb_roll), math.sin(thumb_roll)
+        u1 = _norm(
+            _norm(dir_h * math.sin(a1) - down_n * math.cos(a1)) * c_roll + radial_axis * s_roll
+        )
+        u2 = _norm(
+            _norm(dir_h * math.sin(a2) - down_n * math.cos(a2)) * c_roll + radial_axis * s_roll
+        )
+        u3 = _norm(
+            _norm(dir_h * math.sin(a3) - down_n * math.cos(a3)) * c_roll + radial_axis * s_roll
+        )
+    else:
+        u1 = _norm(dir_h * math.sin(a1) - down_n * math.cos(a1))
+        u2 = _norm(dir_h * math.sin(a2) - down_n * math.cos(a2))
+        u3 = _norm(dir_h * math.sin(a3) - down_n * math.cos(a3))
+    seg_ups: tuple[np.ndarray, np.ndarray, np.ndarray] = (u1, u2, u3)
     pip = mcp + dir_h * r1 + down_n * d1
     dip = mcp + dir_h * r2 + down_n * d2
     tip = mcp + dir_h * r3 + down_n * d3
     err_cm = float(np.linalg.norm(tip - target_tip))
     back_bend = (best_q1 < -1e-4) or (best_q2 < -1e-4)
-    del up_proj, side_sign
-    return pip, dip, tip, err_cm, back_bend
+    del up_proj
+    return pip, dip, tip, seg_ups, err_cm, back_bend
 
 
 def _q_round(q: np.ndarray) -> list[float]:
@@ -547,6 +580,8 @@ def solve_all() -> dict[str, Any]:
         "pinky_02_r",
         "pinky_03_r",
     ]
+    ear_l_bone = "ear_l1" if "ear_l1" in rc_bones else "ear_l"
+    ear_r_bone = "ear_r1" if "ear_r1" in rc_bones else "ear_r"
     rc_track_bones = [
         "pelvis",
         "spine_lower",
@@ -554,8 +589,8 @@ def solve_all() -> dict[str, Any]:
         "chest",
         "neck",
         "head",
-        "ear_l1",
-        "ear_r1",
+        ear_l_bone,
+        ear_r_bone,
         "eyelid_l1",
         "eyelid_r1",
         "clavicle_l",
@@ -581,6 +616,8 @@ def solve_all() -> dict[str, Any]:
     pressing_errs_mm: list[float] = []
     back_bends = 0
     finger_crossings = 0
+    nail_flips = 0
+    max_phalanx_twist_deg = 0.0
     elbow_flex_samples: list[float] = []
     wrist_cuff_errs_mm: list[float] = []
 
@@ -739,7 +776,7 @@ def solve_all() -> dict[str, Any]:
                 for fi in active_idxs:
                     pref = fnames[fi]
                     mcp_w = w_pos + mcp_offsets_w[fi]
-                    _pip, _dip, tip_w, _e, _bb = _solve_3seg_finger(
+                    _pip, _dip, tip_w, _seg_ups, _e, _bb = _solve_3seg_finger(
                         mcp_w,
                         target_tips[fi],
                         palm_fwd_w,
@@ -917,7 +954,7 @@ def solve_all() -> dict[str, Any]:
             for fi in range(5):
                 pref = fnames[fi]
                 mcp_w = w_pos + mcp_offsets_w[fi]
-                pip_w, dip_w, tip_w, err_cm, bb = _solve_3seg_finger(
+                pip_w, dip_w, tip_w, seg_ups, err_cm, bb = _solve_3seg_finger(
                     mcp_w,
                     target_tips[fi],
                     palm_fwd_w,
@@ -939,27 +976,37 @@ def solve_all() -> dict[str, Any]:
                 par_name = mh_bones[f"{pref}_01_{s}"]["parent"]
                 q_par_w = mh_world_q_frame.get(par_name, q_hand_w)
                 # Compute world rotations for 01, 02, 03 aligning exact MetaHuman bone axes
-                # (sm*X = distal length, sm*Y = dorsal nail normal) -> (t_dir, finger_target_up)!
-                seg_dirs = [
-                    (f"{pref}_01_{s}", _norm(pip_w - mcp_w)),
-                    (f"{pref}_02_{s}", _norm(dip_w - pip_w)),
-                    (f"{pref}_03_{s}", _norm(tip_w - dip_w)),
+                # (sm*X = distal length, sm*Y = dorsal nail normal) -> (t_dir, seg_up)!
+                seg_specs = [
+                    (f"{pref}_01_{s}", _norm(pip_w - mcp_w), seg_ups[0]),
+                    (f"{pref}_02_{s}", _norm(dip_w - pip_w), seg_ups[1]),
+                    (f"{pref}_03_{s}", _norm(tip_w - dip_w), seg_ups[2]),
                 ]
                 s_mult = 1.0 if s == "l" else -1.0
-                if pref == "thumb":
-                    # Natural pianist thumb: radial-dorsal (~38 deg outward) so outer pad strikes key
-                    finger_target_up = _norm(palm_up_w * 0.78 - side_sgn * palm_right_w * 0.62)
-                else:
-                    # Index, middle, ring, pinky: fingernails squarely centered on top dorsal side!
-                    finger_target_up = palm_up_w
                 prev_q = q_par_w
-                for bn, t_dir in seg_dirs:
+                prev_t_dir: np.ndarray | None = None
+                prev_actual_up: np.ndarray | None = None
+                for bn, t_dir, seg_up in seg_specs:
                     rest_dir = _qrot(mh_comp_q[bn], np.array([s_mult, 0.0, 0.0], dtype=np.float64))
                     rest_up = _qrot(mh_comp_q[bn], np.array([0.0, s_mult, 0.0], dtype=np.float64))
-                    d_q = _align_bone_q(rest_dir, rest_up, t_dir, finger_target_up)
+                    d_q = _align_bone_q(rest_dir, rest_up, t_dir, seg_up)
                     q_w = _qnorm(_qmul(d_q, mh_comp_q[bn]))
                     mh_world_q_frame[bn] = q_w
                     mh_rot_tracks[bn].append(_q_round(_qmul(_qconj(prev_q), q_w)))
+                    # Verify solved dorsal nail normal matches analytical flexion-plane dorsal normal & zero axial twist
+                    actual_up = _norm(_qrot(q_w, np.array([0.0, s_mult, 0.0], dtype=np.float64)))
+                    if float(np.dot(actual_up, seg_up)) < 0.99:
+                        nail_flips += 1
+                    if prev_t_dir is not None and prev_actual_up is not None:
+                        q_swing = _qfrom_two_vecs(prev_t_dir, t_dir)
+                        trans_up = _norm(_qrot(q_swing, prev_actual_up))
+                        tw_deg = math.degrees(
+                            math.acos(float(np.clip(np.dot(trans_up, actual_up), -1.0, 1.0)))
+                        )
+                        if tw_deg > max_phalanx_twist_deg:
+                            max_phalanx_twist_deg = tw_deg
+                    prev_t_dir = t_dir
+                    prev_actual_up = actual_up
                     prev_q = q_w
 
             # Verify strict bass(+X)->treble(-X) non-crossing ordering!
@@ -990,7 +1037,7 @@ def solve_all() -> dict[str, Any]:
         rc_rot_tracks["head"].append(_q_round(_qmul(_qconj(q_neck_w), q_head_w)))
 
         ear_sw = math.sin(t_sec * 2.2) * 0.045 + float(fr["energy"]) * 0.04
-        for s_eb, sgn in (("ear_l1", 1.0), ("ear_r1", -1.0)):
+        for s_eb, sgn in ((ear_l_bone, 1.0), (ear_r_bone, -1.0)):
             qe_w = _qmul(
                 _qfrom_axis_angle(np.array([0.0, 1.0, 0.0]), sgn * ear_sw),
                 _qmul(q_head_d, _qmul(q_yaw180, rc_comp_q_raw[s_eb])),
@@ -1050,6 +1097,8 @@ def solve_all() -> dict[str, Any]:
         "maxTipErrMm": round(max_tip_mm, 3),
         "backBends": back_bends,
         "fingerCrossings": finger_crossings,
+        "nailFlips": nail_flips,
+        "maxPhalanxTwistDeg": round(max_phalanx_twist_deg, 3),
         "elbowFlexMinDeg": round(elbow_min, 2),
         "elbowFlexMaxDeg": round(elbow_max, 2),
         "wristToCuffMaxErrMm": round(cuff_max_mm, 3),
@@ -1075,7 +1124,7 @@ def solve_all() -> dict[str, Any]:
     print(f"[SolveBiomech] Wrote {OUT_PATH} ({OUT_PATH.stat().st_size} bytes)")
 
     # Print hard invariant diagnostics (warn or assert!)
-    if back_bends > 0 or finger_crossings > 0:
+    if back_bends > 0 or finger_crossings > 0 or nail_flips > 0:
         raise RuntimeError(f"Hard anatomical invariant violated: {summary}")
     return summary
 
