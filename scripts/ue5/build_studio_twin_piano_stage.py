@@ -934,6 +934,49 @@ def _main_unreal() -> None:
         shade.static_mesh_component.set_material(0, m_lamp_shade)
 
     # Dusty-teal wax-crayon grand piano (`Yaw=180`)
+    # Override ONLY the component-level `M_CrayonOutline` slot on PianoRecitalTwinMap
+    # so Path Tracer rays bypass the inverted-hull black shell without mutating SKM_CrayonPiano
+    # or PianoRecitalMap (raccoon stage).
+    use_hide_outline = os.environ.get("TWIN_HIDE_PIANO_OUTLINE", "0").strip() == "1"
+    if use_hide_outline:
+        m_outline_override = unreal.load_asset("/MetaHumanCharacter/Materials/M_Hide")
+        unreal.log("[TwinStage] TWIN_HIDE_PIANO_OUTLINE=1 -> using M_Hide for M_CrayonOutline")
+    else:
+        outline_full = f"{MAT_DIR}/M_TwinCrayonOutline_PT"
+        if eal.does_asset_exist(outline_full):
+            eal.delete_asset(outline_full)
+        m_outline_override = at.create_asset(
+            "M_TwinCrayonOutline_PT", MAT_DIR, unreal.Material, unreal.MaterialFactoryNew()
+        )
+        m_outline_override.set_editor_property(
+            "shading_model", unreal.MaterialShadingModel.MSM_UNLIT
+        )
+        m_outline_override.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MASKED)
+        m_outline_override.set_editor_property("two_sided", False)
+        m_outline_override.set_editor_property("used_with_skeletal_mesh", True)
+        ol_col = mel.create_material_expression(
+            m_outline_override, unreal.MaterialExpressionConstant3Vector, -360, -80
+        )
+        ol_col.constant = unreal.LinearColor(0.048, 0.042, 0.046, 1.0)
+        mel.connect_material_property(ol_col, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+        ol_sw = mel.create_material_expression(
+            m_outline_override, unreal.MaterialExpressionPathTracingQualitySwitch, -220, 120
+        )
+        ol_one = mel.create_material_expression(
+            m_outline_override, unreal.MaterialExpressionConstant, -420, 80
+        )
+        ol_one.r = 1.0
+        ol_zero = mel.create_material_expression(
+            m_outline_override, unreal.MaterialExpressionConstant, -420, 160
+        )
+        ol_zero.r = 0.0
+        mel.connect_material_expressions(ol_one, "", ol_sw, "Normal")
+        mel.connect_material_expressions(ol_zero, "", ol_sw, "PathTraced")
+        mel.connect_material_property(ol_sw, "", unreal.MaterialProperty.MP_OPACITY_MASK)
+        mel.recompile_material(m_outline_override)
+        eal.save_asset(outline_full)
+        unreal.log(f"[TwinStage] Compiled {outline_full} (RT opacity mask = 0.0)")
+
     piano_act = eas.spawn_actor_from_class(unreal.SkeletalMeshActor, unreal.Vector(0.0, 0.0, 0.0))
     piano_act.set_actor_label("CrayonPiano")
     piano_act.set_actor_rotation(unreal.Rotator(pitch=0.0, yaw=180.0, roll=0.0), False)
@@ -942,6 +985,16 @@ def _main_unreal() -> None:
     piano_comp.set_animation_mode(unreal.AnimationMode.ANIMATION_SINGLE_NODE)
     piano_comp.override_animation_data(piano_anim, True, False, 0.0, 1.0)
     piano_comp.set_forced_lod(1)
+    p_snames = [str(s) for s in piano_comp.get_material_slot_names()]
+    ol_overridden = []
+    for p_idx, p_sn in enumerate(p_snames):
+        if p_sn == "M_CrayonOutline" and m_outline_override is not None:
+            piano_comp.set_material(p_idx, m_outline_override)
+            ol_overridden.append(p_idx)
+    unreal.log(
+        f"[TwinStage] CrayonPiano component M_CrayonOutline override slots={ol_overridden} "
+        f"-> {m_outline_override.get_path_name() if m_outline_override else None}"
+    )
 
     # Studio Twin Body (driven by AS_StudioTwinBody!)
     body_act = eas.spawn_actor_from_class(unreal.SkeletalMeshActor, unreal.Vector(0.0, 0.0, 0.0))
@@ -1298,7 +1351,8 @@ def _main_unreal() -> None:
         cc.set_editor_property("focus_settings", fs)
         return c
 
-    cam_hero = add_cam("Cam_TwinHero", (-232.0, 20.0, 56.0), (4.0, -24.0, 7.0), 21.0, 5.6)
+    # Elevated treble-side 3/4 fingering-showcase camera & wider hands closeup
+    cam_hero = add_cam("Cam_TwinHero", (-134.0, -48.0, 92.0), (4.0, -14.0, 22.0), 18.5, 7.1)
     cam_f34 = add_cam(
         "Cam_TwinFace34",
         (hx - 64.0, hy + 49.0, hz + 6.0),
@@ -1313,7 +1367,7 @@ def _main_unreal() -> None:
         20.0,
         2.8,
     )
-    cam_hands = add_cam("Cam_TwinHands", (-46.0, -24.0, 32.0), (0.0, -4.0, 3.0), 24.0, 3.5)
+    cam_hands = add_cam("Cam_TwinHands", (-74.0, -44.0, 58.0), (4.0, -3.0, 2.0), 20.0, 5.6)
 
     les.save_current_level()
     unreal.log(f"[TwinStage] Saved {MAP_PATH}")

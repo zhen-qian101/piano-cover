@@ -7,6 +7,8 @@ Environment variables:
   UE_RENDER_RES    e.g. `1280x720` (default) or `1920x1080`
   UE_SPATIAL_AA    spatial sample count (default `4` for deferred, `32` for pathtracer)
   UE_PREVIEW_DIR   output directory for preview stills
+  UE_PREVIEW_JOBS  optional comma-separated job names (e.g. `twin_hero_0075`) or `all`
+  UE_PT_HAIR_MODE  Path Tracer hair mode: `cards` (default, leak-free) or `strands`
   UE_FRAMES_DIR    output directory for full frame sequence
   UE_START_FRAME   optional start frame for `full` (default `0`)
   UE_END_FRAME     optional exclusive end frame for `full` (default `801`)
@@ -101,7 +103,7 @@ def _configure_pass(cfg: object, pass_mode: str, sp_aa: int) -> None:
     aa.override_anti_aliasing = sp_aa > 1 or pass_mode == "pathtracer"
     if aa.override_anti_aliasing:
         aa.anti_aliasing_method = unreal.AntiAliasingMethod.AAM_NONE
-    aa.engine_warm_up_count = 16
+    aa.engine_warm_up_count = 4 if pass_mode == "pathtracer" else 16
 
     if pass_mode == "pathtracer":
         pt_cls = getattr(unreal, "MoviePipelineDeferredPass_PathTracer", None)
@@ -113,6 +115,23 @@ def _configure_pass(cfg: object, pass_mode: str, sp_aa: int) -> None:
         cvar.add_or_update_console_variable("r.PathTracing.Denoiser", 1.0)
         cvar.add_or_update_console_variable("r.PathTracing.MaxBounces", 8.0)
         cvar.add_or_update_console_variable("r.PathTracing.EnableReferenceAtmosphere", 0.0)
+        cvar.add_or_update_console_variable("r.Vulkan.NumFramesToWaitForResourceDelete", 1.0)
+        pt_hair_mode = os.environ.get("UE_PT_HAIR_MODE", "cards").strip().lower()
+        if pt_hair_mode == "cards":
+            cvar.add_or_update_console_variable("r.HairStrands.Strands", 0.0)
+            cvar.add_or_update_console_variable("r.HairStrands.Cards", 1.0)
+        elif pt_hair_mode == "strands":
+            cvar.add_or_update_console_variable("r.HairStrands.Strands", 1.0)
+            cvar.add_or_update_console_variable("r.HairStrands.RaytracingProceduralSplits", 1.0)
+            cvar.add_or_update_console_variable("r.HairStrands.RaytracingRadiusScale", 2.5)
+            cvar.add_or_update_console_variable(
+                "r.HairStrands.Strands.Raytracing.ForceRebuildBVH", 0.0
+            )
+            cvar.add_or_update_console_variable(
+                "r.HairStrands.PathTracing.InvalidationThreshold", -1.0
+            )
+        else:
+            raise ValueError(f"Unknown UE_PT_HAIR_MODE={pt_hair_mode!r}")
     else:
         rp = cfg.find_or_add_setting_by_class(unreal.MoviePipelineDeferredPassBase)
         rp.disable_multisample_effects = True
@@ -148,10 +167,19 @@ def _main_unreal() -> None:
             ("LS_TwinPreviewFaceFront", "twin_facefront", [75]),
             ("LS_TwinPreviewHands", "twin_hands", [75]),
         ]
+        jobs_filter_raw = os.environ.get("UE_PREVIEW_JOBS", "all").strip().lower()
+        jobs_filter = (
+            None
+            if not jobs_filter_raw or jobs_filter_raw == "all"
+            else {j.strip() for j in jobs_filter_raw.split(",") if j.strip()}
+        )
         for seq_name, tag, frame_list in jobs_spec:
             for fr in frame_list:
+                jname = f"{tag}_{fr:04d}"
+                if jobs_filter is not None and jname.lower() not in jobs_filter:
+                    continue
                 job = _NEW_QUEUE.allocate_new_job(unreal.MoviePipelineExecutorJob)
-                job.job_name = f"{tag}_{fr:04d}"
+                job.job_name = jname
                 job.map = unreal.SoftObjectPath(map_path)
                 job.sequence = unreal.SoftObjectPath(f"/Game/Sequencer/{seq_name}.{seq_name}")
                 cfg = job.get_configuration()

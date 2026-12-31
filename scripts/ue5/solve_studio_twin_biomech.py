@@ -58,6 +58,284 @@ TWIN_DIR = _SCRIPT_DIR.parent.parent / "outputs/stage3_ue5/studio_twin"
 TWIN_SKEL_PATH = TWIN_DIR / "studio_twin_body_skeleton.json"
 OUT_PATH = TWIN_DIR / "ue5_twin_motion_solved.json"
 
+SMOOTH_METRIC_BONES: tuple[str, ...] = (
+    "upperarm_r",
+    "lowerarm_l",
+    "lowerarm_r",
+    "hand_r",
+    "index_01_l",
+    "index_02_l",
+    "index_01_r",
+    "pinky_01_r",
+)
+
+POST_SMOOTH_BONES: frozenset[str] = frozenset(
+    {
+        "pelvis",
+        "spine_01",
+        "spine_02",
+        "spine_03",
+        "spine_04",
+        "spine_05",
+        "neck_01",
+        "neck_02",
+        "head",
+        "thigh_l",
+        "calf_l",
+        "foot_l",
+        "ball_l",
+        "thigh_r",
+        "calf_r",
+        "foot_r",
+        "ball_r",
+    }
+)
+
+
+def _smooth_1d(arr: np.ndarray, sigma: float) -> np.ndarray:
+    """Zero-phase reflect-padded 1D Gaussian filter along axis 0."""
+    data = np.asarray(arr, dtype=np.float64)
+    if sigma <= 1e-4 or data.shape[0] < 3:
+        return data.copy()
+    n = data.shape[0]
+    radius = max(1, int(math.ceil(3.0 * sigma)))
+    xs = np.arange(-radius, radius + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (xs / sigma) ** 2)
+    kernel /= kernel.sum()
+    pad_mode = "reflect" if radius < n else "edge"
+    pad_width = [(radius, radius)] + [(0, 0)] * (data.ndim - 1)
+    padded = np.pad(data, pad_width, mode=pad_mode)
+    out = np.zeros_like(data, dtype=np.float64)
+    for k_i, w in enumerate(kernel):
+        out += w * padded[k_i : k_i + n]
+    return out
+
+
+def _enforce_quat_continuity(q_seq: list[np.ndarray]) -> list[np.ndarray]:
+    """Ensure consecutive quaternions lie on the same hemisphere."""
+    if not q_seq:
+        return []
+    out: list[np.ndarray] = [_qnorm(np.asarray(q_seq[0], dtype=np.float64))]
+    for q_raw in q_seq[1:]:
+        q = _qnorm(np.asarray(q_raw, dtype=np.float64))
+        if float(np.dot(q, out[-1])) < 0.0:
+            q = -q
+        out.append(q)
+    return out
+
+
+def _smooth_quat_track(q_seq: list[np.ndarray], sigma: float) -> list[np.ndarray]:
+    """Hemisphere-aligned Gaussian quaternion smoothing with re-normalization."""
+    cont = _enforce_quat_continuity(q_seq)
+    if len(cont) < 3 or sigma <= 1e-4:
+        return cont
+    arr = np.stack(cont, axis=0)
+    smoothed = _smooth_1d(arr, sigma)
+    return _enforce_quat_continuity([_qnorm(smoothed[i]) for i in range(len(cont))])
+
+
+def _build_d2td2(n: int) -> np.ndarray:
+    """Build second-difference smoothness penalty matrix D2^T @ D2 for n frames."""
+    d2 = np.zeros((max(0, n - 2), n), dtype=np.float64)
+    if n >= 3:
+        idx = np.arange(n - 2)
+        d2[idx, idx] = 1.0
+        d2[idx, idx + 1] = -2.0
+        d2[idx, idx + 2] = 1.0
+    return d2.T @ d2
+
+
+def _spline_smooth(y: np.ndarray, weights: np.ndarray, lam: float, d2td2: np.ndarray) -> np.ndarray:
+    """Solve C2 weighted cubic smoothing spline: (diag(w) + lam * D2^T D2) X = diag(w) Y."""
+    data = np.asarray(y, dtype=np.float64)
+    n = data.shape[0]
+    if n < 3 or lam <= 1e-9:
+        return data.copy()
+    w = np.asarray(weights, dtype=np.float64)
+    a = lam * d2td2.copy()
+    a[np.arange(n), np.arange(n)] += w
+    rhs = (w[:, None] * data) if data.ndim == 2 else (w * data)
+    return np.linalg.solve(a, rhs)
+
+
+def _solve_finger_angles_continuous(
+    mcp: np.ndarray,
+    target_tip: np.ndarray,
+    palm_fwd: np.ndarray,
+    palm_right: np.ndarray,
+    palm_up: np.ndarray,
+    l1: float,
+    l2: float,
+    l3: float,
+    is_thumb: bool,
+    press_w: float,
+    prev_q: tuple[float, float] | None,
+) -> tuple[float, float, float]:
+    """Solve continuous, temporally damped physiological finger angles (abd, q1, q2)."""
+    rel = target_tip - mcp
+    fwd_proj = float(np.dot(rel, palm_fwd))
+    lat_proj = float(np.dot(rel, palm_right))
+    max_abd = math.radians(48.0 if is_thumb else 14.0)
+    raw_abd = math.atan2(lat_proj, max(1.0, fwd_proj if not is_thumb else max(0.5, fwd_proj)))
+    abd = float(np.clip(raw_abd, -max_abd, max_abd))
+
+    if is_thumb:
+        dir_h = _norm(palm_fwd * math.cos(abd) + palm_right * math.sin(abd) - palm_up * 0.14)
+    else:
+        dir_h = _norm(palm_fwd * math.cos(abd) + palm_right * math.sin(abd))
+    down_n = _norm(-palm_up - dir_h * float(np.dot(-palm_up, dir_h)))
+    r_t = float(np.dot(rel, dir_h))
+    d_t = float(np.dot(rel, down_n))
+
+    q1_lo = math.radians(4.0 if is_thumb else 6.0)
+    q1_hi = math.radians(52.0 if is_thumb else 78.0)
+    q2_lo = math.radians(8.0 if is_thumb else 14.0)
+    q2_hi = math.radians(52.0 if is_thumb else 92.0)
+    q3_ratio = 0.55 if is_thumb else 0.58
+    q3_lo = math.radians(6.0)
+    q3_hi = math.radians(58.0)
+
+    arch_w = 0.08 * (1.0 - 0.90 * press_w)
+    prev_w = (0.005 + 0.06 * (1.0 - press_w)) if prev_q is not None else 0.0
+    pq1, pq2 = prev_q if prev_q is not None else (0.38, 0.55)
+
+    def eval_cost(q1: float, q2: float) -> float:
+        q3 = min(q3_hi, max(q3_lo, q2 * q3_ratio))
+        a1 = q1
+        a2 = q1 + q2
+        a3 = q1 + q2 + q3
+        r3 = l1 * math.cos(a1) + l2 * math.cos(a2) + l3 * math.cos(a3)
+        d3 = l1 * math.sin(a1) + l2 * math.sin(a2) + l3 * math.sin(a3)
+        return (
+            (r3 - r_t) ** 2
+            + (d3 - d_t) ** 2
+            + arch_w * (q2 - 0.58) ** 2
+            + prev_w * ((q1 - pq1) ** 2 + (q2 - pq2) ** 2)
+        )
+
+    best_q1, best_q2, best_err = pq1, pq2, 1e9
+    for q1 in np.linspace(q1_lo, q1_hi, 10):
+        for q2 in np.linspace(q2_lo, q2_hi, 10):
+            err = eval_cost(float(q1), float(q2))
+            if err < best_err:
+                best_err = err
+                best_q1, best_q2 = float(q1), float(q2)
+
+    step1, step2 = (q1_hi - q1_lo) / 9.0, (q2_hi - q2_lo) / 9.0
+    for _ in range(7):
+        step1 *= 0.5
+        step2 *= 0.5
+        for _iter in range(4):
+            improved = False
+            for dq1, dq2 in ((step1, 0.0), (-step1, 0.0), (0.0, step2), (0.0, -step2)):
+                c1 = min(q1_hi, max(q1_lo, best_q1 + dq1))
+                c2 = min(q2_hi, max(q2_lo, best_q2 + dq2))
+                err = eval_cost(c1, c2)
+                if err < best_err - 1e-9:
+                    best_err = err
+                    best_q1, best_q2 = c1, c2
+                    improved = True
+            if not improved:
+                break
+    return abd, best_q1, best_q2
+
+
+def _fk_3seg_finger(
+    mcp: np.ndarray,
+    palm_fwd: np.ndarray,
+    palm_right: np.ndarray,
+    palm_up: np.ndarray,
+    l1: float,
+    l2: float,
+    l3: float,
+    is_thumb: bool,
+    side_sign: float,
+    abd: float,
+    q1: float,
+    q2: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Exact FK reconstruction matching `_solve_3seg_finger` dorsal normal conventions."""
+    if is_thumb:
+        dir_h = _norm(palm_fwd * math.cos(abd) + palm_right * math.sin(abd) - palm_up * 0.14)
+    else:
+        dir_h = _norm(palm_fwd * math.cos(abd) + palm_right * math.sin(abd))
+    down_n = _norm(-palm_up - dir_h * float(np.dot(-palm_up, dir_h)))
+
+    q3_ratio = 0.55 if is_thumb else 0.58
+    q3 = float(np.clip(q2 * q3_ratio, math.radians(6.0), math.radians(58.0)))
+    a1 = q1
+    a2 = q1 + q2
+    a3 = q1 + q2 + q3
+    r1, d1 = l1 * math.cos(a1), l1 * math.sin(a1)
+    r2, d2 = r1 + l2 * math.cos(a2), d1 + l2 * math.sin(a2)
+    r3, d3 = r2 + l3 * math.cos(a3), d2 + l3 * math.sin(a3)
+
+    if is_thumb:
+        radial_axis = _norm(np.cross(dir_h, down_n) * side_sign)
+        thumb_roll = math.radians(38.0)
+        c_roll, s_roll = math.cos(thumb_roll), math.sin(thumb_roll)
+        u1 = _norm(
+            _norm(dir_h * math.sin(a1) - down_n * math.cos(a1)) * c_roll + radial_axis * s_roll
+        )
+        u2 = _norm(
+            _norm(dir_h * math.sin(a2) - down_n * math.cos(a2)) * c_roll + radial_axis * s_roll
+        )
+        u3 = _norm(
+            _norm(dir_h * math.sin(a3) - down_n * math.cos(a3)) * c_roll + radial_axis * s_roll
+        )
+    else:
+        u1 = _norm(dir_h * math.sin(a1) - down_n * math.cos(a1))
+        u2 = _norm(dir_h * math.sin(a2) - down_n * math.cos(a2))
+        u3 = _norm(dir_h * math.sin(a3) - down_n * math.cos(a3))
+
+    pip = mcp + dir_h * r1 + down_n * d1
+    dip = mcp + dir_h * r2 + down_n * d2
+    tip = mcp + dir_h * r3 + down_n * d3
+    return pip, dip, tip, (u1, u2, u3)
+
+
+def _compute_track_smoothness(
+    rot_tracks_q: dict[str, list[np.ndarray]],
+    bones: tuple[str, ...],
+    finger_press_masks: dict[str, np.ndarray] | None = None,
+) -> dict[str, dict[str, float]]:
+    """Compute mean/max frame-to-frame angular step (deg/f), reversal %, and hover reversal %."""
+    stats: dict[str, dict[str, float]] = {}
+    for bn in bones:
+        seq = rot_tracks_q.get(bn)
+        if not seq or len(seq) < 3:
+            continue
+        angles: list[float] = []
+        rotvecs: list[np.ndarray] = []
+        for t in range(len(seq) - 1):
+            q_rel = _qnorm(_qmul(_qconj(seq[t]), seq[t + 1]))
+            if q_rel[3] < 0.0:
+                q_rel = -q_rel
+            v = q_rel[:3]
+            vn = float(np.linalg.norm(v))
+            ang_deg = math.degrees(2.0 * math.atan2(vn, float(np.clip(q_rel[3], -1.0, 1.0))))
+            angles.append(ang_deg)
+            rv = (v / vn) * ang_deg if vn > 1e-12 else np.zeros(3, dtype=np.float64)
+            rotvecs.append(rv)
+        rev_flags = np.array(
+            [float(np.dot(rotvecs[t], rotvecs[t + 1])) < -1e-4 for t in range(len(rotvecs) - 1)],
+            dtype=bool,
+        )
+        rev_pct = float(np.mean(rev_flags) * 100.0) if len(rev_flags) else 0.0
+        entry: dict[str, float] = {
+            "meanDegPerFrame": round(float(np.mean(angles)), 3),
+            "maxDegPerFrame": round(float(np.max(angles)), 3),
+            "reversalPct": round(rev_pct, 1),
+        }
+        if finger_press_masks and bn in finger_press_masks:
+            pm = finger_press_masks[bn]
+            hov = (~pm[:-2]) & (~pm[1:-1]) & (~pm[2:])
+            entry["hoverReversalPct"] = (
+                round(float(np.mean(rev_flags[hov]) * 100.0), 1) if np.any(hov) else 0.0
+            )
+        stats[bn] = entry
+    return stats
+
 
 def _solve_leg_ik_and_quats(
     side: str,
@@ -275,7 +553,7 @@ def solve_twin_all() -> dict[str, Any]:
         "pinky_02_r",
         "pinky_03_r",
     ]
-    rot_tracks: dict[str, list[list[float]]] = {b: [] for b in track_bones}
+    rot_tracks_q: dict[str, list[np.ndarray]] = {b: [] for b in track_bones}
     pelvis_loc: list[list[float]] = []
 
     pressing_errs_mm: list[float] = []
@@ -286,11 +564,305 @@ def solve_twin_all() -> dict[str, Any]:
     elbow_flex_samples: list[float] = []
     knee_flex_samples: list[float] = []
 
-    for f_idx, fr in enumerate(frames):
-        sway_x = float(np.clip(-fr["torsoX"] * WK_CM * 0.55, -9.5, 9.5))
-        lean_rad = float(np.clip(fr["torsoLean"] + 0.06, -0.10, 0.28))
-        yaw_rad = float(np.clip(-fr["torsoYaw"], -0.18, 0.18))
-        breath_z = float(fr["torsoBreathY"] * WK_CM)
+    # ------------------------------------------------------------------
+    # Pass 1: Pre-filter global & per-hand kinematics across all frames
+    # ------------------------------------------------------------------
+    torso_x_s = _smooth_1d(np.array([fr["torsoX"] for fr in frames], dtype=np.float64), 3.5)
+    torso_lean_s = _smooth_1d(np.array([fr["torsoLean"] for fr in frames], dtype=np.float64), 3.5)
+    torso_yaw_s = _smooth_1d(np.array([fr["torsoYaw"] for fr in frames], dtype=np.float64), 3.5)
+    torso_breath_s = _smooth_1d(
+        np.array([fr["torsoBreathY"] for fr in frames], dtype=np.float64), 3.5
+    )
+    head_yaw_s = _smooth_1d(np.array([fr["headYaw"] for fr in frames], dtype=np.float64), 4.0)
+    head_pitch_s = _smooth_1d(np.array([fr["headPitch"] for fr in frames], dtype=np.float64), 4.0)
+    head_tilt_s = _smooth_1d(np.array([fr["headTilt"] for fr in frames], dtype=np.float64), 4.0)
+    pedal_s = _smooth_1d(np.array([fr["sustainPedal"] for fr in frames], dtype=np.float64), 1.5)
+
+    # Pass 1 & 2: C2 weighted smoothing spline for tips, wrist, and continuous finger angles
+    d2td2 = _build_d2td2(n_frames)
+    hand_prep: dict[str, dict[str, Any]] = {}
+    finger_press_masks: dict[str, np.ndarray] = {}
+
+    for side, s in (("LH", "l"), ("RH", "r")):
+        fnames = FINGER_NAMES_BY_SIDE[side]
+        side_sgn = 1.0 if s == "l" else -1.0
+
+        palm_pitch_s = _smooth_1d(
+            np.array([fr["hands"][side]["palmPitch"] for fr in frames], dtype=np.float64), 3.5
+        )
+        palm_yaw_s = _smooth_1d(
+            np.array([fr["hands"][side]["palmYaw"] for fr in frames], dtype=np.float64), 3.5
+        )
+        palm_roll_s = _smooth_1d(
+            np.array([fr["hands"][side]["palmRoll"] for fr in frames], dtype=np.float64), 3.5
+        )
+        fore_roll_s = _smooth_1d(
+            np.array([fr["hands"][side]["forearmRoll"] for fr in frames], dtype=np.float64), 3.5
+        )
+        elbow_flare_s = _smooth_1d(
+            np.array(
+                [fr["hands"][side].get("elbowFlare", 0.25) for fr in frames], dtype=np.float64
+            ),
+            3.5,
+        )
+        palm_pos_raw = np.array(
+            [_three_to_ue(fr["hands"][side]["palmPos"]) for fr in frames], dtype=np.float64
+        )
+
+        pressing_flags_arr = np.zeros((n_frames, 5), dtype=bool)
+        raw_press = np.zeros((n_frames, 5), dtype=np.float64)
+        raw_tips = np.zeros((n_frames, 5, 3), dtype=np.float64)
+        key_y_bounds: list[list[tuple[float, float] | None]] = [[None] * 5 for _ in range(n_frames)]
+
+        for t, fr in enumerate(frames):
+            hdata = fr["hands"][side]
+            for fi in range(5):
+                fg = hdata["fingers"][fi]
+                pref = fnames[fi]
+                p_ue = _three_to_ue(fg["tip"])
+                if fg["pressing"] and fg["pitch"] is not None:
+                    pressing_flags_arr[t, fi] = True
+                    pd = float(np.clip(fg["pressDepth"], 0.0, 1.0))
+                    raw_press[t, fi] = pd
+                    kx, ky, kz, is_blk = key_map[int(fg["pitch"])]
+                    dip_rad = (0.088 if is_blk else 0.095) * pd
+                    lever = max(0.0, 3.1 * WK_CM - p_ue[1])
+                    dep_z = kz - lever * math.sin(dip_rad)
+                    pad_r = PAD_RADIUS_CM[pref] * (1.0 - 0.18 * float(fg.get("padSquash", 0.0)))
+                    raw_tips[t, fi] = np.array(
+                        [kx, float(np.clip(p_ue[1], ky - 5.5, ky + 4.5)), dep_z + pad_r],
+                        dtype=np.float64,
+                    )
+                    key_y_bounds[t][fi] = (ky - 5.5, ky + 4.5)
+                else:
+                    raw_tips[t, fi] = p_ue + np.array(
+                        [0.0, 0.0, PAD_RADIUS_CM[pref] * 0.6], dtype=np.float64
+                    )
+
+        for fi in range(5):
+            pref = fnames[fi]
+            for seg in ("01", "02", "03"):
+                finger_press_masks[f"{pref}_{seg}_{s}"] = pressing_flags_arr[:, fi]
+
+        env = np.clip(_smooth_1d(raw_press, sigma=1.2), 0.0, 1.0)
+        w_press = np.maximum(env, raw_press)
+
+        target_tips_arr = np.zeros_like(raw_tips)
+        for fi in range(5):
+            wt = np.where(pressing_flags_arr[:, fi], 40.0, 0.05)
+            target_tips_arr[:, fi, :] = _spline_smooth(raw_tips[:, fi, :], wt, lam=2.0, d2td2=d2td2)
+            p_mask = pressing_flags_arr[:, fi]
+            target_tips_arr[p_mask, fi, 0] = raw_tips[p_mask, fi, 0]
+            target_tips_arr[p_mask, fi, 2] = raw_tips[p_mask, fi, 2]
+            for t in range(n_frames):
+                if p_mask[t]:
+                    y_lo, y_hi = key_y_bounds[t][fi] or (-1e9, 1e9)
+                    target_tips_arr[t, fi, 1] = float(
+                        np.clip(target_tips_arr[t, fi, 1], y_lo, y_hi)
+                    )
+
+        # Enforce monotonic non-crossing spacing along X (+X=bass -> -X=treble)
+        # without ever pulling a pressing finger off its key center.
+        for t in range(n_frames):
+            for k in range(4):
+                min_x_next = target_tips_arr[t, k, 0] - 1.6
+                if target_tips_arr[t, k + 1, 0] > min_x_next:
+                    if not pressing_flags_arr[t, k + 1]:
+                        target_tips_arr[t, k + 1, 0] = min_x_next
+                    elif not pressing_flags_arr[t, k]:
+                        target_tips_arr[t, k, 0] = target_tips_arr[t, k + 1, 0] + 1.6
+            for k in range(3, -1, -1):
+                min_x_next = target_tips_arr[t, k, 0] - 1.6
+                if target_tips_arr[t, k + 1, 0] > min_x_next:
+                    if not pressing_flags_arr[t, k]:
+                        target_tips_arr[t, k, 0] = target_tips_arr[t, k + 1, 0] + 1.6
+                    elif not pressing_flags_arr[t, k + 1]:
+                        target_tips_arr[t, k + 1, 0] = min_x_next
+
+        r_b, f_b, u_b = mh_hand_rest_basis[s]
+        hand_basis_rest_T = np.column_stack([r_b, f_b, u_b]).T
+
+        palm_fwd_list: list[np.ndarray] = []
+        palm_right_list: list[np.ndarray] = []
+        palm_up_list: list[np.ndarray] = []
+        q_hand_w_list: list[np.ndarray] = []
+        mcp_offsets_list: list[list[np.ndarray]] = []
+        w_pos_raw = np.zeros((n_frames, 3), dtype=np.float64)
+
+        for t in range(n_frames):
+            palm_pitch = float(np.clip(palm_pitch_s[t], -0.25, 0.25))
+            palm_yaw = float(np.clip(-palm_yaw_s[t], -0.28, 0.28))
+            palm_roll = float(np.clip(-palm_roll_s[t], -0.28, 0.28))
+            fore_roll = float(np.clip(fore_roll_s[t], -0.45, 0.45))
+
+            q_hand_delta = _qmul(
+                _qfrom_axis_angle(np.array([0.0, 0.0, 1.0]), palm_yaw),
+                _qmul(
+                    _qfrom_axis_angle(np.array([1.0, 0.0, 0.0]), palm_pitch),
+                    _qfrom_axis_angle(np.array([0.0, 1.0, 0.0]), palm_roll + fore_roll * 0.25),
+                ),
+            )
+            palm_fwd_w = _norm(_qrot(q_hand_delta, np.array([0.0, 1.0, -0.06])))
+            palm_up_w = _norm(_qrot(q_hand_delta, np.array([0.0, 0.06, 1.0])))
+            palm_right_w = _norm(np.cross(palm_fwd_w, palm_up_w))
+            if palm_right_w[0] < 0.0:
+                palm_right_w = -palm_right_w
+            palm_up_w = _norm(np.cross(palm_right_w, palm_fwd_w))
+
+            q_hand_rest_align = _qfrom_mat(
+                np.column_stack([palm_right_w, palm_fwd_w, palm_up_w]) @ hand_basis_rest_T
+            )
+            q_hand_w = _qnorm(_qmul(q_hand_rest_align, mh_comp_q[f"hand_{s}"]))
+            mcp_offsets_w = [
+                _qrot(q_hand_rest_align, mh_mcp_in_hand[s][fnames[fi]]) for fi in range(5)
+            ]
+
+            w_pos = palm_pos_raw[t] + np.array([0.0, -7.8, 1.2], dtype=np.float64)
+            active_idxs = [fi for fi in range(5) if pressing_flags_arr[t, fi]] or [0, 1, 2, 3, 4]
+            for _it in range(4):
+                err_sum = np.zeros(3, dtype=np.float64)
+                for fi in active_idxs:
+                    pref = fnames[fi]
+                    mcp_w = w_pos + mcp_offsets_w[fi]
+                    _pip, _dip, tip_w, _su, _e, _bb = _solve_3seg_finger(
+                        mcp_w,
+                        target_tips_arr[t, fi],
+                        palm_fwd_w,
+                        palm_right_w,
+                        palm_up_w,
+                        mh_len[f"{pref}_01_{s}"],
+                        mh_len[f"{pref}_02_{s}"],
+                        mh_len[f"{pref}_03_{s}"],
+                        is_thumb=(pref == "thumb"),
+                        side_sign=side_sgn,
+                        pressing=bool(pressing_flags_arr[t, fi]),
+                    )
+                    err_sum += target_tips_arr[t, fi] - tip_w
+                w_pos += (err_sum / len(active_idxs)) * 0.85
+                w_pos[2] = float(np.clip(w_pos[2], 2.2, 11.5))
+
+            palm_fwd_list.append(palm_fwd_w)
+            palm_right_list.append(palm_right_w)
+            palm_up_list.append(palm_up_w)
+            q_hand_w_list.append(q_hand_w)
+            mcp_offsets_list.append(mcp_offsets_w)
+            w_pos_raw[t] = w_pos
+
+        ww = np.where(np.any(pressing_flags_arr, axis=1), 60.0, 0.06)
+        w_pos_smooth = _spline_smooth(w_pos_raw, ww, lam=4.5, d2td2=d2td2)
+        w_pos_smooth[:, 2] = np.clip(w_pos_smooth[:, 2], 2.2, 11.5)
+
+        ang_smooth_all = np.zeros((n_frames, 5, 3), dtype=np.float64)
+        for fi in range(5):
+            pref = fnames[fi]
+            is_th = pref == "thumb"
+            l1 = mh_len[f"{pref}_01_{s}"]
+            l2 = mh_len[f"{pref}_02_{s}"]
+            l3 = mh_len[f"{pref}_03_{s}"]
+            ang_raw = np.zeros((n_frames, 3), dtype=np.float64)
+            prev_q: tuple[float, float] | None = None
+            for t in range(n_frames):
+                abd, q1, q2 = _solve_finger_angles_continuous(
+                    w_pos_smooth[t] + mcp_offsets_list[t][fi],
+                    target_tips_arr[t, fi],
+                    palm_fwd_list[t],
+                    palm_right_list[t],
+                    palm_up_list[t],
+                    l1,
+                    l2,
+                    l3,
+                    is_th,
+                    float(w_press[t, fi]),
+                    prev_q,
+                )
+                ang_raw[t] = [abd, q1, q2]
+                prev_q = (q1, q2)
+
+            wf = np.where(pressing_flags_arr[:, fi], 60.0, 0.08)
+            ang_s = _spline_smooth(ang_raw, wf, lam=1.6, d2td2=d2td2)
+            max_abd = math.radians(48.0 if is_th else 14.0)
+            q1_lo = math.radians(4.0 if is_th else 6.0)
+            q1_hi = math.radians(52.0 if is_th else 78.0)
+            q2_lo = math.radians(8.0 if is_th else 14.0)
+            q2_hi = math.radians(52.0 if is_th else 92.0)
+            ang_s[:, 0] = np.clip(ang_s[:, 0], -max_abd, max_abd)
+            ang_s[:, 1] = np.clip(ang_s[:, 1], q1_lo, q1_hi)
+            ang_s[:, 2] = np.clip(ang_s[:, 2], q2_lo, q2_hi)
+            ang_smooth_all[:, fi, :] = ang_s
+
+        # Post-spline crossing guard: nudge ONLY non-pressing finger abduction outward if needed
+        # (+X=bass -> -X=treble, so tip_x[k+1] must remain < tip_x[k] - 0.15)
+        for t in range(n_frames):
+            for _pass in range(15):
+                tx: list[float] = []
+                for fi in range(5):
+                    pref = fnames[fi]
+                    is_th = pref == "thumb"
+                    _pip, _dip, tip_t, _su = _fk_3seg_finger(
+                        w_pos_smooth[t] + mcp_offsets_list[t][fi],
+                        palm_fwd_list[t],
+                        palm_right_list[t],
+                        palm_up_list[t],
+                        mh_len[f"{pref}_01_{s}"],
+                        mh_len[f"{pref}_02_{s}"],
+                        mh_len[f"{pref}_03_{s}"],
+                        is_th,
+                        side_sgn,
+                        float(ang_smooth_all[t, fi, 0]),
+                        float(ang_smooth_all[t, fi, 1]),
+                        float(ang_smooth_all[t, fi, 2]),
+                    )
+                    tx.append(float(tip_t[0]))
+                changed = False
+                for k in range(4):
+                    if tx[k + 1] >= tx[k] - 0.15:
+                        p_k = bool(pressing_flags_arr[t, k])
+                        p_n = bool(pressing_flags_arr[t, k + 1])
+                        max_k = math.radians(48.0 if fnames[k] == "thumb" else 14.0)
+                        max_n = math.radians(48.0 if fnames[k + 1] == "thumb" else 14.0)
+                        # palm_right points toward +X (bass): increasing abd moves +X, decreasing moves -X
+                        if not p_k and not p_n:
+                            nk = min(max_k, float(ang_smooth_all[t, k, 0]) + 0.02)
+                            nn = max(-max_n, float(ang_smooth_all[t, k + 1, 0]) - 0.02)
+                            if nk != ang_smooth_all[t, k, 0] or nn != ang_smooth_all[t, k + 1, 0]:
+                                ang_smooth_all[t, k, 0] = nk
+                                ang_smooth_all[t, k + 1, 0] = nn
+                                changed = True
+                        elif not p_n:
+                            nn = max(-max_n, float(ang_smooth_all[t, k + 1, 0]) - 0.02)
+                            if nn != ang_smooth_all[t, k + 1, 0]:
+                                ang_smooth_all[t, k + 1, 0] = nn
+                                changed = True
+                        elif not p_k:
+                            nk = min(max_k, float(ang_smooth_all[t, k, 0]) + 0.02)
+                            if nk != ang_smooth_all[t, k, 0]:
+                                ang_smooth_all[t, k, 0] = nk
+                                changed = True
+                if not changed:
+                    break
+
+        hand_prep[side] = {
+            "palm_fwd_w": palm_fwd_list,
+            "palm_right_w": palm_right_list,
+            "palm_up_w": palm_up_list,
+            "q_hand_w": q_hand_w_list,
+            "mcp_offsets_w": mcp_offsets_list,
+            "raw_tips": raw_tips,
+            "target_tips": target_tips_arr,
+            "pressing_flags": pressing_flags_arr,
+            "elbow_flare": elbow_flare_s,
+            "w_pos": w_pos_smooth,
+            "ang_smooth": ang_smooth_all,
+        }
+
+    # ------------------------------------------------------------------
+    # Pass 3: Solve full-body, arm IK & finger IK from smooth wrist path
+    # ------------------------------------------------------------------
+    for f_idx in range(n_frames):
+        sway_x = float(np.clip(-torso_x_s[f_idx] * WK_CM * 0.55, -9.5, 9.5))
+        lean_rad = float(np.clip(torso_lean_s[f_idx] + 0.06, -0.10, 0.28))
+        yaw_rad = float(np.clip(-torso_yaw_s[f_idx], -0.18, 0.18))
+        breath_z = float(torso_breath_s[f_idx] * WK_CM)
 
         q_pelvis_delta = _qfrom_axis_angle(np.array([0.0, 0.0, 1.0]), yaw_rad * 0.22)
         q_lean_delta = _qfrom_axis_angle(np.array([1.0, 0.0, 0.0]), -lean_rad * 0.30)
@@ -302,7 +874,7 @@ def solve_twin_all() -> dict[str, Any]:
         mh_w_q: dict[str, np.ndarray] = {}
         q_pel_w = _qmul(q_pelvis_delta, mh_comp_q["pelvis"])
         mh_w_q["pelvis"] = q_pel_w
-        rot_tracks["pelvis"].append(_q_round(_qmul(q_pelvis_delta, mh_loc_q["pelvis"])))
+        rot_tracks_q["pelvis"].append(_qnorm(_qmul(q_pelvis_delta, mh_loc_q["pelvis"])))
 
         # Spine 01..05 gentle musical lean & sway
         for sp_b in ("spine_01", "spine_02", "spine_03", "spine_04", "spine_05"):
@@ -314,12 +886,12 @@ def solve_twin_all() -> dict[str, Any]:
             )
             q_w = _qmul(q_d, mh_comp_q[sp_b])
             mh_w_q[sp_b] = q_w
-            rot_tracks[sp_b].append(_q_round(_qmul(_qconj(mh_w_q[par]), q_w)))
+            rot_tracks_q[sp_b].append(_qnorm(_qmul(_qconj(mh_w_q[par]), q_w)))
 
         # Natural human neck & head gaze (40% distributed across neck_01/02, 60% on head)
-        h_yaw = float(np.clip(-fr["headYaw"], -0.38, 0.38))
-        h_pitch = float(np.clip(fr["headPitch"] - 0.36, -0.52, 0.12))  # ~20-26 deg toward keys!
-        h_tilt = float(np.clip(-fr["headTilt"], -0.18, 0.18))
+        h_yaw = float(np.clip(-head_yaw_s[f_idx], -0.38, 0.38))
+        h_pitch = float(np.clip(head_pitch_s[f_idx] - 0.36, -0.52, 0.12))  # ~20-26 deg toward keys!
+        h_tilt = float(np.clip(-head_tilt_s[f_idx], -0.18, 0.18))
         for bn, fy, fp, ft in (
             ("neck_01", 0.18, 0.20, 0.15),
             ("neck_02", 0.22, 0.20, 0.20),
@@ -335,10 +907,10 @@ def solve_twin_all() -> dict[str, Any]:
             )
             qw = _qmul(qd, mh_comp_q[bn])
             mh_w_q[bn] = qw
-            rot_tracks[bn].append(_q_round(_qmul(_qconj(mh_w_q[par]), qw)))
+            rot_tracks_q[bn].append(_qnorm(_qmul(_qconj(mh_w_q[par]), qw)))
 
         # Seated legs & sustain pedal foot
-        ped = float(np.clip(fr["sustainPedal"], 0.0, 1.0))
+        ped = float(np.clip(pedal_s[f_idx], 0.0, 1.0))
         for side, hip_off, ankle_t, pitch_r in (
             (
                 "l",
@@ -365,10 +937,10 @@ def solve_twin_all() -> dict[str, Any]:
                 mh_loc_q,
                 pitch_r,
             )
-            rot_tracks[f"thigh_{side}"].append(_q_round(q_th))
-            rot_tracks[f"calf_{side}"].append(_q_round(q_ca))
-            rot_tracks[f"foot_{side}"].append(_q_round(q_ft))
-            rot_tracks[f"ball_{side}"].append(_q_round(q_ba))
+            rot_tracks_q[f"thigh_{side}"].append(_qnorm(q_th))
+            rot_tracks_q[f"calf_{side}"].append(_qnorm(q_ca))
+            rot_tracks_q[f"foot_{side}"].append(_qnorm(q_ft))
+            rot_tracks_q[f"ball_{side}"].append(_qnorm(q_ba))
             knee_flex_samples.append(k_deg)
 
         # Solve both hands, clavicles, arms, pronation twists, and all 30 fingers
@@ -378,91 +950,16 @@ def solve_twin_all() -> dict[str, Any]:
             + np.array([sway_x * 0.18, lean_rad * 6.0, breath_z * 0.55], dtype=np.float64)
         )
         for side, s in (("LH", "l"), ("RH", "r")):
-            hdata = fr["hands"][side]
+            hp = hand_prep[side]
             fnames = FINGER_NAMES_BY_SIDE[side]
-
-            palm_pitch = float(np.clip(hdata["palmPitch"], -0.25, 0.25))
-            palm_yaw = float(np.clip(-hdata["palmYaw"], -0.28, 0.28))
-            palm_roll = float(np.clip(-hdata["palmRoll"], -0.28, 0.28))
-            fore_roll = float(np.clip(hdata["forearmRoll"], -0.45, 0.45))
-
-            q_hand_delta = _qmul(
-                _qfrom_axis_angle(np.array([0.0, 0.0, 1.0]), palm_yaw),
-                _qmul(
-                    _qfrom_axis_angle(np.array([1.0, 0.0, 0.0]), palm_pitch),
-                    _qfrom_axis_angle(np.array([0.0, 1.0, 0.0]), palm_roll + fore_roll * 0.25),
-                ),
-            )
-            palm_fwd_w = _norm(_qrot(q_hand_delta, np.array([0.0, 1.0, -0.06])))
-            palm_up_w = _norm(_qrot(q_hand_delta, np.array([0.0, 0.06, 1.0])))
-            palm_right_w = _norm(np.cross(palm_fwd_w, palm_up_w))
-            if palm_right_w[0] < 0.0:
-                palm_right_w = -palm_right_w
-            palm_up_w = _norm(np.cross(palm_right_w, palm_fwd_w))
-
-            target_tips: list[np.ndarray] = []
-            pressing_flags: list[bool] = []
-            for fi in range(5):
-                fg = hdata["fingers"][fi]
-                pref = fnames[fi]
-                p_ue = _three_to_ue(fg["tip"])
-                if fg["pressing"] and fg["pitch"] is not None:
-                    kx, ky, kz, is_blk = key_map[int(fg["pitch"])]
-                    dip_rad = (0.088 if is_blk else 0.095) * float(
-                        np.clip(fg["pressDepth"], 0.0, 1.0)
-                    )
-                    lever = max(0.0, 3.1 * WK_CM - p_ue[1])
-                    dep_z = kz - lever * math.sin(dip_rad)
-                    pad_r = PAD_RADIUS_CM[pref] * (1.0 - 0.18 * float(fg.get("padSquash", 0.0)))
-                    target_tips.append(
-                        np.array(
-                            [kx, float(np.clip(p_ue[1], ky - 5.5, ky + 4.5)), dep_z + pad_r],
-                            dtype=np.float64,
-                        )
-                    )
-                    pressing_flags.append(True)
-                else:
-                    target_tips.append(
-                        p_ue + np.array([0.0, 0.0, PAD_RADIUS_CM[pref] * 0.6], dtype=np.float64)
-                    )
-                    pressing_flags.append(False)
-
-            r_b, f_b, u_b = mh_hand_rest_basis[s]
-            q_hand_rest_align = _qfrom_mat(
-                np.column_stack([palm_right_w, palm_fwd_w, palm_up_w])
-                @ np.column_stack([r_b, f_b, u_b]).T
-            )
-            q_hand_w = _qnorm(_qmul(q_hand_rest_align, mh_comp_q[f"hand_{s}"]))
-
-            w_init = _three_to_ue(hdata["palmPos"]) + np.array([0.0, -7.8, 1.2], dtype=np.float64)
-            active_idxs = [i for i in range(5) if pressing_flags[i]] or [0, 1, 2, 3, 4]
-            w_pos = w_init.copy()
-            mcp_offsets_w = [
-                _qrot(q_hand_rest_align, mh_mcp_in_hand[s][fnames[fi]]) for fi in range(5)
-            ]
-
+            palm_fwd_w = hp["palm_fwd_w"][f_idx]
+            palm_right_w = hp["palm_right_w"][f_idx]
+            palm_up_w = hp["palm_up_w"][f_idx]
+            q_hand_w = hp["q_hand_w"][f_idx]
+            mcp_offsets_w = hp["mcp_offsets_w"][f_idx]
+            pressing_flags = hp["pressing_flags"][f_idx]
+            w_pos = hp["w_pos"][f_idx]
             side_sgn = 1.0 if s == "l" else -1.0
-            for _it in range(4):
-                err_sum = np.zeros(3, dtype=np.float64)
-                for fi in active_idxs:
-                    pref = fnames[fi]
-                    mcp_w = w_pos + mcp_offsets_w[fi]
-                    _pip, _dip, tip_w, _su, _e, _bb = _solve_3seg_finger(
-                        mcp_w,
-                        target_tips[fi],
-                        palm_fwd_w,
-                        palm_right_w,
-                        palm_up_w,
-                        mh_len[f"{pref}_01_{s}"],
-                        mh_len[f"{pref}_02_{s}"],
-                        mh_len[f"{pref}_03_{s}"],
-                        is_thumb=(pref == "thumb"),
-                        side_sign=side_sgn,
-                        pressing=pressing_flags[fi],
-                    )
-                    err_sum += target_tips[fi] - tip_w
-                w_pos += (err_sum / len(active_idxs)) * 0.85
-                w_pos[2] = float(np.clip(w_pos[2], 2.2, 11.5))
 
             sh_base_sway = sh_mid_w + (sh_l_from_mid if s == "l" else sh_r_from_mid)
             reach_delta = w_pos - sh_base_sway
@@ -477,7 +974,7 @@ def solve_twin_all() -> dict[str, Any]:
             sh_pos = sh_base_sway + clav_offset
             clav_head = sh_base_sway - np.array([side_sgn * 17.5, 0.0, 0.0], dtype=np.float64)
 
-            flare = float(hdata.get("elbowFlare", 0.25))
+            flare = float(hp["elbow_flare"][f_idx])
             pole = np.array(
                 [
                     sh_pos[0] + side_sgn * (10.5 + flare * 8.0),
@@ -506,8 +1003,8 @@ def solve_twin_all() -> dict[str, Any]:
             )
             q_clav_w = _qmul(q_clav_d, mh_comp_q[f"clavicle_{s}"])
             mh_w_q[f"clavicle_{s}"] = q_clav_w
-            rot_tracks[f"clavicle_{s}"].append(
-                _q_round(_qmul(_qconj(mh_w_q["spine_05"]), q_clav_w))
+            rot_tracks_q[f"clavicle_{s}"].append(
+                _qnorm(_qmul(_qconj(mh_w_q["spine_05"]), q_clav_w))
             )
 
             q_ua_d = _align_bone_q(
@@ -518,7 +1015,7 @@ def solve_twin_all() -> dict[str, Any]:
             )
             q_ua_w = _qmul(q_ua_d, mh_comp_q[f"upperarm_{s}"])
             mh_w_q[f"upperarm_{s}"] = q_ua_w
-            rot_tracks[f"upperarm_{s}"].append(_q_round(_qmul(_qconj(q_clav_w), q_ua_w)))
+            rot_tracks_q[f"upperarm_{s}"].append(_qnorm(_qmul(_qconj(q_clav_w), q_ua_w)))
 
             s_mult = 1.0 if s == "l" else -1.0
             la_rest_up = _qrot(
@@ -529,7 +1026,7 @@ def solve_twin_all() -> dict[str, Any]:
             )
             q_la_w = _qmul(q_la_d, mh_comp_q[f"lowerarm_{s}"])
             mh_w_q[f"lowerarm_{s}"] = q_la_w
-            rot_tracks[f"lowerarm_{s}"].append(_q_round(_qmul(_qconj(q_ua_w), q_la_w)))
+            rot_tracks_q[f"lowerarm_{s}"].append(_qnorm(_qmul(_qconj(q_ua_w), q_la_w)))
 
             q_rel_hw = _qnorm(_qmul(_qconj(q_la_w), q_hand_w))
             if q_rel_hw[3] < 0.0:
@@ -547,11 +1044,11 @@ def solve_twin_all() -> dict[str, Any]:
                 q_tw_loc = _qmul(
                     mh_loc_q[tb_name], _qfrom_axis_angle(twist_axis_x, twist_rad * frac)
                 )
-                rot_tracks[tb_name].append(_q_round(q_tw_loc))
+                rot_tracks_q[tb_name].append(_qnorm(q_tw_loc))
                 mh_w_q[tb_name] = _qnorm(_qmul(q_la_w, q_tw_loc))
 
             mh_w_q[f"hand_{s}"] = q_hand_w
-            rot_tracks[f"hand_{s}"].append(_q_round(_qmul(_qconj(q_la_w), q_hand_w)))
+            rot_tracks_q[f"hand_{s}"].append(_qnorm(_qmul(_qconj(q_la_w), q_hand_w)))
 
             for mp in ("index", "middle", "ring", "pinky"):
                 mb = f"{mp}_metacarpal_{s}"
@@ -559,12 +1056,13 @@ def solve_twin_all() -> dict[str, Any]:
                     mh_w_q[mb] = _qnorm(_qmul(q_hand_w, mh_loc_q[mb]))
 
             solved_tips_x: list[float] = []
+            ang_f = hp["ang_smooth"][f_idx]
+            raw_tips_f = hp["raw_tips"][f_idx]
             for fi in range(5):
                 pref = fnames[fi]
                 mcp_w = w_pos + mcp_offsets_w[fi]
-                pip_w, dip_w, tip_w, seg_ups, err_cm, bb = _solve_3seg_finger(
+                pip_w, dip_w, tip_w, seg_ups = _fk_3seg_finger(
                     mcp_w,
-                    target_tips[fi],
                     palm_fwd_w,
                     palm_right_w,
                     palm_up_w,
@@ -573,12 +1071,15 @@ def solve_twin_all() -> dict[str, Any]:
                     mh_len[f"{pref}_03_{s}"],
                     is_thumb=(pref == "thumb"),
                     side_sign=side_sgn,
-                    pressing=pressing_flags[fi],
+                    abd=float(ang_f[fi, 0]),
+                    q1=float(ang_f[fi, 1]),
+                    q2=float(ang_f[fi, 2]),
                 )
                 solved_tips_x.append(float(tip_w[0]))
-                if bb:
+                if float(ang_f[fi, 1]) < -1e-4 or float(ang_f[fi, 2]) < -1e-4:
                     back_bends += 1
                 if pressing_flags[fi]:
+                    err_cm = float(np.linalg.norm(tip_w - raw_tips_f[fi]))
                     pressing_errs_mm.append(err_cm * 10.0)
 
                 par_name = mh_bones[f"{pref}_01_{s}"]["parent"]
@@ -597,7 +1098,7 @@ def solve_twin_all() -> dict[str, Any]:
                     d_q = _align_bone_q(rest_dir, rest_up, t_dir, seg_up)
                     q_w = _qnorm(_qmul(d_q, mh_comp_q[bn]))
                     mh_w_q[bn] = q_w
-                    rot_tracks[bn].append(_q_round(_qmul(_qconj(prev_q), q_w)))
+                    rot_tracks_q[bn].append(_qnorm(_qmul(_qconj(prev_q), q_w)))
                     actual_up = _norm(_qrot(q_w, np.array([0.0, s_mult, 0.0], dtype=np.float64)))
                     if float(np.dot(actual_up, seg_up)) < 0.99:
                         nail_flips += 1
@@ -617,7 +1118,20 @@ def solve_twin_all() -> dict[str, Any]:
                 if solved_tips_x[k + 1] >= solved_tips_x[k]:
                     finger_crossings += 1
 
-        del f_idx
+    # Hemisphere continuity on every track; gentle post-smoothing ONLY on non-arm/finger bones
+    rot_tracks: dict[str, list[list[float]]] = {}
+    for bn in track_bones:
+        q_seq = (
+            _smooth_quat_track(rot_tracks_q[bn], sigma=1.4)
+            if bn in POST_SMOOTH_BONES
+            else _enforce_quat_continuity(rot_tracks_q[bn])
+        )
+        rot_tracks_q[bn] = q_seq
+        rot_tracks[bn] = [_q_round(q) for q in q_seq]
+
+    smoothness_stats = _compute_track_smoothness(
+        rot_tracks_q, SMOOTH_METRIC_BONES, finger_press_masks=finger_press_masks
+    )
 
     mean_tip_mm = float(np.mean(pressing_errs_mm)) if pressing_errs_mm else 0.0
     max_tip_mm = float(np.max(pressing_errs_mm)) if pressing_errs_mm else 0.0
@@ -635,6 +1149,7 @@ def solve_twin_all() -> dict[str, Any]:
         "elbowFlexMaxDeg": round(float(np.max(elbow_flex_samples)), 2),
         "kneeFlexMinDeg": round(float(np.min(knee_flex_samples)), 2),
         "kneeFlexMaxDeg": round(float(np.max(knee_flex_samples)), 2),
+        "smoothness": smoothness_stats,
     }
     print(f"[SolveTwin] {json.dumps(summary)}")
 
