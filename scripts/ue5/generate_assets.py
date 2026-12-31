@@ -1324,24 +1324,34 @@ def _main_blender() -> None:
         leg_objs.append(join_and_skin_single([shin], r_arm, f"shin_{sf}", f"RaccoonShin_{sf}"))
         leg_objs.append(join_and_skin_single([shoe], r_arm, f"foot_{sf}", f"RaccoonShoe_{sf}"))
 
-    # --- Cute Round Plush Raccoon Head + Neck Ruff + Ears + Tail ---
-    head_origin_m = r_bl(0.0, 0.65, 25.0)
+    # --- Raccoon Head (Phase 2 Hunyuan3D-2mv Hero Sculpt when available, else procedural) ---
+    hunyuan_glb = OUT_DIR / "raccoon_head_hunyuan.glb"
+    hunyuan_meta_path = OUT_DIR / "raccoon_head_hunyuan_meta.json"
+    use_hunyuan = hunyuan_glb.exists() and hunyuan_meta_path.exists()
+    head_origin_m = r_bl(0.0, 0.55, 23.1 if use_hunyuan else 25.0)
     tail_origin_m = r_bl(0.0, -4.6, 1.8)
 
-    # Neck ruff sphere (skinned to `neck`)
+    # Neck ruff sphere (skinned to `neck`) tucked inside collar bridging cleanly into sculpted neck
     bpy.ops.mesh.primitive_uv_sphere_add(
-        segments=28, ring_count=18, radius=1.0, location=r_bl(0.0, 0.45, 20.6)
+        segments=28,
+        ring_count=18,
+        radius=1.0,
+        location=r_bl(0.0, 0.45, 19.6 if use_hunyuan else 20.6),
     )
     neck_obj = bpy.context.active_object
     neck_obj.name = "RaccoonNeckRuff"
-    neck_obj.scale = (3.4 * WK_M, 2.9 * WK_M, 2.3 * WK_M)
+    neck_obj.scale = (
+        (2.45 * WK_M, 2.20 * WK_M, 1.65 * WK_M)
+        if use_hunyuan
+        else (3.4 * WK_M, 2.9 * WK_M, 2.3 * WK_M)
+    )
     bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
     assign_front_sph_uv(neck_obj.data)
     neck_obj.data.polygons.foreach_set("use_smooth", [True] * len(neck_obj.data.polygons))
-    neck_obj.data.materials.append(m_shirt)
+    neck_obj.data.materials.append(m_head_skin if use_hunyuan else m_shirt)
     finalize_skinned(neck_obj, [{"neck": 1.0}] * len(neck_obj.data.vertices))
 
-    # Sculpted adorable round raccoon head with plush wide heart-shaped cheeks + cute upturned snout
+    # Helper used for procedural fallback
     def sculpt_head_local(d: Vector) -> Vector:
         x, y, z = d.x, d.y, d.z
         sx, sy, sz = x * 5.25, y * 4.45, z * 4.40
@@ -1367,35 +1377,171 @@ def _main_blender() -> None:
         sy += chin * 0.50
         return Vector((sx * WK_M, sy * WK_M, sz * WK_M))
 
-    bpy.ops.mesh.primitive_uv_sphere_add(
-        segments=72, ring_count=52, radius=1.0, location=head_origin_m
-    )
-    head_obj = bpy.context.active_object
-    head_obj.name = "RaccoonHead"
-    assign_front_sph_uv(head_obj.data)
-    for v in head_obj.data.vertices:
-        v.co = sculpt_head_local(v.co.normalized())
-    head_obj.data.polygons.foreach_set("use_smooth", [True] * len(head_obj.data.polygons))
-    head_obj.data.update()
-    head_obj.data.materials.append(m_head_skin)
-    finalize_skinned(head_obj, [{"head": 1.0}] * len(head_obj.data.vertices))
+    hunyuan_meta: dict[str, Any] | None = None
+    head_vcols_np: Any = None
+    if use_hunyuan:
+        import numpy as np
 
-    # Cute wet nose with subtle nostril indentations + UVs for pebbled leather normal map
+        hunyuan_meta = json.loads(hunyuan_meta_path.read_text(encoding="utf-8"))
+        prev_objs = set(bpy.data.objects)
+        bpy.ops.import_scene.gltf(filepath=str(hunyuan_glb))
+        new_objs = [o for o in bpy.data.objects if o not in prev_objs]
+        mesh_objs = [o for o in new_objs if o.type == "MESH"]
+        if not mesh_objs:
+            raise RuntimeError(f"No mesh imported from {hunyuan_glb}")
+        head_obj = mesh_objs[0]
+        for o in new_objs:
+            if o != head_obj:
+                bpy.data.objects.remove(o, do_unlink=True)
+        head_obj.name = "RaccoonHead"
+        head_obj.parent = None
+        # Force XYZ rotation_mode (glTF importer sets QUATERNION, which ignores rotation_euler!)
+        head_obj.rotation_mode = "XYZ"
+        head_obj.rotation_euler = (-math.pi / 2.0, 0.0, 0.0)
+        head_obj.location = (0.0, 0.0, 0.0)
+        bpy.ops.object.select_all(action="DESELECT")
+        head_obj.select_set(True)
+        bpy.context.view_layer.objects.active = head_obj
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+        # Verify canonical orientation: nose tip (+Y), ears (+Z ~ +0.1688), flat neck (-Z ~ -0.1688)
+        ys_chk = [v.co.y for v in head_obj.data.vertices]
+        zs_chk = [v.co.z for v in head_obj.data.vertices]
+        xs_chk = [v.co.x for v in head_obj.data.vertices]
+        print(
+            f"[Assets] Hunyuan head pre-trim bounds: "
+            f"x=[{min(xs_chk):.4f},{max(xs_chk):.4f}] "
+            f"y=[{min(ys_chk):.4f},{max(ys_chk):.4f}] "
+            f"z=[{min(zs_chk):.4f},{max(zs_chk):.4f}]"
+        )
+        if max(zs_chk) < 0.155 or max(ys_chk) > 0.155:
+            raise RuntimeError("Hunyuan head Z-up orientation check failed after transform_apply!")
+        nt_m = hunyuan_meta["nose_tip_m"]
+        el_m = hunyuan_meta["eye_l_m"]
+        # Trim lower flared bust shoulders below neck base so it tucks cleanly inside tuxedo collar!
+        bm_h = bmesh.new()
+        bm_h.from_mesh(head_obj.data)
+        rm_neck = [v for v in bm_h.verts if v.co.z < -0.118]
+        if rm_neck:
+            bmesh.ops.delete(bm_h, geom=rm_neck, context="VERTS")
+        # Gently taper bottom neck ring slightly inward to fit inside collar opening
+        for v in bm_h.verts:
+            if v.co.z < -0.082:
+                t_tap = _clamp01((-0.082 - v.co.z) / 0.036)
+                v.co.x *= 1.0 - 0.16 * t_tap
+                v.co.y *= 1.0 - 0.16 * t_tap
+        bm_h.to_mesh(head_obj.data)
+        bm_h.free()
+        head_obj.data.update()
+
+        # Read projected Nano Banana 2 vertex colors (Blender 4.5 stores glTF COLOR_0 in color_attributes)
+        h_mesh = head_obj.data
+        n_v = len(h_mesh.vertices)
+        head_vcols_np = np.full((n_v, 3), 0.45, dtype=np.float32)
+        if h_mesh.color_attributes:
+            ca = h_mesh.color_attributes[0]
+            if ca.domain == "POINT":
+                raw = np.empty(n_v * 4, dtype=np.float32)
+                ca.data.foreach_get("color", raw)
+                head_vcols_np = raw.reshape((n_v, 4))[:, :3].copy()
+            else:
+                cnt_c = np.zeros(n_v, dtype=np.float32)
+                acc_c = np.zeros((n_v, 3), dtype=np.float32)
+                raw = np.empty(len(h_mesh.loops) * 4, dtype=np.float32)
+                ca.data.foreach_get("color", raw)
+                lcols = raw.reshape((len(h_mesh.loops), 4))[:, :3]
+                for li, lp in enumerate(h_mesh.loops):
+                    acc_c[lp.vertex_index] += lcols[li]
+                    cnt_c[lp.vertex_index] += 1.0
+                good = cnt_c > 0
+                head_vcols_np[good] = acc_c[good] / cnt_c[good, None]
+        # Blender 4.5 glTF color_attributes are already sRGB (verified R mean ~0.502); keep directly!
+        head_vcols_np = np.clip(head_vcols_np, 0.0, 1.0).astype(np.float32)
+
+        # Assign spherical UVs and bake smooth Gaussian-blended 1024x1024 T_RaccoonHead_BC.png!
+        assign_front_sph_uv(h_mesh)
+        v_pts = np.array([list(v.co) for v in h_mesh.vertices], dtype=np.float32)
+        v_norms = v_pts / np.maximum(np.linalg.norm(v_pts, axis=1, keepdims=True), 1e-6)
+        tex_sz = 1024
+        ug, vg = np.meshgrid(
+            np.linspace(0.0, 1.0, tex_sz, dtype=np.float32),
+            np.linspace(0.0, 1.0, tex_sz, dtype=np.float32),
+        )
+        az = (ug - 0.5) * math.tau
+        el = (vg - 0.5) * math.pi
+        ce = np.cos(el)
+        dirs = np.stack([ce * np.sin(az), ce * np.cos(az), np.sin(el)], axis=-1).reshape((-1, 3))
+        out_rgb = np.zeros((len(dirs), 3), dtype=np.float32)
+        v_t = v_norms.T
+        chunk = 8192
+        for i0 in range(0, len(dirs), chunk):
+            d_c = dirs[i0 : i0 + chunk]
+            dots = d_c @ v_t
+            top_k = np.argpartition(dots, -8, axis=1)[:, -8:]
+            top_d = np.take_along_axis(dots, top_k, axis=1)
+            w_k = np.exp((top_d - top_d.max(axis=1, keepdims=True)) / 0.0025)
+            w_k /= np.maximum(w_k.sum(axis=1, keepdims=True), 1e-6)
+            c_k = head_vcols_np[top_k]
+            out_rgb[i0 : i0 + chunk] = np.sum(c_k * w_k[:, :, None], axis=1)
+        rgba_flat = np.ones((len(dirs), 4), dtype=np.float32)
+        rgba_flat[:, :3] = np.clip(out_rgb, 0.0, 1.0)
+        tex_out = OUT_DIR / "textures/T_RaccoonHead_BC.png"
+        tex_out.parent.mkdir(parents=True, exist_ok=True)
+        b_img = bpy.data.images.new("T_RaccoonHead_BC", width=tex_sz, height=tex_sz, alpha=False)
+        b_img.colorspace_settings.name = "sRGB"
+        b_img.pixels.foreach_set(rgba_flat.ravel())
+        b_img.filepath_raw = str(tex_out)
+        b_img.file_format = "PNG"
+        b_img.save()
+        bpy.data.images.remove(b_img)
+        print(
+            f"[Assets] Baked Hunyuan T_RaccoonHead_BC.png ({tex_sz}x{tex_sz}, "
+            f"verts={n_v}, faces={len(h_mesh.polygons)}, lum_mean={float(head_vcols_np.mean()):.3f})"
+        )
+
+        # Place sculpted head at head_origin_m and skin 100% to `head`
+        head_obj.location = head_origin_m
+        h_mesh.polygons.foreach_set("use_smooth", [True] * len(h_mesh.polygons))
+        h_mesh.materials.clear()
+        h_mesh.materials.append(m_head_skin)
+        h_mesh.update()
+        finalize_skinned(head_obj, [{"head": 1.0}] * len(h_mesh.vertices))
+        eye_l_rel = Vector(el_m)
+        eye_r_rel = Vector(hunyuan_meta["eye_r_m"])
+        nose_rel = Vector((float(nt_m[0]), float(nt_m[1]) - 0.008, float(nt_m[2]) - 0.008))
+    else:
+        bpy.ops.mesh.primitive_uv_sphere_add(
+            segments=72, ring_count=52, radius=1.0, location=head_origin_m
+        )
+        head_obj = bpy.context.active_object
+        head_obj.name = "RaccoonHead"
+        assign_front_sph_uv(head_obj.data)
+        for v in head_obj.data.vertices:
+            v.co = sculpt_head_local(v.co.normalized())
+        head_obj.data.polygons.foreach_set("use_smooth", [True] * len(head_obj.data.polygons))
+        head_obj.data.update()
+        head_obj.data.materials.append(m_head_skin)
+        finalize_skinned(head_obj, [{"head": 1.0}] * len(head_obj.data.vertices))
+        eye_l_rel = Vector((-2.08 * WK_M, 3.68 * WK_M, 0.56 * WK_M))
+        eye_r_rel = Vector((2.08 * WK_M, 3.68 * WK_M, 0.56 * WK_M))
+        nose_rel = Vector((0.0, 5.95 * WK_M, -1.18 * WK_M))
+
+    # Cute wet pebbled nose seated flush over nose_rel
+    nose_rad = (0.76 * WK_M) if use_hunyuan else (0.80 * WK_M)
     bpy.ops.mesh.primitive_uv_sphere_add(
         segments=28,
         ring_count=20,
-        radius=0.80 * WK_M,
-        location=head_origin_m + Vector((0.0, 5.95 * WK_M, -1.18 * WK_M)),
+        radius=nose_rad,
+        location=head_origin_m + nose_rel,
     )
     nose_obj = bpy.context.active_object
     nose_obj.name = "RaccoonNose"
-    nose_obj.scale = (1.14, 0.72, 0.80)
+    nose_obj.scale = (1.20, 0.68, 0.78) if use_hunyuan else (1.14, 0.72, 0.80)
     bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
     assign_front_sph_uv(nose_obj.data)
     for v in nose_obj.data.vertices:
-        # Subtle nostril dimples on left/right lower front
         for s_n in (-1.0, 1.0):
-            nd = (v.co.x - s_n * 0.36 * WK_M) ** 2 + (v.co.z + 0.14 * WK_M) ** 2
+            nd = (v.co.x - s_n * 0.34 * WK_M) ** 2 + (v.co.z + 0.14 * WK_M) ** 2
             if v.co.y > 0.0:
                 v.co.y -= _gauss(nd / (WK_M * WK_M), 0.22) * 0.0022
     nose_obj.data.polygons.foreach_set("use_smooth", [True] * len(nose_obj.data.polygons))
@@ -1404,10 +1550,19 @@ def _main_blender() -> None:
     finalize_skinned(nose_obj, [{"head": 1.0}] * len(nose_obj.data.vertices))
 
     face_objs: list[Any] = [nose_obj]
-    for sgn, sf in ((-1.0, "l"), (1.0, "r")):
-        eye_c = head_origin_m + Vector((sgn * 2.08 * WK_M, 3.68 * WK_M, 0.56 * WK_M))
+    eye_rad = (0.88 * WK_M) if use_hunyuan else (1.08 * WK_M)
+    eye_pairs = (
+        (
+            ("l", 1.0, eye_l_rel + Vector((0.0, -0.011, 0.0))),
+            ("r", -1.0, eye_r_rel + Vector((0.0, -0.011, 0.0))),
+        )
+        if use_hunyuan
+        else (("l", -1.0, eye_l_rel), ("r", 1.0, eye_r_rel))
+    )
+    for sf, sgn, eye_rel_pos in eye_pairs:
+        eye_c = head_origin_m + eye_rel_pos
         bpy.ops.mesh.primitive_uv_sphere_add(
-            segments=40, ring_count=30, radius=1.08 * WK_M, location=eye_c
+            segments=40, ring_count=30, radius=eye_rad, location=eye_c
         )
         eye = bpy.context.active_object
         eye.name = f"Eye_{sf}"
@@ -1416,11 +1571,13 @@ def _main_blender() -> None:
         finalize_skinned(eye, [{"head": 1.0}] * len(eye.data.vertices))
         face_objs.append(eye)
 
+        e_sc = eye_rad / (1.08 * WK_M)
         bpy.ops.mesh.primitive_uv_sphere_add(
             segments=32,
             ring_count=24,
-            radius=0.88 * WK_M,
-            location=eye_c + Vector((sgn * 0.12 * WK_M, 0.28 * WK_M, 0.02 * WK_M)),
+            radius=0.88 * WK_M * e_sc,
+            location=eye_c
+            + Vector((sgn * 0.08 * WK_M * e_sc, 0.28 * WK_M * e_sc, 0.02 * WK_M * e_sc)),
         )
         pup = bpy.context.active_object
         pup.name = f"Pupil_{sf}"
@@ -1431,7 +1588,7 @@ def _main_blender() -> None:
 
         # Outer glossy refractive cornea dome catching real salon lamp/window reflections
         bpy.ops.mesh.primitive_uv_sphere_add(
-            segments=28, ring_count=20, radius=1.105 * WK_M, location=eye_c
+            segments=28, ring_count=20, radius=1.105 * WK_M * e_sc, location=eye_c
         )
         cornea = bpy.context.active_object
         cornea.name = f"Cornea_{sf}"
@@ -1440,12 +1597,13 @@ def _main_blender() -> None:
         finalize_skinned(cornea, [{"head": 1.0}] * len(cornea.data.vertices))
         face_objs.append(cornea)
 
-        # Delicate smaller corneal catchlights (natural salon window warmth instead of giant dots)
+        # Delicate smaller corneal catchlights
         bpy.ops.mesh.primitive_uv_sphere_add(
             segments=12,
             ring_count=8,
-            radius=0.145 * WK_M,
-            location=eye_c + Vector((sgn * 0.06 * WK_M + 0.28 * WK_M, 1.045 * WK_M, 0.36 * WK_M)),
+            radius=0.145 * WK_M * e_sc,
+            location=eye_c
+            + Vector(((sgn * 0.06 + 0.26) * WK_M * e_sc, 1.045 * WK_M * e_sc, 0.34 * WK_M * e_sc)),
         )
         gl1 = bpy.context.active_object
         gl1.name = f"Glint1_{sf}"
@@ -1456,8 +1614,9 @@ def _main_blender() -> None:
         bpy.ops.mesh.primitive_uv_sphere_add(
             segments=10,
             ring_count=8,
-            radius=0.065 * WK_M,
-            location=eye_c + Vector((sgn * 0.06 * WK_M - 0.19 * WK_M, 1.015 * WK_M, -0.26 * WK_M)),
+            radius=0.065 * WK_M * e_sc,
+            location=eye_c
+            + Vector(((sgn * 0.06 - 0.18) * WK_M * e_sc, 1.015 * WK_M * e_sc, -0.24 * WK_M * e_sc)),
         )
         gl2 = bpy.context.active_object
         gl2.name = f"Glint2_{sf}"
@@ -1468,7 +1627,7 @@ def _main_blender() -> None:
         # Soft dark curved upper lash arc framing the glossy eyes
         lcd = bpy.data.curves.new(f"Lash_{sf}", type="CURVE")
         lcd.dimensions = "3D"
-        lcd.bevel_depth = 0.055 * WK_M
+        lcd.bevel_depth = 0.052 * WK_M * e_sc
         lcd.bevel_resolution = 2
         lsp = lcd.splines.new("BEZIER")
         lsp.bezier_points.add(2)
@@ -1480,7 +1639,7 @@ def _main_blender() -> None:
             )
         ):
             bp = lsp.bezier_points[li_p]
-            bp.co = eye_c + Vector((sgn * lx * WK_M, ly * WK_M, lz * WK_M))
+            bp.co = eye_c + Vector((sgn * lx * WK_M * e_sc, ly * WK_M * e_sc, lz * WK_M * e_sc))
             bp.radius = 0.72 if li_p != 1 else 1.0
             bp.handle_left_type = "AUTO"
             bp.handle_right_type = "AUTO"
@@ -1497,7 +1656,7 @@ def _main_blender() -> None:
 
         # Hinged eyelid shell skinned to `eyelid_l/r` (rotated back open at rest!)
         bpy.ops.mesh.primitive_uv_sphere_add(
-            segments=24, ring_count=16, radius=1.13 * WK_M, location=eye_c
+            segments=24, ring_count=16, radius=1.13 * WK_M * e_sc, location=eye_c
         )
         lid = bpy.context.active_object
         lid.name = f"Eyelid_{sf}"
@@ -1515,25 +1674,30 @@ def _main_blender() -> None:
         finalize_skinned(lid, [{f"eyelid_{sf}": 1.0}] * len(lid.data.vertices))
         face_objs.append(lid)
 
-        # Cute cupped concave ears skinned to `ear_l/r`
-        ear_c = r_bl(sgn * 4.05, 0.30, 29.0)
-        bpy.ops.mesh.primitive_uv_sphere_add(segments=36, ring_count=28, radius=1.0, location=ear_c)
-        ear = bpy.context.active_object
-        ear.name = f"Ear_{sf}"
-        assign_front_sph_uv(ear.data)
-        for v in ear.data.vertices:
-            ex, ey, ez = v.co.x * 2.35, v.co.y * 0.95, v.co.z * 2.85
-            if ey > 0.0:
-                ey -= _gauss(ex * ex + (ez + 0.1) ** 2, 1.45) * 0.62
-            v.co = Vector((ex * WK_M, ey * WK_M, ez * WK_M))
-        ear.rotation_euler = (-0.10, sgn * 0.36, sgn * -0.25)
-        bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
-        ear.data.polygons.foreach_set("use_smooth", [True] * len(ear.data.polygons))
-        ear.data.materials.append(m_ear_skin)
-        finalize_skinned(ear, [{f"ear_{sf}": 1.0}] * len(ear.data.vertices))
-        face_objs.append(ear)
+        # Separate procedural ears only when NOT using Hunyuan3D-2mv (Hunyuan includes sculpted ears!)
+        if not use_hunyuan:
+            ear_c = r_bl(sgn * 4.05, 0.30, 29.0)
+            bpy.ops.mesh.primitive_uv_sphere_add(
+                segments=36, ring_count=28, radius=1.0, location=ear_c
+            )
+            ear = bpy.context.active_object
+            ear.name = f"Ear_{sf}"
+            assign_front_sph_uv(ear.data)
+            for v in ear.data.vertices:
+                ex, ey, ez = v.co.x * 2.35, v.co.y * 0.95, v.co.z * 2.85
+                if ey > 0.0:
+                    ey -= _gauss(ex * ex + (ez + 0.1) ** 2, 1.45) * 0.62
+                v.co = Vector((ex * WK_M, ey * WK_M, ez * WK_M))
+            ear.rotation_euler = (-0.10, sgn * 0.36, sgn * -0.25)
+            bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+            ear.data.polygons.foreach_set("use_smooth", [True] * len(ear.data.polygons))
+            ear.data.materials.append(m_ear_skin)
+            finalize_skinned(ear, [{f"ear_{sf}": 1.0}] * len(ear.data.vertices))
+            face_objs.append(ear)
 
-        # 4 graceful curved whiskers per cheek
+        # 4 graceful curved whiskers per cheek emerging from sculpted muzzle pads
+        w_base_y = (nose_rel.y - 0.018) / WK_M if use_hunyuan else 5.15
+        w_base_z = (nose_rel.z - 0.008) / WK_M if use_hunyuan else -1.55
         for wi, (dz, dy, tilt, l_wk) in enumerate(
             (
                 (0.32, -0.05, 0.14, 4.3),
@@ -1550,9 +1714,9 @@ def _main_blender() -> None:
             sp.bezier_points.add(2)
             for pi, (wx, wy, wz) in enumerate(
                 (
-                    (sgn * 1.35, 5.15 + dy, -1.55 + dz),
-                    (sgn * (1.35 + l_wk * 0.52), 4.95 + dy, -1.55 + dz + tilt * 0.8),
-                    (sgn * (1.35 + l_wk), 4.10 + dy, -1.85 + dz + tilt * 1.3),
+                    (sgn * 1.25, w_base_y + dy, w_base_z + dz),
+                    (sgn * (1.25 + l_wk * 0.52), w_base_y - 0.25 + dy, w_base_z + dz + tilt * 0.8),
+                    (sgn * (1.25 + l_wk), w_base_y - 1.15 + dy, w_base_z - 0.30 + dz + tilt * 1.3),
                 )
             ):
                 bp = sp.bezier_points[pi]
@@ -1717,9 +1881,6 @@ def _main_blender() -> None:
     # Head-local 3-layer clumped fur groups (relative to `head` bone head = r_bl(0.0, 0.55, 21.2))
     head_bone_origin = r_bl(0.0, 0.55, 21.2)
     head_center_rel = head_origin_m - head_bone_origin
-    eye_l_rel = Vector((-2.08 * WK_M, 3.68 * WK_M, 0.56 * WK_M))
-    eye_r_rel = Vector((2.08 * WK_M, 3.68 * WK_M, 0.56 * WK_M))
-    nose_rel = Vector((0.0, 5.95 * WK_M, -1.18 * WK_M))
     groups_head: dict[str, list[tuple[list[Vector], float, float]]] = {
         "taupe": [],
         "warm": [],
@@ -1727,185 +1888,353 @@ def _main_blender() -> None:
         "mask": [],
         "guard": [],
     }
+    ear_groups: dict[str, list[tuple[list[Vector], float, float]]] = {"dark": [], "cream": []}
 
-    def _sample_head_unit() -> Vector:
-        u = rng.uniform(-1.0, 1.0)
-        th = rng.uniform(0.0, math.tau)
-        sr = math.sqrt(max(0.0, 1.0 - u * u))
-        return Vector((sr * math.cos(th), sr * math.sin(th), u))
+    if use_hunyuan and hunyuan_meta is not None and head_vcols_np is not None:
+        # Area-weighted triangle sampler directly on the Hunyuan3D-2mv hero sculpt!
+        h_mesh = head_obj.data
+        h_mesh.calc_loop_triangles()
+        tris = h_mesh.loop_triangles
+        h_verts = [v.co.copy() for v in h_mesh.vertices]
+        h_vnorms = [v.normal.copy() for v in h_mesh.vertices]
+        tri_verts: list[tuple[int, int, int]] = []
+        cum_areas: list[float] = []
+        tot_area = 0.0
+        for tri in tris:
+            i0, i1, i2 = int(tri.vertices[0]), int(tri.vertices[1]), int(tri.vertices[2])
+            area = float(tri.area)
+            if area <= 1e-10:
+                continue
+            tot_area += area
+            tri_verts.append((i0, i1, i2))
+            cum_areas.append(tot_area)
+        import bisect
 
-    def _head_fur_metrics(d: Vector) -> tuple[float, float, float, Vector]:
-        face_short = _clamp01(
-            max(
-                _gauss((abs(d.x) - 0.40) ** 2 * 2.2 + (d.z - 0.14) ** 2 * 2.6, 0.30)
-                * _smoothstep(0.25, 0.65, d.y),
-                _gauss(d.x * d.x * 1.6 + (d.z + 0.28) ** 2 * 2.0, 0.34)
-                * _smoothstep(0.32, 0.72, d.y),
+        ear_z_min = float(hunyuan_meta["ear_z_min_m"])
+        eye_skip_r = 0.94 * WK_M
+        nose_skip_r = 0.80 * WK_M
+        # Socket centers match Blender eye placement (`y - 0.011`)
+        sock_l = eye_l_rel + Vector((0.0, -0.011, 0.0))
+        sock_r = eye_r_rel + Vector((0.0, -0.011, 0.0))
+
+        def _sample_hunyuan_pt() -> tuple[Vector, Vector, tuple[float, float, float]]:
+            r_a = rng.random() * tot_area
+            ti = min(len(tri_verts) - 1, bisect.bisect_left(cum_areas, r_a))
+            i0, i1, i2 = tri_verts[ti]
+            u, v = rng.random(), rng.random()
+            if u + v > 1.0:
+                u, v = 1.0 - u, 1.0 - v
+            w = 1.0 - u - v
+            p = h_verts[i0] * w + h_verts[i1] * u + h_verts[i2] * v
+            nrm = (h_vnorms[i0] * w + h_vnorms[i1] * u + h_vnorms[i2] * v).normalized()
+            c0, c1, c2 = head_vcols_np[i0], head_vcols_np[i1], head_vcols_np[i2]
+            cr = float(c0[0] * w + c1[0] * u + c2[0] * v)
+            cg = float(c0[1] * w + c1[1] * u + c2[1] * v)
+            cb = float(c0[2] * w + c1[2] * u + c2[2] * v)
+            return p, nrm, (cr, cg, cb)
+
+        def _hunyuan_comb_len(p: Vector, nrm: Vector) -> tuple[Vector, float, bool]:
+            is_ear = p.z > ear_z_min and abs(p.x) > 0.042
+            if is_ear:
+                flow = Vector((math.copysign(0.28, p.x), 0.14, 0.78)).normalized()
+                ln = rng.uniform(0.0085, 0.0135)
+            else:
+                # Short velvety snout/face, fuller plush cheeks/crown/nape
+                is_muzzle = p.y > 0.075 and p.z < 0.055
+                is_cheek = abs(p.x) > 0.075 and p.z < 0.040
+                flow = Vector((p.x * 3.8, -0.55, -0.62)).normalized()
+                if is_muzzle:
+                    ln = rng.uniform(0.0065, 0.0102)
+                elif is_cheek:
+                    ln = rng.uniform(0.014, 0.020)
+                else:
+                    ln = rng.uniform(0.0115, 0.0175)
+            t_comb = flow - nrm * float(flow.dot(nrm))
+            if t_comb.length < 1e-4:
+                t_comb = Vector((0.0, -0.5, -0.86)).normalized()
+            else:
+                t_comb.normalize()
+            # Natural ~38 deg shingled plush loft following every sculpted contour!
+            comb = (t_comb * 0.78 + nrm * 0.62).normalized()
+            return comb, ln, is_ear
+
+        def _classify_hunyuan(
+            p: Vector, rgb: tuple[float, float, float], is_ear: bool
+        ) -> tuple[str, bool]:
+            lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+            warmth = rgb[0] - rgb[2]
+            if is_ear:
+                return ("dark" if lum < 0.42 else "cream"), True
+            if lum < 0.34:
+                return "mask", False
+            if lum > 0.62:
+                return "cream", False
+            if warmth > 0.09 and rng.random() < 0.50:
+                return "warm", False
+            return "taupe", False
+
+        def _skip_face_feature(p: Vector) -> bool:
+            if (p - sock_l).length < eye_skip_r or (p - sock_r).length < eye_skip_r:
+                return True
+            if (p - nose_rel).length < nose_skip_r:
+                return True
+            return p.z < -0.115
+
+        # Layer 1: Ultra-dense plush woolly undercoat (105k strands hiding every skin facet!)
+        for _ in range(105000):
+            p, nrm, rgb = _sample_hunyuan_pt()
+            if _skip_face_feature(p):
+                continue
+            comb, base_len, is_ear = _hunyuan_comb_len(p, nrm)
+            grp, use_ear = _classify_hunyuan(p, rgb, is_ear)
+            root = head_center_rel + p
+            pts = make_strand(
+                root,
+                nrm,
+                comb,
+                base_len * 0.80 * rng.uniform(0.86, 1.14),
+                droop=0.10,
+                curl_amp=0.0012,
             )
-        )
-        cheek_boost = (
-            _smoothstep(0.25, 0.75, abs(d.x))
-            * _smoothstep(-0.20, 0.50, d.y)
-            * _smoothstep(0.15, -0.35, d.z)
-        )
-        length = (0.0145 + 0.0085 * cheek_boost) * (1.0 - 0.52 * face_short)
-        nrm = d.normalized()
-        comb = Vector((nrm.x * 0.6, nrm.y * 0.3 - 0.35, -0.65)).normalized()
-        if cheek_boost > 0.25:
-            comb = Vector((math.copysign(0.84, d.x), -0.22, -0.34)).normalized()
-        return face_short, cheek_boost, length, comb
+            if use_ear:
+                ear_groups[grp].append((pts, 0.00118, 0.00036))
+            else:
+                groups_head[grp].append((pts, 0.00148, 0.00048))
 
-    # Layer 1: Dense plush woolly undercoat (~70k shorter, thicker head strands!)
-    for _ in range(70000):
-        d = _sample_head_unit()
-        p_rel = sculpt_head_local(d)
-        if (p_rel - eye_l_rel).length < 1.12 * WK_M or (p_rel - eye_r_rel).length < 1.12 * WK_M:
-            continue
-        if (p_rel - nose_rel).length < 0.85 * WK_M:
-            continue
-        pt, pc, pm = _head_fur_probs(d.x, d.y, d.z)
-        roll = rng.random()
-        if roll < pm:
-            grp = "mask"
-        elif roll < pm + pc:
-            grp = "cream"
-        else:
-            grp = "warm" if rng.random() < 0.38 else "taupe"
-        _fs, _cb, base_len, comb = _head_fur_metrics(d)
-        root = head_center_rel + p_rel
-        pts = make_strand(
-            root,
-            d.normalized(),
-            comb,
-            base_len * 0.76 * rng.uniform(0.86, 1.14),
-            droop=0.16,
-            curl_amp=0.0014,
-        )
-        groups_head[grp].append((pts, 0.00130, 0.00042))
+        # Layer 2: Surface-clumped plush mid-coat (720 clumps x 118 strands + Layer 3 backlit guard sheen!)
+        for _ in range(720):
+            p0, n0, rgb0 = _sample_hunyuan_pt()
+            if _skip_face_feature(p0):
+                continue
+            comb0, base_len, is_ear0 = _hunyuan_comb_len(p0, n0)
+            g_root = head_center_rel + p0
+            g_len = base_len * rng.uniform(0.92, 1.12)
+            g_tip = g_root + (n0 * 0.34 + comb0 * 0.66).normalized() * g_len
+            g_tip.z -= 0.08 * g_len
+            ref = Vector((0.0, 0.0, 1.0)) if abs(n0.z) < 0.88 else Vector((1.0, 0.0, 0.0))
+            t1 = n0.cross(ref).normalized()
+            t2 = n0.cross(t1).normalized()
+            for _m in range(118):
+                off = t1 * rng.gauss(0.0, 0.0048) + t2 * rng.gauss(0.0, 0.0048)
+                p = p0 + off
+                if _skip_face_feature(p):
+                    continue
+                grp, use_ear = _classify_hunyuan(p, rgb0, is_ear0)
+                root = head_center_rel + p
+                ln = g_len * rng.uniform(0.84, 1.10)
+                pts = make_strand(
+                    root,
+                    n0,
+                    comb0,
+                    ln,
+                    droop=0.10,
+                    curl_amp=0.0014,
+                    clump_tip=g_tip,
+                    clump_pull=rng.uniform(0.32, 0.48),
+                )
+                if use_ear:
+                    ear_groups[grp].append((pts, 0.00105, 0.00028))
+                else:
+                    groups_head[grp].append((pts, 0.00120, 0.00028))
+                    if grp != "mask" and p.y < 0.085 and rng.random() < 0.22:
+                        gp = make_strand(
+                            root,
+                            n0,
+                            comb0,
+                            ln * rng.uniform(1.10, 1.22),
+                            droop=0.08,
+                            curl_amp=0.0018,
+                            clump_tip=g_tip,
+                            clump_pull=0.20,
+                        )
+                        groups_head["guard"].append((gp, 0.00072, 0.00014))
 
-    # Layer 2: Thick plush clumped mid-coat (~80k strands clustered around 680 clump guides!)
-    n_clumps_head = 680
-    for _ in range(n_clumps_head):
-        d0 = _sample_head_unit()
-        p0 = sculpt_head_local(d0)
-        if (p0 - eye_l_rel).length < 1.14 * WK_M or (p0 - eye_r_rel).length < 1.14 * WK_M:
-            continue
-        if (p0 - nose_rel).length < 0.88 * WK_M:
-            continue
-        fs, _cb, base_len, comb0 = _head_fur_metrics(d0)
-        guide_root = head_center_rel + p0
-        guide_len = base_len * rng.uniform(0.90, 1.12)
-        guide_tip = guide_root + (d0.normalized() * 0.38 + comb0 * 0.62).normalized() * guide_len
-        guide_tip.z -= 0.18 * guide_len
-        # Build tangent basis for jittering clump member roots on surface
-        ref = Vector((0.0, 0.0, 1.0)) if abs(d0.z) < 0.88 else Vector((1.0, 0.0, 0.0))
-        t1 = d0.cross(ref).normalized()
-        t2 = d0.cross(t1).normalized()
-        n_mem = 118
-        for _m in range(n_mem):
-            d = (d0 + t1 * rng.gauss(0.0, 0.048) + t2 * rng.gauss(0.0, 0.048)).normalized()
+        # Subtle lower neck ruff tucked cleanly into collar (zero oversized white bib!)
+        for _ in range(9000):
+            th = rng.uniform(0.0, math.tau)
+            u = rng.uniform(-0.72, 0.60)
+            sr = math.sqrt(max(0.0, 1.0 - u * u))
+            d = Vector((sr * math.cos(th), sr * math.sin(th), u))
+            root = Vector((d.x * 2.40 * WK_M, d.y * 2.15 * WK_M, -1.5 * WK_M + d.z * 1.5 * WK_M))
+            comb = Vector((d.x * 0.40, d.y * 0.30, -0.86)).normalized()
+            pts = make_strand(root, d, comb, rng.uniform(0.014, 0.022), droop=0.20, curl_amp=0.0015)
+            groups_head["taupe" if d.y < 0.15 else "cream"].append((pts, 0.00135, 0.00040))
+    else:
+
+        def _sample_head_unit() -> Vector:
+            u = rng.uniform(-1.0, 1.0)
+            th = rng.uniform(0.0, math.tau)
+            sr = math.sqrt(max(0.0, 1.0 - u * u))
+            return Vector((sr * math.cos(th), sr * math.sin(th), u))
+
+        def _head_fur_metrics(d: Vector) -> tuple[float, float, float, Vector]:
+            face_short = _clamp01(
+                max(
+                    _gauss((abs(d.x) - 0.40) ** 2 * 2.2 + (d.z - 0.14) ** 2 * 2.6, 0.30)
+                    * _smoothstep(0.25, 0.65, d.y),
+                    _gauss(d.x * d.x * 1.6 + (d.z + 0.28) ** 2 * 2.0, 0.34)
+                    * _smoothstep(0.32, 0.72, d.y),
+                )
+            )
+            cheek_boost = (
+                _smoothstep(0.25, 0.75, abs(d.x))
+                * _smoothstep(-0.20, 0.50, d.y)
+                * _smoothstep(0.15, -0.35, d.z)
+            )
+            length = (0.0145 + 0.0085 * cheek_boost) * (1.0 - 0.52 * face_short)
+            nrm = d.normalized()
+            comb = Vector((nrm.x * 0.6, nrm.y * 0.3 - 0.35, -0.65)).normalized()
+            if cheek_boost > 0.25:
+                comb = Vector((math.copysign(0.84, d.x), -0.22, -0.34)).normalized()
+            return face_short, cheek_boost, length, comb
+
+        # Layer 1: Dense plush woolly undercoat (~70k shorter, thicker head strands!)
+        for _ in range(70000):
+            d = _sample_head_unit()
             p_rel = sculpt_head_local(d)
             if (p_rel - eye_l_rel).length < 1.12 * WK_M or (p_rel - eye_r_rel).length < 1.12 * WK_M:
                 continue
             if (p_rel - nose_rel).length < 0.85 * WK_M:
                 continue
-            _pt, pc, pm = _head_fur_probs(d.x, d.y, d.z)
+            pt, pc, pm = _head_fur_probs(d.x, d.y, d.z)
             roll = rng.random()
             if roll < pm:
                 grp = "mask"
             elif roll < pm + pc:
                 grp = "cream"
             else:
-                grp = "warm" if rng.random() < 0.44 else "taupe"
+                grp = "warm" if rng.random() < 0.38 else "taupe"
+            _fs, _cb, base_len, comb = _head_fur_metrics(d)
             root = head_center_rel + p_rel
-            len_m = guide_len * rng.uniform(0.84, 1.12)
             pts = make_strand(
                 root,
                 d.normalized(),
-                comb0,
-                len_m,
+                comb,
+                base_len * 0.76 * rng.uniform(0.86, 1.14),
                 droop=0.16,
-                curl_amp=0.0018,
-                clump_tip=guide_tip,
-                clump_pull=rng.uniform(0.36, 0.54),
+                curl_amp=0.0014,
             )
-            groups_head[grp].append((pts, 0.00105, 0.00024))
+            groups_head[grp].append((pts, 0.00130, 0.00042))
 
-            # Layer 3: Compact thick silver-cream guard halo (~15k strands!)
-            if fs < 0.25 and grp != "mask" and rng.random() < 0.22:
-                g_pts = make_strand(
+        # Layer 2: Thick plush clumped mid-coat (~80k strands clustered around 680 clump guides!)
+        n_clumps_head = 680
+        for _ in range(n_clumps_head):
+            d0 = _sample_head_unit()
+            p0 = sculpt_head_local(d0)
+            if (p0 - eye_l_rel).length < 1.14 * WK_M or (p0 - eye_r_rel).length < 1.14 * WK_M:
+                continue
+            if (p0 - nose_rel).length < 0.88 * WK_M:
+                continue
+            fs, _cb, base_len, comb0 = _head_fur_metrics(d0)
+            guide_root = head_center_rel + p0
+            guide_len = base_len * rng.uniform(0.90, 1.12)
+            guide_tip = (
+                guide_root + (d0.normalized() * 0.38 + comb0 * 0.62).normalized() * guide_len
+            )
+            guide_tip.z -= 0.18 * guide_len
+            ref = Vector((0.0, 0.0, 1.0)) if abs(d0.z) < 0.88 else Vector((1.0, 0.0, 0.0))
+            t1 = d0.cross(ref).normalized()
+            t2 = d0.cross(t1).normalized()
+            for _m in range(118):
+                d = (d0 + t1 * rng.gauss(0.0, 0.048) + t2 * rng.gauss(0.0, 0.048)).normalized()
+                p_rel = sculpt_head_local(d)
+                if (p_rel - eye_l_rel).length < 1.12 * WK_M or (
+                    p_rel - eye_r_rel
+                ).length < 1.12 * WK_M:
+                    continue
+                if (p_rel - nose_rel).length < 0.85 * WK_M:
+                    continue
+                _pt, pc, pm = _head_fur_probs(d.x, d.y, d.z)
+                roll = rng.random()
+                if roll < pm:
+                    grp = "mask"
+                elif roll < pm + pc:
+                    grp = "cream"
+                else:
+                    grp = "warm" if rng.random() < 0.44 else "taupe"
+                root = head_center_rel + p_rel
+                len_m = guide_len * rng.uniform(0.84, 1.12)
+                pts = make_strand(
                     root,
                     d.normalized(),
                     comb0,
-                    len_m * rng.uniform(1.12, 1.24),
-                    droop=0.10,
-                    curl_amp=0.0020,
+                    len_m,
+                    droop=0.16,
+                    curl_amp=0.0018,
                     clump_tip=guide_tip,
-                    clump_pull=0.20,
+                    clump_pull=rng.uniform(0.36, 0.54),
                 )
-                groups_head["guard"].append((g_pts, 0.00072, 0.00015))
+                groups_head[grp].append((pts, 0.00105, 0.00024))
+                if fs < 0.25 and grp != "mask" and rng.random() < 0.22:
+                    g_pts = make_strand(
+                        root,
+                        d.normalized(),
+                        comb0,
+                        len_m * rng.uniform(1.12, 1.24),
+                        droop=0.10,
+                        curl_amp=0.0020,
+                        clump_tip=guide_tip,
+                        clump_pull=0.20,
+                    )
+                    groups_head["guard"].append((g_pts, 0.00072, 0.00015))
 
-    # Extra dense plush short velvet around the classic bandit eye mask
-    for _ in range(12000):
-        dx = rng.uniform(-0.82, 0.82)
-        dz = rng.uniform(-0.22, 0.38)
-        dy_sq = 1.0 - dx * dx - dz * dz
-        if dy_sq <= 0.06:
-            continue
-        d = Vector((dx, math.sqrt(dy_sq), dz))
-        _pt, _pc, pm = _head_fur_probs(d.x, d.y, d.z)
-        if pm < 0.42:
-            continue
-        p_rel = sculpt_head_local(d)
-        if (p_rel - eye_l_rel).length < 1.12 * WK_M or (p_rel - eye_r_rel).length < 1.12 * WK_M:
-            continue
-        comb = Vector((d.x * 0.72, d.y * 0.2 - 0.30, -0.58)).normalized()
-        pts = make_strand(
-            head_center_rel + p_rel,
-            d.normalized(),
-            comb,
-            rng.uniform(0.0075, 0.0115),
-            droop=0.10,
-            curl_amp=0.0009,
-        )
-        groups_head["mask"].append((pts, 0.00110, 0.00032))
-
-    # Compact plush neck ruff strands bridging collar seamlessly into tuxedo lapels!
-    for _ in range(14000):
-        th = rng.uniform(0.0, math.tau)
-        u = rng.uniform(-0.72, 0.65)
-        sr = math.sqrt(max(0.0, 1.0 - u * u))
-        d = Vector((sr * math.cos(th), sr * math.sin(th), u))
-        root = Vector((d.x * 3.35 * WK_M, d.y * 2.85 * WK_M, -0.6 * WK_M + d.z * 2.1 * WK_M))
-        comb = Vector((d.x * 0.45, d.y * 0.35, -0.82)).normalized()
-        pts = make_strand(root, d, comb, rng.uniform(0.013, 0.021), droop=0.22, curl_amp=0.0018)
-        groups_head["cream"].append((pts, 0.00120, 0.00034))
-
-    # Dense plush Ear fur groups (shorter & thicker velvety ears)
-    ear_groups: dict[str, list[tuple[list[Vector], float, float]]] = {"dark": [], "cream": []}
-    for sgn, _sf in ((-1.0, "l"), (1.0, "r")):
-        rot_e = Euler((-0.10, sgn * 0.36, sgn * -0.25), "XYZ").to_matrix()
-        ear_rel = r_bl(sgn * 4.05, 0.30, 29.0) - head_bone_origin
         for _ in range(12000):
-            u = rng.uniform(-1.0, 1.0)
+            dx = rng.uniform(-0.82, 0.82)
+            dz = rng.uniform(-0.22, 0.38)
+            dy_sq = 1.0 - dx * dx - dz * dz
+            if dy_sq <= 0.06:
+                continue
+            d = Vector((dx, math.sqrt(dy_sq), dz))
+            _pt, _pc, pm = _head_fur_probs(d.x, d.y, d.z)
+            if pm < 0.42:
+                continue
+            p_rel = sculpt_head_local(d)
+            if (p_rel - eye_l_rel).length < 1.12 * WK_M or (p_rel - eye_r_rel).length < 1.12 * WK_M:
+                continue
+            comb = Vector((d.x * 0.72, d.y * 0.2 - 0.30, -0.58)).normalized()
+            pts = make_strand(
+                head_center_rel + p_rel,
+                d.normalized(),
+                comb,
+                rng.uniform(0.0075, 0.0115),
+                droop=0.10,
+                curl_amp=0.0009,
+            )
+            groups_head["mask"].append((pts, 0.00110, 0.00032))
+
+        for _ in range(14000):
             th = rng.uniform(0.0, math.tau)
+            u = rng.uniform(-0.72, 0.65)
             sr = math.sqrt(max(0.0, 1.0 - u * u))
             d = Vector((sr * math.cos(th), sr * math.sin(th), u))
-            ex, ey, ez = d.x * 2.35, d.y * 0.95, d.z * 2.85
-            if ey > 0.0:
-                ey -= _gauss(ex * ex + (ez + 0.1) ** 2, 1.45) * 0.62
-            p_loc = rot_e @ Vector((ex * WK_M, ey * WK_M, ez * WK_M))
-            n_loc = (rot_e @ d).normalized()
-            is_cream = d.y > 0.10 or d.z > 0.42 or abs(d.x) > 0.78
-            pts = make_strand(
-                ear_rel + p_loc,
-                n_loc,
-                Vector((sgn * 0.25, 0.08, 0.72)).normalized(),
-                rng.uniform(0.010, 0.015) if is_cream else rng.uniform(0.0075, 0.0115),
-                droop=0.08,
-                curl_amp=0.0012,
-            )
-            ear_groups["cream" if is_cream else "dark"].append((pts, 0.00100, 0.00028))
+            root = Vector((d.x * 3.35 * WK_M, d.y * 2.85 * WK_M, -0.6 * WK_M + d.z * 2.1 * WK_M))
+            comb = Vector((d.x * 0.45, d.y * 0.35, -0.82)).normalized()
+            pts = make_strand(root, d, comb, rng.uniform(0.013, 0.021), droop=0.22, curl_amp=0.0018)
+            groups_head["cream"].append((pts, 0.00120, 0.00034))
+
+        for sgn, _sf in ((-1.0, "l"), (1.0, "r")):
+            rot_e = Euler((-0.10, sgn * 0.36, sgn * -0.25), "XYZ").to_matrix()
+            ear_rel = r_bl(sgn * 4.05, 0.30, 29.0) - head_bone_origin
+            for _ in range(12000):
+                u = rng.uniform(-1.0, 1.0)
+                th = rng.uniform(0.0, math.tau)
+                sr = math.sqrt(max(0.0, 1.0 - u * u))
+                d = Vector((sr * math.cos(th), sr * math.sin(th), u))
+                ex, ey, ez = d.x * 2.35, d.y * 0.95, d.z * 2.85
+                if ey > 0.0:
+                    ey -= _gauss(ex * ex + (ez + 0.1) ** 2, 1.45) * 0.62
+                p_loc = rot_e @ Vector((ex * WK_M, ey * WK_M, ez * WK_M))
+                n_loc = (rot_e @ d).normalized()
+                is_cream = d.y > 0.10 or d.z > 0.42 or abs(d.x) > 0.78
+                pts = make_strand(
+                    ear_rel + p_loc,
+                    n_loc,
+                    Vector((sgn * 0.25, 0.08, 0.72)).normalized(),
+                    rng.uniform(0.010, 0.015) if is_cream else rng.uniform(0.0075, 0.0115),
+                    droop=0.08,
+                    curl_amp=0.0012,
+                )
+                ear_groups["cream" if is_cream else "dark"].append((pts, 0.00100, 0.00028))
 
     # Striped ultra-plush short/thick 3-layer raccoon tail fur (zero bare cone peek-through!)
     tail_groups: dict[str, list[tuple[list[Vector], float, float]]] = {
