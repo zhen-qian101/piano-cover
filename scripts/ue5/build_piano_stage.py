@@ -147,7 +147,7 @@ def _main_unreal() -> None:
     ) -> Any:
         full = f"{MAT_DIR}/{name}"
         if eal.does_asset_exist(full):
-            return eal.load_asset(full)
+            eal.delete_asset(full)
         mat = at.create_asset(name, MAT_DIR, unreal.Material, unreal.MaterialFactoryNew())
         mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
         mat.set_editor_property("two_sided", two_sided)
@@ -382,42 +382,42 @@ def _main_unreal() -> None:
             "M_CrayonIvory",
             "/Game/PianoStage/Textures/T_Crayon_Ivory",
             normal_path="/Game/PianoStage/Textures/T_Crayon_Paper_N",
-            roughness=0.84,
-            specular=0.16,
-            emissive_lift=0.18,
+            roughness=0.86,
+            specular=0.12,
+            emissive_lift=0.14,
         ),
         "M_CrayonEbony": make_crayon_lit_mat(
             "M_CrayonEbony",
             "/Game/PianoStage/Textures/T_Crayon_Ebony",
             normal_path="/Game/PianoStage/Textures/T_Crayon_Paper_N",
-            roughness=0.86,
-            specular=0.18,
-            emissive_lift=0.18,
+            roughness=0.84,
+            specular=0.14,
+            emissive_lift=0.14,
         ),
         "M_CrayonWood": make_crayon_lit_mat(
             "M_CrayonWood",
             "/Game/PianoStage/Textures/T_Crayon_Wood",
             normal_path="/Game/PianoStage/Textures/T_Crayon_Wood_N",
-            roughness=0.82,
-            specular=0.18,
-            emissive_lift=0.24,
+            roughness=0.84,
+            specular=0.12,
+            emissive_lift=0.18,
         ),
         "M_CrayonScore": make_crayon_lit_mat(
             "M_CrayonScore",
             "/Game/PianoStage/Textures/T_Crayon_Score",
             normal_path="/Game/PianoStage/Textures/T_Crayon_Paper_N",
-            roughness=0.92,
-            specular=0.08,
-            emissive_lift=0.28,
+            roughness=0.94,
+            specular=0.05,
+            emissive_lift=0.10,
             two_sided=True,
         ),
         "M_CrayonBrass": make_crayon_lit_mat(
             "M_CrayonBrass",
             "/Game/PianoStage/Textures/T_Crayon_Brass",
             normal_path="/Game/PianoStage/Textures/T_Crayon_Paper_N",
-            roughness=0.38,
-            specular=0.72,
-            metallic=0.68,
+            roughness=0.70,
+            specular=0.26,
+            metallic=0.18,
             emissive_lift=0.18,
         ),
         "M_CrayonBench": make_crayon_lit_mat(
@@ -425,17 +425,17 @@ def _main_unreal() -> None:
             "/Game/PianoStage/Textures/T_Crayon_Bench",
             normal_path="/Game/PianoStage/Textures/T_Crayon_Paper_N",
             roughness=0.88,
-            specular=0.14,
-            emissive_lift=0.20,
+            specular=0.10,
+            emissive_lift=0.16,
         ),
         "M_CrayonFelt": make_pbr_mat(
-            "M_CrayonFelt", (0.36, 0.025, 0.040), roughness=0.96, specular=0.08
+            "M_CrayonFelt", (0.52, 0.06, 0.10), roughness=0.95, specular=0.06
         ),
         "M_CrayonSteel": make_pbr_mat(
-            "M_CrayonSteel", (0.78, 0.76, 0.72), roughness=0.24, metallic=0.92, specular=0.85
+            "M_CrayonSteel", (0.80, 0.78, 0.72), roughness=0.36, metallic=0.58, specular=0.60
         ),
         "M_CrayonOutline": make_unlit_solid_mat(
-            "M_CrayonOutline", (0.032, 0.026, 0.024), two_sided=False
+            "M_CrayonOutline", (0.048, 0.042, 0.046), two_sided=False
         ),
     }
     assign_slots(piano_mesh, piano_mats, "CrayonPiano")
@@ -443,36 +443,36 @@ def _main_unreal() -> None:
     m_salon_center = make_crayon_lit_mat(
         "M_SalonCenter",
         "/Game/PianoStage/Textures/T_Scene_SalonCenter",
-        roughness=0.94,
-        specular=0.06,
-        emissive_lift=0.82,
+        roughness=0.95,
+        specular=0.05,
+        emissive_lift=0.48,
         two_sided=True,
     )
     m_salon_side = make_crayon_lit_mat(
         "M_SalonSide",
         "/Game/PianoStage/Textures/T_Scene_SalonSide",
-        roughness=0.94,
-        specular=0.06,
-        emissive_lift=0.78,
+        roughness=0.95,
+        specular=0.05,
+        emissive_lift=0.45,
         two_sided=True,
     )
-    m_floor_rug = make_pbr_mat(
+    m_floor_rug = make_crayon_lit_mat(
         "M_FloorRug",
-        (0.85, 0.78, 0.68),
-        roughness=0.78,
-        specular=0.20,
-        tex_path="/Game/PianoStage/Textures/T_Scene_FloorRug",
+        "/Game/PianoStage/Textures/T_Scene_FloorRug",
         normal_path="/Game/PianoStage/Textures/T_Scene_FloorRug_N",
+        roughness=0.88,
+        specular=0.10,
+        emissive_lift=0.16,
     )
     m_floor_outer = make_crayon_lit_mat(
         "M_FloorOuter",
-        "/Game/PianoStage/Textures/T_Crayon_Wood",
-        normal_path="/Game/PianoStage/Textures/T_Crayon_Wood_N",
-        roughness=0.76,
-        specular=0.22,
-        emissive_lift=0.14,
+        "/Game/PianoStage/Textures/T_Scene_FloorWood",
+        normal_path="/Game/PianoStage/Textures/T_Scene_FloorWood_N",
+        roughness=0.82,
+        specular=0.14,
+        emissive_lift=0.16,
     )
-    m_ceiling = make_unlit_solid_mat("M_SalonCeiling", (0.86, 0.78, 0.64), two_sided=True)
+    m_ceiling = make_unlit_solid_mat("M_SalonCeiling", (0.84, 0.78, 0.68), two_sided=True)
     m_lamp_brass = make_pbr_mat(
         "M_LampBrass", (0.82, 0.62, 0.24), roughness=0.24, metallic=0.92, specular=0.88
     )
@@ -740,35 +740,35 @@ def _main_unreal() -> None:
     for wlabel, wloc, wrot, wscale, wmat in (
         (
             "SalonCenterWall",
-            (0.0, 310.0, 118.0),
+            (0.0, 310.0, 66.0),
             unreal.Rotator(pitch=0.0, yaw=0.0, roll=90.0),
-            (7.6, 3.8, 1.0),
+            (7.6, 2.75, 1.0),
             m_salon_center,
         ),
         (
             "SalonBackWall",
-            (0.0, -290.0, 118.0),
+            (0.0, -290.0, 66.0),
             unreal.Rotator(pitch=0.0, yaw=180.0, roll=90.0),
-            (7.6, 3.8, 1.0),
+            (7.6, 2.75, 1.0),
             m_salon_center,
         ),
         (
             "SalonSideL",
-            (350.0, 10.0, 118.0),
+            (350.0, 10.0, 66.0),
             unreal.Rotator(pitch=0.0, yaw=-90.0, roll=90.0),
-            (6.6, 3.8, 1.0),
+            (6.6, 2.75, 1.0),
             m_salon_side,
         ),
         (
             "SalonSideR",
-            (-350.0, 10.0, 118.0),
+            (-350.0, 10.0, 66.0),
             unreal.Rotator(pitch=0.0, yaw=90.0, roll=90.0),
-            (6.6, 3.8, 1.0),
+            (6.6, 2.75, 1.0),
             m_salon_side,
         ),
         (
             "SalonCeiling",
-            (0.0, 10.0, 305.0),
+            (0.0, 10.0, 203.0),
             unreal.Rotator(pitch=0.0, yaw=0.0, roll=0.0),
             (8.0, 8.0, 1.0),
             m_ceiling,
@@ -895,20 +895,20 @@ def _main_unreal() -> None:
             f"[Stage] Attached GroomActor {gname} -> bone '{attach_bone}' ({gmeta['strands']} strands, inv_rot={inv_rot})"
         )
 
-    # Cinema Lumen Golden-Hour Salon Lighting + subtle volumetric atmosphere
+    # Cozy sunlit storybook study atmosphere
     fog = eas.spawn_actor_from_class(unreal.ExponentialHeightFog, unreal.Vector(0.0, 0.0, 20.0))
     fog.set_actor_label("SalonAtmosphereFog")
     fcomp = fog.component
-    fcomp.set_editor_property("fog_density", 0.0012)
+    fcomp.set_editor_property("fog_density", 0.0007)
     fcomp.set_editor_property(
-        "fog_inscattering_luminance", unreal.LinearColor(1.0, 0.85, 0.62, 1.0)
+        "fog_inscattering_luminance", unreal.LinearColor(1.0, 0.90, 0.74, 1.0)
     )
     if hasattr(fcomp, "set_volumetric_fog"):
         fcomp.set_volumetric_fog(True)
 
     sky = eas.spawn_actor_from_class(unreal.SkyLight, unreal.Vector(0.0, 0.0, 260.0))
     sky.set_actor_label("StudioSkyLight")
-    sky.light_component.set_editor_property("intensity", 0.34)
+    sky.light_component.set_editor_property("intensity", 0.30)
     sky.light_component.set_editor_property("real_time_capture", False)
 
     def add_rect(
@@ -937,20 +937,20 @@ def _main_unreal() -> None:
         lc.set_editor_property("cast_shadows", True)
         return act
 
-    # Bright sunlit golden-hour key sculpting raccoon, piano, & crisp finger contact shadows!
+    # Cozy balanced afternoon key sculpting raccoon, teal piano, & crisp finger contact shadows!
     add_rect(
-        "KeyLight", (-115.0, 35.0, 145.0), (0.0, -24.0, 12.0), 2.65, (255, 238, 212), 140.0, 110.0
+        "KeyLight", (-115.0, 35.0, 145.0), (0.0, -24.0, 12.0), 2.25, (255, 236, 206), 140.0, 110.0
     )
     add_rect(
-        "FillLight", (135.0, -55.0, 105.0), (0.0, -24.0, 12.0), 0.95, (228, 236, 255), 160.0, 120.0
+        "FillLight", (135.0, -55.0, 105.0), (0.0, -24.0, 12.0), 0.85, (230, 238, 250), 160.0, 120.0
     )
-    # Warm golden rim backlight lighting the plush fur halo against the Parisian salon!
+    # Warm rim backlight outlining the plush fur halo against the cozy study!
     add_rect(
-        "RimLight", (35.0, -150.0, 98.0), (0.0, -54.0, 24.0), 2.40, (255, 232, 196), 95.0, 95.0
+        "RimLight", (35.0, -150.0, 98.0), (0.0, -54.0, 24.0), 2.20, (255, 228, 188), 95.0, 95.0
     )
-    # Soft beauty softbox modeling youthful knuckles & tendons without harsh wrinkle shadows!
+    # Soft beauty softbox modeling youthful knuckles & tendons without glare!
     add_rect(
-        "HandsLight", (-65.0, -22.0, 34.0), (0.0, -4.0, 1.0), 0.52, (255, 242, 226), 85.0, 50.0
+        "HandsLight", (-65.0, -22.0, 34.0), (0.0, -4.0, 1.0), 0.46, (255, 240, 222), 85.0, 50.0
     )
 
     ppv = eas.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0.0, 0.0, 30.0))
@@ -961,13 +961,13 @@ def _main_unreal() -> None:
     ppv.settings.set_editor_property("override_auto_exposure_method", True)
     ppv.settings.set_editor_property("auto_exposure_method", unreal.AutoExposureMethod.AEM_MANUAL)
     ppv.settings.set_editor_property("override_auto_exposure_bias", True)
-    ppv.settings.set_editor_property("auto_exposure_bias", 0.38)
+    ppv.settings.set_editor_property("auto_exposure_bias", 0.22)
     ppv.settings.set_editor_property("override_bloom_intensity", True)
-    ppv.settings.set_editor_property("bloom_intensity", 0.18)
+    ppv.settings.set_editor_property("bloom_intensity", 0.14)
     ppv.settings.set_editor_property("override_bloom_threshold", True)
-    ppv.settings.set_editor_property("bloom_threshold", 1.35)
+    ppv.settings.set_editor_property("bloom_threshold", 1.45)
     ppv.settings.set_editor_property("override_vignette_intensity", True)
-    ppv.settings.set_editor_property("vignette_intensity", 0.16)
+    ppv.settings.set_editor_property("vignette_intensity", 0.15)
 
     # 3 Steady CineCameraActors (zero per-note wobble!)
     def add_cam(

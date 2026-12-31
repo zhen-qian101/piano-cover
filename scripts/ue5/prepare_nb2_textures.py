@@ -20,13 +20,16 @@ ART_DIR = Path("/home/zhen/.gemini/antigravity-cli/brain/aa2b782e-d9ba-44c0-940b
 TEX_DIR = Path("/home/zhen/Documents/piano-cover/outputs/stage3_ue5/assets/textures")
 
 NB2_FILES = {
-    "salon_center": ART_DIR / "parisian_music_salon_wall_1798637977533.jpg",
-    "salon_side": ART_DIR / "parisian_music_salon_side_wall_1798638036639.jpg",
-    "floor_rug": ART_DIR / "parlor_floor_rug_topdown_1798638036432.jpg",
-    "piano_walnut": ART_DIR / "piano_wood_grain_texture_v2_1798637984562.jpg",
-    "piano_ivory": ART_DIR / "ivory_crayon_paper_texture_1798637974097.jpg",
-    "piano_ebony": ART_DIR / "ebony_crayon_piano_key_texture_1798637963398.jpg",
-    "piano_score": ART_DIR / "nickey_piano_sheet_music_1798637973520.jpg",
+    "salon_center": ART_DIR / "study_room_center_wall_crayon_1798691497669.jpg",
+    "salon_side": ART_DIR / "study_room_side_wall_crayon_1798691526870.jpg",
+    "floor_rug": ART_DIR / "study_room_floor_rug_crayon_1798691487740.jpg",
+    "floor_wood": ART_DIR / "study_oak_floor_crayon_1798691610985.jpg",
+    "piano_wood": ART_DIR / "crayon_piano_teal_wood_1798691634411.jpg",
+    "piano_harp": ART_DIR / "crayon_piano_sunny_harp_1798688894990.jpg",
+    "piano_ivory": ART_DIR / "crayon_piano_ivory_keys_1798688822094.jpg",
+    "piano_ebony": ART_DIR / "crayon_piano_ebony_keys_1798688850910.jpg",
+    "piano_score": ART_DIR / "crayon_piano_cute_score_1798688903033.jpg",
+    "piano_bench": ART_DIR / "crayon_piano_study_bench_1798691614378.jpg",
     "tuxedo_velvet": ART_DIR / "midnight_indigo_tuxedo_fabric_texture_1798637964895.jpg",
 }
 
@@ -89,52 +92,71 @@ def main() -> None:
         if not p.exists():
             raise FileNotFoundError(f"Missing Nano Banana 2 source image '{k}': {p}")
 
-    # 1. Salon center & side walls (crop hand-drawn border & corner return on side wall!)
+    # 1. Cozy storybook study center & side walls (full-bleed edge-to-edge!)
     sc = Image.open(NB2_FILES["salon_center"]).convert("RGB")
     _save_rgb(sc, "T_Scene_SalonCenter.png", (2048, 1024))
 
     ss = Image.open(NB2_FILES["salon_side"]).convert("RGB")
-    sw, sh = ss.size
-    ss_crop = ss.crop((int(sw * 0.032), int(sh * 0.092), int(sw * 0.898), int(sh * 0.928)))
-    _save_rgb(ss_crop, "T_Scene_SalonSide.png", (2048, 1024))
+    _save_rgb(ss, "T_Scene_SalonSide.png", (2048, 1024))
 
-    # 2. Parlor floor + ornate vintage recital rug
+    # 2. Warm honey-oak study floor + woven study rug
     fr = Image.open(NB2_FILES["floor_rug"]).convert("RGB")
     fr_arr = _save_rgb(fr, "T_Scene_FloorRug.png", (2048, 2048))
     fr_h = gaussian_filter(_luma(fr_arr), sigma=0.8)
-    _height_to_normal(fr_h, strength=1.8).save(TEX_DIR / "T_Scene_FloorRug_N.png")
+    _height_to_normal(fr_h, strength=1.4).save(TEX_DIR / "T_Scene_FloorRug_N.png")
     print("[NB2Tex] Wrote T_Scene_FloorRug_N.png (2048x2048)")
 
-    # 3. Wax-crayon piano wood, ivory, ebony (seamless-blended), & Nickey Piano sheet music
+    fw_im = (
+        Image.open(NB2_FILES["floor_wood"])
+        .convert("RGB")
+        .resize((1024, 1024), Image.Resampling.LANCZOS)
+    )
+    fw_arr = _make_seamless(np.asarray(fw_im), margin=0.14)
+    Image.fromarray(fw_arr, mode="RGB").save(TEX_DIR / "T_Scene_FloorWood.png", optimize=True)
+    print(f"[NB2Tex] Wrote seamless {TEX_DIR / 'T_Scene_FloorWood.png'} (1024x1024)")
+    fwh = gaussian_filter(_luma(fw_arr), sigma=0.7)
+    _height_to_normal(fwh, strength=2.0).save(TEX_DIR / "T_Scene_FloorWood_N.png")
+    print("[NB2Tex] Wrote T_Scene_FloorWood_N.png (1024x1024)")
+
+    # 3. Dusty-teal painted wax-crayon piano textures (seamless-blended) & crisp sheet music
     for key, out_name, size in (
-        ("piano_walnut", "T_Crayon_Wood.png", (1024, 1024)),
+        ("piano_wood", "T_Crayon_Wood.png", (1024, 1024)),
+        ("piano_harp", "T_Crayon_Brass.png", (1024, 1024)),
+        ("piano_bench", "T_Crayon_Bench.png", (1024, 1024)),
         ("piano_ivory", "T_Crayon_Ivory.png", (1024, 1024)),
         ("piano_ebony", "T_Crayon_Ebony.png", (1024, 1024)),
     ):
         im = Image.open(NB2_FILES[key]).convert("RGB").resize(size, Image.Resampling.LANCZOS)
         arr = _make_seamless(np.asarray(im), margin=0.14)
-        # Keep ivory crisp warm cream and ebony rich velvety charcoal (not lifted grey)
+        f = np.clip(arr.astype(np.float32) / 255.0, 0.0, 1.0)
         if key == "piano_ebony":
-            f = np.clip(arr.astype(np.float32) / 255.0, 0.0, 1.0)
-            arr = np.clip((f**1.35) * 0.82 * 255.0, 0.0, 255.0).astype(np.uint8)
+            arr = np.clip((f**1.12) * 0.88 * 255.0, 0.0, 255.0).astype(np.uint8)
         elif key == "piano_ivory":
-            f = np.clip(arr.astype(np.float32) / 255.0, 0.0, 1.0)
-            arr = np.clip((0.06 + f * 0.94) * 255.0, 0.0, 255.0).astype(np.uint8)
+            arr = np.clip((f**1.05) * 0.96 * 255.0, 0.0, 255.0).astype(np.uint8)
+        elif key == "piano_harp":
+            arr = np.clip((f**1.16) * 0.90 * 255.0, 0.0, 255.0).astype(np.uint8)
         Image.fromarray(arr, mode="RGB").save(TEX_DIR / out_name, optimize=True)
         print(f"[NB2Tex] Wrote seamless {TEX_DIR / out_name} ({size[0]}x{size[1]})")
-        if key == "piano_walnut":
+        if key == "piano_wood":
             wh = gaussian_filter(_luma(arr), sigma=0.7)
-            _height_to_normal(wh, strength=2.6).save(TEX_DIR / "T_Crayon_Wood_N.png")
+            _height_to_normal(wh, strength=2.0).save(TEX_DIR / "T_Crayon_Wood_N.png")
             print("[NB2Tex] Wrote T_Crayon_Wood_N.png (1024x1024)")
         elif key == "piano_ivory":
             # Subtle fine paper-tooth normal shared across wax-crayon piano keys & score!
             ph = _luma(arr)
             ph_hf = ph - gaussian_filter(ph, sigma=5.0)
-            _height_to_normal(ph_hf, strength=3.4).save(TEX_DIR / "T_Crayon_Paper_N.png")
+            _height_to_normal(ph_hf, strength=2.8).save(TEX_DIR / "T_Crayon_Paper_N.png")
             print("[NB2Tex] Wrote T_Crayon_Paper_N.png (1024x1024)")
 
-    sc_music = Image.open(NB2_FILES["piano_score"]).convert("RGB")
-    _save_rgb(sc_music, "T_Crayon_Score.png", (1024, 512))
+    sc_music = (
+        Image.open(NB2_FILES["piano_score"])
+        .convert("RGB")
+        .resize((1024, 512), Image.Resampling.LANCZOS)
+    )
+    sf = np.clip(np.asarray(sc_music).astype(np.float32) / 255.0, 0.0, 1.0)
+    sc_out = np.clip((sf**1.10) * 0.94 * 255.0, 0.0, 255.0).astype(np.uint8)
+    Image.fromarray(sc_out, mode="RGB").save(TEX_DIR / "T_Crayon_Score.png", optimize=True)
+    print(f"[NB2Tex] Wrote {TEX_DIR / 'T_Crayon_Score.png'} (1024x512)")
 
     # 4. Midnight-indigo velvet tuxedo cloth (deepened to concert navy + crisp twill normal!)
     tv = (
